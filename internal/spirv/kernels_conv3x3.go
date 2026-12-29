@@ -108,9 +108,9 @@ func buildImplicitConv3x3F16(tileMode int, splitK bool) []uint32 {
 	tMatC := kb.M.TypeCoopMatrix(kb.TF32, kb.CScopeSub, c16, c16, cUseC)
 	cNullC := kb.M.ConstantNull(tMatC)
 
-	smemA, ptrSA := kb.DeclareWorkgroupU32(tileMSize * 20)
+	smALen := max(tileMSize*20, subCount*256)
+	smemA, ptrSA := kb.DeclareWorkgroupU32(smALen)
 	smemB, ptrSB := kb.DeclareWorkgroupU32(32 * smBStride)
-	smemC, ptrSC := kb.DeclareWorkgroupF32(subCount * 256)
 
 	kb.BeginMain(localX)
 
@@ -280,11 +280,7 @@ func buildImplicitConv3x3F16(tileMode int, splitK bool) []uint32 {
 		}
 	}
 
-	var smBIdx [8]uint32
-	for s := uint32(0); s < 8; s++ {
-		rLoc := kb.IAdd(kb.M.ConstantU32(kb.TU32, s*4), tRow)
-		smBIdx[s] = kb.IAdd(kb.IMul(rLoc, cSmBStride), tPair)
-	}
+	smBBase0 := kb.IAdd(kb.IMul(tRow, cSmBStride), tPair)
 
 	var icStart, icEnd, sk uint32
 	if splitK {
@@ -297,6 +293,12 @@ func buildImplicitConv3x3F16(tileMode int, splitK bool) []uint32 {
 	} else {
 		icStart = kb.C0
 		icEnd = CinPad
+	}
+
+	storeB := func(pB [8]uint32) {
+		for s := uint32(0); s < 8; s++ {
+			kb.StoreSharedU32(smemB, ptrSB, kb.IAdd(smBBase0, kb.M.ConstantU32(kb.TU32, s*4*smBStride)), pB[s])
+		}
 	}
 
 	kb.If(kb.ULt(icStart, icEnd), func() {
@@ -321,7 +323,7 @@ func buildImplicitConv3x3F16(tileMode int, splitK bool) []uint32 {
 			safePix1 := kb.Select(kb.TU32, valid1, pix1, kb.C0)
 			kOff := kb.IMul(kIdx, CinPad)
 
-			prefetchB := func(icVal uint32) [8]uint32 {
+			prefetchBTap := func(icVal uint32) [8]uint32 {
 				var packed [8]uint32
 				for s := uint32(0); s < 8; s++ {
 					rLoc := kb.IAdd(kb.M.ConstantU32(kb.TU32, s*4), tRow)
@@ -335,11 +337,6 @@ func buildImplicitConv3x3F16(tileMode int, splitK bool) []uint32 {
 				}
 				return packed
 			}
-			storeB := func(pB [8]uint32) {
-				for s := uint32(0); s < 8; s++ {
-					kb.StoreSharedU32(smemB, ptrSB, smBIdx[s], pB[s])
-				}
-			}
 
 			// Prologue: load first K=32 tile into LDS.
 			wOffStart := kb.Shr(kb.IAdd(kOff, icStart), kb.C3)
@@ -352,7 +349,7 @@ func buildImplicitConv3x3F16(tileMode int, splitK bool) []uint32 {
 			} else if aLoads == 2 {
 				pAInit[1] = kb.LoadVec4U32(aRowBuf[1], wOffStart)
 			}
-			pBInit := prefetchB(icStart)
+			pBInit := prefetchBTap(icStart)
 			kb.storeV4U32ToLDS(smemA, ptrSA, smABase[0], pAInit[0])
 			if tileMode == 3 {
 				kb.If(hasA1, func() {
@@ -378,7 +375,7 @@ func buildImplicitConv3x3F16(tileMode int, splitK bool) []uint32 {
 				} else if aLoads == 2 {
 					pA[1] = kb.LoadVec4U32(aRowBuf[1], wOffNext)
 				}
-				pB := prefetchB(icNext)
+				pB := prefetchBTap(icNext)
 				emitWMMA()
 				kb.WorkgroupBarrier()
 				kb.storeV4U32ToLDS(smemA, ptrSA, smABase[0], pA[0])
@@ -395,16 +392,16 @@ func buildImplicitConv3x3F16(tileMode int, splitK bool) []uint32 {
 				kb.WorkgroupBarrier()
 			})
 
-			// Final tile WMMA + barrier before next kIdx prologue overwrites LDS.
+			// Final tile WMMA + barrier before next kIdx prologue or aliased epilogue overwrites LDS.
 			emitWMMA()
 			kb.WorkgroupBarrier()
 		})
 	})
 
-	// Epilogue via per-subgroup smemC slice with DontUnroll loop over e=0..7 to keep L0I$ compact.
+	// Epilogue aliasing smemC onto smemA via per-subgroup slice with DontUnroll loop over e=0..7.
 	subCBase := kb.IMul(subID, c256)
 	ptrSubC := kb.M.NewID()
-	kb.M.Op(OpAccessChain, ptrSC, ptrSubC, smemC, subCBase)
+	kb.M.Op(OpAccessChain, ptrSA, ptrSubC, smemA, subCBase)
 	var skOutBase uint32
 	if splitK {
 		skOutBase = kb.IMul(sk, kb.IMul(Cout, oHW))
@@ -416,7 +413,7 @@ func buildImplicitConv3x3F16(tileMode int, splitK bool) []uint32 {
 			mat := kb.M.NewID()
 			kb.M.Op(OpLoad, tMatC, mat, vC[ci])
 			kb.M.Op(OpCooperativeMatrixStoreKHR, ptrSubC, mat, cRowMajor, c16, MemAccessNonPrivatePointer)
-			kb.WorkgroupBarrier()
+			kb.SubgroupBarrier()
 
 			kb.ForU32DontUnroll(kb.C0, c8, kb.C1, func(e uint32) {
 				idx256 := kb.IAdd(kb.Shl(e, kb.C5), lane)
@@ -425,7 +422,7 @@ func buildImplicitConv3x3F16(tileMode int, splitK bool) []uint32 {
 				mGlob := kb.IAdd(tileM, kb.IAdd(subMInWG, kb.IAdd(kb.M.ConstantU32(kb.TU32, hm*16), lr)))
 				nGlob := kb.IAdd(tileN, kb.IAdd(subNInWG, kb.IAdd(kb.M.ConstantU32(kb.TU32, hn*16), lc)))
 				kb.If(kb.LogAnd(kb.ULt(mGlob, Cout), kb.ULt(nGlob, oHW)), func() {
-					v := kb.LoadSharedF32(smemC, ptrSC, kb.IAdd(subCBase, idx256))
+					v := kb.U32BitsToF32(kb.LoadSharedU32(smemA, ptrSA, kb.IAdd(subCBase, idx256)))
 					if splitK {
 						kb.StoreF32(yBuf, kb.IAdd(skOutBase, kb.IAdd(kb.IMul(mGlob, oHW), nGlob)), v)
 					} else {
@@ -440,7 +437,7 @@ func buildImplicitConv3x3F16(tileMode int, splitK bool) []uint32 {
 				})
 			})
 			if ci < numAcc-1 {
-				kb.WorkgroupBarrier()
+				kb.SubgroupBarrier()
 			}
 		}
 	}

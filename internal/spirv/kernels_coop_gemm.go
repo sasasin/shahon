@@ -347,9 +347,9 @@ func buildCoopGEMMF16xF16(tile128, splitK bool) []uint32 {
 	tMatC := kb.M.TypeCoopMatrix(kb.TF32, kb.CScopeSub, c16, c16, cUseC)
 	cNullC := kb.M.ConstantNull(tMatC)
 
-	smemA, ptrSA := kb.DeclareWorkgroupU32(tileMN * 20)
+	smALen := max(tileMN*20, subCount*256)
+	smemA, ptrSA := kb.DeclareWorkgroupU32(smALen)
 	smemB, ptrSB := kb.DeclareWorkgroupU32(32 * smBStride)
-	smemC, ptrSC := kb.DeclareWorkgroupF32(subCount * 256)
 
 	kb.BeginMain(localX)
 
@@ -538,11 +538,12 @@ func buildCoopGEMMF16xF16(tile128, splitK bool) []uint32 {
 		})
 		emitWMMA()
 	})
+	kb.WorkgroupBarrier()
 
-	// Epilogue via per-subgroup smemC slice.
+	// Epilogue aliasing smemC onto smemA via per-subgroup slice.
 	subCBase := kb.IMul(subID, c256)
 	ptrSubC := kb.M.NewID()
-	kb.M.Op(OpAccessChain, ptrSC, ptrSubC, smemC, subCBase)
+	kb.M.Op(OpAccessChain, ptrSA, ptrSubC, smemA, subCBase)
 
 	for hm := uint32(0); hm < hmCount; hm++ {
 		for hn := uint32(0); hn < hnCount; hn++ {
@@ -550,7 +551,7 @@ func buildCoopGEMMF16xF16(tile128, splitK bool) []uint32 {
 			mat := kb.M.NewID()
 			kb.M.Op(OpLoad, tMatC, mat, vC[ci])
 			kb.M.Op(OpCooperativeMatrixStoreKHR, ptrSubC, mat, cRowMajor, c16, MemAccessNonPrivatePointer)
-			kb.WorkgroupBarrier()
+			kb.SubgroupBarrier()
 
 			kb.ForU32DontUnroll(kb.C0, kb.M.ConstantU32(kb.TU32, 8), kb.C1, func(e uint32) {
 				idx256 := kb.IAdd(kb.Shl(e, kb.C5), lane)
@@ -559,7 +560,7 @@ func buildCoopGEMMF16xF16(tile128, splitK bool) []uint32 {
 				mGlob := kb.IAdd(tileM, kb.IAdd(subMInWG, kb.IAdd(kb.M.ConstantU32(kb.TU32, hm*16), lr)))
 				nGlob := kb.IAdd(tileN, kb.IAdd(subNInWG, kb.IAdd(kb.M.ConstantU32(kb.TU32, hn*16), lc)))
 				kb.If(kb.LogAnd(kb.ULt(mGlob, M), kb.ULt(nGlob, N)), func() {
-					v := kb.LoadSharedF32(smemC, ptrSC, kb.IAdd(subCBase, idx256))
+					v := kb.U32BitsToF32(kb.LoadSharedU32(smemA, ptrSA, kb.IAdd(subCBase, idx256)))
 					if splitK {
 						kb.StoreF32(cBuf, kb.IAdd(baseC, kb.IAdd(kb.IMul(mGlob, N), nGlob)), v)
 					} else {
@@ -577,7 +578,7 @@ func buildCoopGEMMF16xF16(tile128, splitK bool) []uint32 {
 				})
 			})
 			if ci < numAcc-1 {
-				kb.WorkgroupBarrier()
+				kb.SubgroupBarrier()
 			}
 		}
 	}

@@ -183,13 +183,13 @@ func BuildChannelAffineVec4() []uint32 {
 	return kb.EndMain()
 }
 
-// BuildReduceMeanHWVec4 reduces [1, C, H, W] -> [1, C, 1, 1] using 128-bit LoadVec4F32 and Wave32 subgroup add.
+// BuildReduceMeanHWVec4 reduces [1, C, H, W] -> [1, C, 1, 1] using 128-bit LoadVec4F32
+// and a single Wave32 subgroup add (zero LDS, zero barriers).
 // Requires HW % 4 == 0 and 16B-aligned X.
-// Dispatch: gx = C, gy = 1, gz = 1, local_size_x = 64, reqSubgroupSize = 32.
+// Dispatch: gx = C, gy = 1, gz = 1, local_size_x = 32, reqSubgroupSize = 32.
 func BuildReduceMeanHWVec4() []uint32 {
-	const localX = 64
+	const localX = 32
 	kb := NewKernelBuilder(localX, []uint32{PCTypeU64, PCTypeU64, PCTypeU32, PCTypeU32}, []uint32{0, 8, 16, 20}, true)
-	smem, ptrS := kb.DeclareWorkgroupF32(2)
 	kb.BeginMain(localX)
 
 	xV4 := kb.U64ToBuf(kb.PtrBufVec4F32, kb.LoadPC(0, kb.TU64))
@@ -197,25 +197,18 @@ func BuildReduceMeanHWVec4() []uint32 {
 	HW := kb.LoadPC(3, kb.TU32)
 	hw4 := kb.Shr(HW, kb.C2)
 	c := kb.WGIdX()
-	lid := kb.LocalIdx()
 	lane := kb.SubLane()
-	subID := kb.Shr(lid, kb.C5)
 	base := kb.IMul(c, hw4)
-	c64 := kb.M.ConstantU32(kb.TU32, 64)
+	c32 := kb.C32
 
-	sum := kb.ForU32Accum(lid, hw4, c64, kb.CF0, func(i, acc uint32) uint32 {
+	sum := kb.ForU32Accum(lane, hw4, c32, kb.CF0, func(i, acc uint32) uint32 {
 		v := kb.LoadVec4F32(xV4, kb.IAdd(base, i))
 		s01 := kb.FAdd(kb.Extract(kb.TF32, v, 0), kb.Extract(kb.TF32, v, 1))
 		s23 := kb.FAdd(kb.Extract(kb.TF32, v, 2), kb.Extract(kb.TF32, v, 3))
 		return kb.FAdd(acc, kb.FAdd(s01, s23))
 	})
-	sSum := kb.SubgroupFAdd(sum)
+	total := kb.SubgroupFAdd(sum)
 	kb.If(kb.IEq(lane, kb.C0), func() {
-		kb.StoreSharedF32(smem, ptrS, subID, sSum)
-	})
-	kb.WorkgroupBarrier()
-	kb.If(kb.IEq(lid, kb.C0), func() {
-		total := kb.FAdd(kb.LoadSharedF32(smem, ptrS, kb.C0), kb.LoadSharedF32(smem, ptrS, kb.C1))
 		kb.StoreF32(yBuf, c, kb.FDiv(total, kb.U32ToF32(HW)))
 	})
 	return kb.EndMain()
