@@ -297,6 +297,7 @@ type Session struct {
 	ActBytes      uint64
 	ScratchBytes  uint64
 	NodeCount     int
+	BatchSize     int
 	PrecisionMode string
 }
 
@@ -320,6 +321,11 @@ type allocEntry struct {
 // LoadSession parses an ONNX model, folds BatchNorm and constants, plans VRAM buffers,
 // uploads weights, and pre-records a single reusable Vulkan command buffer.
 func LoadSession(ctx *vk.Context, pipes *Pipelines, modelPath string) (*Session, error) {
+	return LoadSessionWithBatch(ctx, pipes, modelPath, 1)
+}
+
+// LoadSessionWithBatch is like LoadSession but rewrites leading batch-1 dimensions to batch (>1).
+func LoadSessionWithBatch(ctx *vk.Context, pipes *Pipelines, modelPath string, batch int64) (*Session, error) {
 	m, err := onnx.LoadFile(modelPath)
 	if err != nil {
 		return nil, fmt.Errorf("load %s: %w", modelPath, err)
@@ -329,6 +335,11 @@ func LoadSession(ctx *vk.Context, pipes *Pipelines, modelPath string) (*Session,
 	}
 	if _, err := onnx.FoldConstants(&m.Graph); err != nil {
 		return nil, fmt.Errorf("fold const %s: %w", modelPath, err)
+	}
+	if batch > 1 {
+		if err := onnx.SetBatchSize(&m.Graph, batch); err != nil {
+			return nil, fmt.Errorf("set batch %d %s: %w", batch, modelPath, err)
+		}
 	}
 	si, err := onnx.InferShapes(&m.Graph)
 	if err != nil {
@@ -341,6 +352,11 @@ func LoadSession(ctx *vk.Context, pipes *Pipelines, modelPath string) (*Session,
 		return nil, err
 	}
 
+	effBatch := 1
+	if batch > 1 {
+		effBatch = int(batch)
+	}
+
 	g := &m.Graph
 	s := &Session{
 		ctx:           ctx,
@@ -348,6 +364,7 @@ func LoadSession(ctx *vk.Context, pipes *Pipelines, modelPath string) (*Session,
 		inputs:        make(map[string]ioBinding, len(g.Inputs)),
 		outputs:       make(map[string]ioBinding, len(g.Outputs)),
 		NodeCount:     len(g.Nodes),
+		BatchSize:     effBatch,
 		PrecisionMode: precMode,
 	}
 
@@ -1038,6 +1055,7 @@ func (s *Session) Clone(queueIdx uint32) (*Session, error) {
 		ActBytes:      s.ActBytes,
 		ScratchBytes:  s.ScratchBytes,
 		NodeCount:     s.NodeCount,
+		BatchSize:     s.BatchSize,
 		PrecisionMode: s.PrecisionMode,
 	}
 	if err := cl.initExecutionResources(queueIdx); err != nil {
@@ -1657,6 +1675,14 @@ func (s *Session) recordNodes(
 			}
 			if len(bVI.Shape) >= 3 && uint32(numElems(bVI.Shape)) > K*N {
 				strideB = K * N
+			}
+			// Fold batch into M when B is 2D/broadcast (strideB == 0) and A is contiguous across batch.
+			// Turns [B, 100, 512] x [512, 512] into [B*100, 512] x [512, 512], eliminating per-batch
+			// M-tile padding waste and unlocking 128x128 CoopMat tiling.
+			if batch > 1 && strideB == 0 && strideA == M*K {
+				M *= batch
+				batch = 1
+				strideA = 0
 			}
 			biasMode := uint32(0)
 			biasBDA := s.weightBuf.BDA

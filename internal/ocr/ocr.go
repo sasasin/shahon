@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/sasasin/ftcn-ocr/internal/config"
@@ -18,18 +20,29 @@ import (
 )
 
 const (
-	stepRatio     = 0.66
-	tileSize      = 768
-	mapSize       = 192
-	stepPixels    = 506 // int(768 * 0.66)
-	maxEncoderLen = 100
-	maxDecoderLen = 100
-	encoderDim    = 106
-	decoderSOT    = 1
-	decoderEOT    = 2
-	decoderMSK    = 3
-	modProd       = 1091 * 1093 * 1097
+	stepRatio               = 0.66
+	tileSize                = 768
+	mapSize                 = 192
+	stepPixels              = 506 // int(768 * 0.66)
+	maxEncoderLen           = 100
+	maxDecoderLen           = 100
+	encoderDim              = 106
+	encoderOutDim           = 512
+	defaultTransformerBatch = 8
+	decoderSOT              = 1
+	decoderEOT              = 2
+	decoderMSK              = 3
+	modProd                 = 1091 * 1093 * 1097
 )
+
+func transformerBatchSize() int64 {
+	if raw := strings.TrimSpace(os.Getenv("FTCN_OCR_TR_BATCH")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			return int64(n)
+		}
+	}
+	return defaultTransformerBatch
+}
 
 var (
 	modInv01    = modInverse(1091, 1093)
@@ -173,11 +186,12 @@ func NewPipelineWithOptions(modelDir string, capturePipeStats bool) (*Pipeline, 
 		p.Close()
 		return nil, err
 	}
-	if p.enc, err = engine.LoadSession(ctx, pipes, filepath.Join(modelDir, "TransformerEncoder.onnx")); err != nil {
+	trBatch := transformerBatchSize()
+	if p.enc, err = engine.LoadSessionWithBatch(ctx, pipes, filepath.Join(modelDir, "TransformerEncoder.onnx"), trBatch); err != nil {
 		p.Close()
 		return nil, err
 	}
-	if p.dec, err = engine.LoadSession(ctx, pipes, filepath.Join(modelDir, "TransformerDecoder.onnx")); err != nil {
+	if p.dec, err = engine.LoadSessionWithBatch(ctx, pipes, filepath.Join(modelDir, "TransformerDecoder.onnx"), trBatch); err != nil {
 		p.Close()
 		return nil, err
 	}
@@ -1013,10 +1027,21 @@ func (p *Pipeline) runTransformer(features []float32, detBoxes []detBox, featIdx
 	var lineBuf []lineBufEntry
 	var resultTxt []rune
 
-	encIn := make([]float32, maxEncoderLen*encoderDim)
-	keyMask := make([]float32, maxEncoderLen)
-	decIn := make([]int64, maxDecoderLen)
-	predOut := make([]int, maxDecoderLen)
+	type chunkState struct {
+		prevJ    int
+		curJ     int
+		keepBack int
+		iter     int
+		decIn    [maxDecoderLen]int64
+		predOut  [maxDecoderLen]int
+	}
+	const encInElems = maxEncoderLen * encoderDim
+	const encOutElems = maxEncoderLen * encoderOutDim
+	const repCount = 8
+
+	var chunks []chunkState
+	var allEncIn []float32
+	var allKeyMask []float32
 
 	curI, curJ, prevJ, keepBack := 0, 0, 0, 0
 	for curI < maxFeatures {
@@ -1065,12 +1090,26 @@ func (p *Pipeline) runTransformer(features []float32, detBoxes []detBox, featIdx
 			continue
 		}
 
-		clear(encIn)
+		cIdx := len(chunks)
+		var cs chunkState
+		cs.prevJ = prevJ
+		cs.curJ = curJ
+		cs.keepBack = keepBack
+		for i := range cs.decIn {
+			cs.decIn[i] = decoderMSK
+		}
+		cs.decIn[0] = decoderSOT
+		chunks = append(chunks, cs)
+
+		allEncIn = append(allEncIn, make([]float32, encInElems)...)
+		encIn := allEncIn[cIdx*encInElems : (cIdx+1)*encInElems]
 		copy(encIn[0:encoderDim], sot[:])
 		n := curJ - curI
 		copy(encIn[encoderDim:(1+n)*encoderDim], features[curI*encoderDim:curJ*encoderDim])
 		copy(encIn[(1+n)*encoderDim:(2+n)*encoderDim], eot[:])
 
+		allKeyMask = append(allKeyMask, make([]float32, maxEncoderLen)...)
+		keyMask := allKeyMask[cIdx*maxEncoderLen : (cIdx+1)*maxEncoderLen]
 		for i := 0; i < maxEncoderLen; i++ {
 			if i < 2+n {
 				keyMask[i] = 0
@@ -1079,62 +1118,114 @@ func (p *Pipeline) runTransformer(features []float32, detBoxes []detBox, featIdx
 			}
 		}
 
-		var tEnc time.Time
-		if p.stageProf != nil {
-			tEnc = time.Now()
-		}
-		var encOuts map[string][]float32
-		var err error
-		if p.prof != nil {
-			encOuts, err = p.enc.RunProfiled(p.prof, "TransformerEncoder", map[string]any{
-				"encoder_input": encIn,
-				"key_mask":      keyMask,
-			})
+		if curJ < maxFeatures {
+			prevJ = curJ
+			keepBack = 0
+			curI = curJ
 		} else {
-			encOuts, err = p.enc.Run(map[string]any{
-				"encoder_input": encIn,
-				"key_mask":      keyMask,
-			})
+			break
 		}
-		if p.stageProf != nil {
-			p.stageProf.Transformer.Chunks++
-			p.stageProf.Transformer.EncoderCalls++
-			p.stageProf.Transformer.EncoderMS += float64(time.Since(tEnc).Nanoseconds()) / 1e6
-		}
-		if err != nil {
-			return nil, err
-		}
-		encOut := encOuts["encoder_output"]
+	}
 
-		for i := range decIn {
-			decIn[i] = decoderMSK
+	numChunks := len(chunks)
+	if numChunks > 0 {
+		// 1. Batched TransformerEncoder pass.
+		encB := p.enc.BatchSize
+		if encB < 1 {
+			encB = 1
 		}
-		decIn[0] = decoderSOT
+		encInBatch := make([]float32, encB*encInElems)
+		keyMaskBatch := make([]float32, encB*maxEncoderLen)
+		allEncOut := make([]float32, numChunks*encOutElems)
 
-		const repCount = 8
+		for base := 0; base < numChunks; base += encB {
+			n := min(encB, numChunks-base)
+			copy(encInBatch[:n*encInElems], allEncIn[base*encInElems:(base+n)*encInElems])
+			copy(keyMaskBatch[:n*maxEncoderLen], allKeyMask[base*maxEncoderLen:(base+n)*maxEncoderLen])
+			for s := n; s < encB; s++ {
+				copy(encInBatch[s*encInElems:(s+1)*encInElems], encInBatch[:encInElems])
+				copy(keyMaskBatch[s*maxEncoderLen:(s+1)*maxEncoderLen], keyMaskBatch[:maxEncoderLen])
+			}
+			var tEnc time.Time
+			if p.stageProf != nil {
+				tEnc = time.Now()
+			}
+			var encOuts map[string][]float32
+			var err error
+			if p.prof != nil {
+				encOuts, err = p.enc.RunViewProfiled(p.prof, "TransformerEncoder", map[string]any{
+					"encoder_input": encInBatch,
+					"key_mask":      keyMaskBatch,
+				})
+			} else {
+				encOuts, err = p.enc.RunView(map[string]any{
+					"encoder_input": encInBatch,
+					"key_mask":      keyMaskBatch,
+				})
+			}
+			if p.stageProf != nil {
+				p.stageProf.Transformer.Chunks += n
+				p.stageProf.Transformer.EncoderCalls++
+				p.stageProf.Transformer.EncoderMS += float64(time.Since(tEnc).Nanoseconds()) / 1e6
+			}
+			if err != nil {
+				return nil, err
+			}
+			copy(allEncOut[base*encOutElems:(base+n)*encOutElems], encOuts["encoder_output"][:n*encOutElems])
+		}
+
+		// 2. Continuous dynamic-batched TransformerDecoder pass.
+		decB := p.dec.BatchSize
+		if decB < 1 {
+			decB = 1
+		}
+		decEncOutBatch := make([]float32, decB*encOutElems)
+		decInBatch := make([]int64, decB*maxDecoderLen)
+		decMaskBatch := make([]float32, decB*maxEncoderLen)
+
+		active := make([]int, numChunks)
+		for i := range active {
+			active[i] = i
+		}
+		retired := make([]bool, decB)
 		type cand struct {
 			code int
 			prob float64
 		}
 		chosen := make([]cand, maxDecoderLen)
+		var candsBuf [125]cand
 
-		for k := 0; k < repCount; k++ {
+		for len(active) > 0 {
+			n := min(decB, len(active))
+			for s := 0; s < n; s++ {
+				c := active[s]
+				copy(decEncOutBatch[s*encOutElems:(s+1)*encOutElems], allEncOut[c*encOutElems:(c+1)*encOutElems])
+				copy(decInBatch[s*maxDecoderLen:(s+1)*maxDecoderLen], chunks[c].decIn[:])
+				copy(decMaskBatch[s*maxEncoderLen:(s+1)*maxEncoderLen], allKeyMask[c*maxEncoderLen:(c+1)*maxEncoderLen])
+			}
+			for s := n; s < decB; s++ {
+				copy(decEncOutBatch[s*encOutElems:(s+1)*encOutElems], decEncOutBatch[:encOutElems])
+				copy(decInBatch[s*maxDecoderLen:(s+1)*maxDecoderLen], decInBatch[:maxDecoderLen])
+				copy(decMaskBatch[s*maxEncoderLen:(s+1)*maxEncoderLen], decMaskBatch[:maxEncoderLen])
+			}
+
 			var tDec time.Time
 			if p.stageProf != nil {
 				tDec = time.Now()
 			}
 			var decTopK map[string]engine.TopK5Result
+			var err error
 			if p.prof != nil {
 				decTopK, err = p.dec.RunTopK5ViewProfiled(p.prof, "TransformerDecoder", map[string]any{
-					"encoder_output": encOut,
-					"decoder_input":  decIn,
-					"key_mask":       keyMask,
+					"encoder_output": decEncOutBatch,
+					"decoder_input":  decInBatch,
+					"key_mask":       decMaskBatch,
 				})
 			} else {
 				decTopK, err = p.dec.RunTopK5View(map[string]any{
-					"encoder_output": encOut,
-					"decoder_input":  decIn,
-					"key_mask":       keyMask,
+					"encoder_output": decEncOutBatch,
+					"decoder_input":  decInBatch,
+					"key_mask":       decMaskBatch,
 				})
 			}
 			if p.stageProf != nil {
@@ -1144,6 +1235,7 @@ func (p *Pipeline) runTransformer(features []float32, detBoxes []detBox, featIdx
 			if err != nil {
 				return nil, err
 			}
+
 			var tSM time.Time
 			if p.prof != nil || p.stageProf != nil {
 				tSM = time.Now()
@@ -1152,45 +1244,81 @@ func (p *Pipeline) runTransformer(features []float32, detBoxes []detBox, featIdx
 			tk2 := decTopK["modulo_1093"]
 			tk3 := decTopK["modulo_1097"]
 
-			var candsBuf [125]cand
-			for i := 0; i < maxDecoderLen; i++ {
-				cands := candsBuf[:0]
-				for j1 := 0; j1 < 5; j1++ {
-					x1 := idxProb{idx: int(tk1.Idx[i*5+j1]), p: tk1.Prob[i*5+j1]}
-					if len(cands) > 0 && x1.p < 0.1 {
-						break
-					}
-					for j2 := 0; j2 < 5; j2++ {
-						x2 := idxProb{idx: int(tk2.Idx[i*5+j2]), p: tk2.Prob[i*5+j2]}
-						if len(cands) > 0 && x2.p < 0.1 {
+			for s := 0; s < n; s++ {
+				c := active[s]
+				cs := &chunks[c]
+				for i := 0; i < maxDecoderLen; i++ {
+					rowBase := (s*maxDecoderLen + i) * 5
+					cands := candsBuf[:0]
+					for j1 := 0; j1 < 5; j1++ {
+						x1 := idxProb{idx: int(tk1.Idx[rowBase+j1]), p: tk1.Prob[rowBase+j1]}
+						if len(cands) > 0 && x1.p < 0.1 {
 							break
 						}
-						for j3 := 0; j3 < 5; j3++ {
-							x3 := idxProb{idx: int(tk3.Idx[i*5+j3]), p: tk3.Prob[i*5+j3]}
-							if len(cands) > 0 && x3.p < 0.1 {
+						for j2 := 0; j2 < 5; j2++ {
+							x2 := idxProb{idx: int(tk2.Idx[rowBase+j2]), p: tk2.Prob[rowBase+j2]}
+							if len(cands) > 0 && x2.p < 0.1 {
 								break
 							}
-							if x1.p <= 0 || x2.p <= 0 || x3.p <= 0 {
-								continue
+							for j3 := 0; j3 < 5; j3++ {
+								x3 := idxProb{idx: int(tk3.Idx[rowBase+j3]), p: tk3.Prob[rowBase+j3]}
+								if len(cands) > 0 && x3.p < 0.1 {
+									break
+								}
+								if x1.p <= 0 || x2.p <= 0 || x3.p <= 0 {
+									continue
+								}
+								// Fixed from original logf(1097) typo to math.Log(float64(x3.p)).
+								prob := math.Exp((math.Log(float64(x1.p)) + math.Log(float64(x2.p)) + math.Log(float64(x3.p))) / 3.0)
+								cands = append(cands, cand{code: decodeID(x1.idx, x2.idx, x3.idx), prob: prob})
 							}
-							// Fixed from original logf(1097) typo to math.Log(float64(x3.p)).
-							prob := math.Exp((math.Log(float64(x1.p)) + math.Log(float64(x2.p)) + math.Log(float64(x3.p))) / 3.0)
-							cands = append(cands, cand{code: decodeID(x1.idx, x2.idx, x3.idx), prob: prob})
 						}
 					}
+					sort.Slice(cands, func(a, b int) bool { return cands[a].prob > cands[b].prob })
+					// Fixed from original int p_code truncation to float64.
+					best := cands[0]
+					for _, cd := range cands {
+						if cd.code <= 0x3FFFF {
+							best = cd
+							break
+						}
+					}
+					chosen[i] = best
+					cs.predOut[i] = best.code
 				}
-				sort.Slice(cands, func(a, b int) bool { return cands[a].prob > cands[b].prob })
-				// Fixed from original int p_code truncation to float64.
-				best := cands[0]
-				for _, c := range cands {
-					if c.code <= 0x3FFFF {
-						best = c
-						break
+
+				retired[s] = false
+				if cs.iter > 0 {
+					done := 0
+					for _, cd := range chosen {
+						if cd.code == 0 || cd.prob > 0.99 {
+							done++
+						}
+					}
+					if done == maxDecoderLen {
+						if p.stageProf != nil {
+							p.stageProf.Transformer.EarlyStopChunks++
+						}
+						retired[s] = true
 					}
 				}
-				chosen[i] = best
-				predOut[i] = best.code
+				if !retired[s] {
+					if cs.iter == repCount-1 {
+						retired[s] = true
+					} else {
+						pTh := 1.0 - float64(cs.iter+1)/float64(repCount)
+						for i := 0; i < maxDecoderLen-1; i++ {
+							if chosen[i].prob < pTh {
+								cs.decIn[i+1] = decoderMSK
+							} else {
+								cs.decIn[i+1] = int64(chosen[i].code)
+							}
+						}
+						cs.iter++
+					}
+				}
 			}
+
 			if p.prof != nil || p.stageProf != nil {
 				dt := time.Since(tSM)
 				if p.prof != nil {
@@ -1201,55 +1329,38 @@ func (p *Pipeline) runTransformer(features []float32, detBoxes []detBox, featIdx
 				}
 			}
 
-			if k > 0 {
-				done := 0
-				for _, c := range chosen {
-					if c.code == 0 || c.prob > 0.99 {
-						done++
-					}
+			// Compact active: drop retired slots from [0:n] and pull waiting chunks from [n:] immediately.
+			keep := 0
+			for s := 0; s < n; s++ {
+				if !retired[s] {
+					active[keep] = active[s]
+					keep++
 				}
-				if done == maxDecoderLen {
-					if p.stageProf != nil {
-						p.stageProf.Transformer.EarlyStopChunks++
-					}
+			}
+			rem := len(active) - n
+			copy(active[keep:], active[n:])
+			active = active[:keep+rem]
+		}
+
+		// 3. Reconstruct predicted strings in original chunk order.
+		for c := 0; c < numChunks; c++ {
+			cs := &chunks[c]
+			var predStr []rune
+			for _, code := range cs.predOut {
+				if code == 0 || code == decoderEOT {
 					break
 				}
-			}
-			if k < repCount-1 {
-				pTh := 1.0 - float64(k+1)/float64(repCount)
-				for i := 0; i < maxDecoderLen-1; i++ {
-					if chosen[i].prob < pTh {
-						decIn[i+1] = decoderMSK
-					} else {
-						decIn[i+1] = int64(chosen[i].code)
-					}
+				if (code >= 0xD800 && code <= 0xDFFF) || code > 0x3FFFF {
+					predStr = append(predStr, 0xFFFD)
+				} else {
+					predStr = append(predStr, rune(code))
 				}
 			}
-		}
-
-		var predStr []rune
-		for _, code := range predOut {
-			if code == 0 || code == decoderEOT {
-				break
+			if cs.keepBack < len(predStr) {
+				part := append([]rune(nil), predStr[cs.keepBack:]...)
+				lineBuf = append(lineBuf, lineBufEntry{prevJ: cs.prevJ, curJ: cs.curJ, predStr: part})
+				resultTxt = append(resultTxt, part...)
 			}
-			if (code >= 0xD800 && code <= 0xDFFF) || code > 0x3FFFF {
-				predStr = append(predStr, 0xFFFD)
-			} else {
-				predStr = append(predStr, rune(code))
-			}
-		}
-		if keepBack < len(predStr) {
-			part := append([]rune(nil), predStr[keepBack:]...)
-			lineBuf = append(lineBuf, lineBufEntry{prevJ: prevJ, curJ: curJ, predStr: part})
-			resultTxt = append(resultTxt, part...)
-		}
-
-		if curJ < maxFeatures {
-			prevJ = curJ
-			keepBack = 0
-			curI = curJ
-		} else {
-			break
 		}
 	}
 

@@ -399,3 +399,157 @@ func TestSessionCloneAndTopK5GPU(t *testing.T) {
 		}
 	}
 }
+
+func TestBatchedTransformerMatchesB1GPU(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping GPU batched Transformer test in -short mode")
+	}
+	const B = 8
+	const seqLen = 100
+	const encDim = 106
+	const hidDim = 512
+
+	ctx, err := vk.NewContext()
+	if err != nil {
+		t.Fatalf("vk.NewContext: %v", err)
+	}
+	defer ctx.Close()
+	pipes, err := NewPipelines(ctx)
+	if err != nil {
+		t.Fatalf("NewPipelines: %v", err)
+	}
+	defer pipes.Close()
+	dir := modelDir()
+
+	// 1. Encoder B=8 vs B=1.
+	enc1, err := LoadSession(ctx, pipes, filepath.Join(dir, "TransformerEncoder.onnx"))
+	if err != nil {
+		t.Fatalf("LoadSession enc1: %v", err)
+	}
+	defer enc1.Close()
+	encB, err := LoadSessionWithBatch(ctx, pipes, filepath.Join(dir, "TransformerEncoder.onnx"), B)
+	if err != nil {
+		t.Fatalf("LoadSessionWithBatch encB: %v", err)
+	}
+	defer encB.Close()
+
+	allEncIn := make([]float32, B*seqLen*encDim)
+	allMask := make([]float32, B*seqLen)
+	wantEnc := make([]float32, B*seqLen*hidDim)
+	for b := 0; b < B; b++ {
+		valid := 20 + b*10
+		inSlot := allEncIn[b*seqLen*encDim : (b+1)*seqLen*encDim]
+		maskSlot := allMask[b*seqLen : (b+1)*seqLen]
+		for i := range inSlot {
+			inSlot[i] = float32(((i*7+b*13)%31)-15) * 0.04
+		}
+		for i := valid; i < seqLen; i++ {
+			maskSlot[i] = float32(math.Inf(-1))
+		}
+		out, err := enc1.Run(map[string]any{"encoder_input": inSlot, "key_mask": maskSlot})
+		if err != nil {
+			t.Fatalf("enc1.Run b=%d: %v", b, err)
+		}
+		copy(wantEnc[b*seqLen*hidDim:(b+1)*seqLen*hidDim], out["encoder_output"])
+	}
+	gotEncMap, err := encB.Run(map[string]any{"encoder_input": allEncIn, "key_mask": allMask})
+	if err != nil {
+		t.Fatalf("encB.Run: %v", err)
+	}
+	gotEnc := gotEncMap["encoder_output"]
+	compareOracleOutput(t, encB.PrecisionMode, "TransformerEncoder_B8_vs_B1", "encoder_output", gotEnc, wantEnc, 5e-3, 1e-2, 0.999999)
+
+	// 2. Decoder B=8 vs B=1 with TopK5.
+	names := []string{"modulo_1091", "modulo_1093", "modulo_1097"}
+	dec1, err := LoadSession(ctx, pipes, filepath.Join(dir, "TransformerDecoder.onnx"))
+	if err != nil {
+		t.Fatalf("LoadSession dec1: %v", err)
+	}
+	defer dec1.Close()
+	if err := dec1.EnableTopK5(names); err != nil {
+		t.Fatalf("dec1.EnableTopK5: %v", err)
+	}
+	decB, err := LoadSessionWithBatch(ctx, pipes, filepath.Join(dir, "TransformerDecoder.onnx"), B)
+	if err != nil {
+		t.Fatalf("LoadSessionWithBatch decB: %v", err)
+	}
+	defer decB.Close()
+	if err := decB.EnableTopK5(names); err != nil {
+		t.Fatalf("decB.EnableTopK5: %v", err)
+	}
+
+	allDecIn := make([]int64, B*seqLen)
+	for b := 0; b < B; b++ {
+		slot := allDecIn[b*seqLen : (b+1)*seqLen]
+		for i := range slot {
+			slot[i] = 3
+		}
+		slot[0] = 1
+		if b%2 == 1 {
+			slot[1] = int64(100 + b*17)
+			slot[2] = int64(200 + b*19)
+		}
+	}
+
+	type tkSnap struct {
+		idx  []uint32
+		prob []float32
+	}
+	wantTK := make(map[string][]tkSnap, len(names))
+	for _, nm := range names {
+		wantTK[nm] = make([]tkSnap, B)
+	}
+	for b := 0; b < B; b++ {
+		out, err := dec1.RunTopK5View(map[string]any{
+			"encoder_output": wantEnc[b*seqLen*hidDim : (b+1)*seqLen*hidDim],
+			"decoder_input":  allDecIn[b*seqLen : (b+1)*seqLen],
+			"key_mask":       allMask[b*seqLen : (b+1)*seqLen],
+		})
+		if err != nil {
+			t.Fatalf("dec1.RunTopK5View b=%d: %v", b, err)
+		}
+		for _, nm := range names {
+			ix := make([]uint32, len(out[nm].Idx))
+			pr := make([]float32, len(out[nm].Prob))
+			copy(ix, out[nm].Idx)
+			copy(pr, out[nm].Prob)
+			wantTK[nm][b] = tkSnap{idx: ix, prob: pr}
+		}
+	}
+
+	gotTK, err := decB.RunTopK5View(map[string]any{
+		"encoder_output": wantEnc,
+		"decoder_input":  allDecIn,
+		"key_mask":       allMask,
+	})
+	if err != nil {
+		t.Fatalf("decB.RunTopK5View: %v", err)
+	}
+
+	totalRows := 0
+	top1Match := 0
+	maxProbDiff := float64(0)
+	for _, nm := range names {
+		gt := gotTK[nm]
+		for b := 0; b < B; b++ {
+			wt := wantTK[nm][b]
+			for r := 0; r < seqLen; r++ {
+				totalRows++
+				base := (b*seqLen + r) * 5
+				wBase := r * 5
+				if gt.Idx[base] == wt.idx[wBase] {
+					top1Match++
+				}
+				d := math.Abs(float64(gt.Prob[base] - wt.prob[wBase]))
+				if d > maxProbDiff {
+					maxProbDiff = d
+				}
+			}
+		}
+	}
+	agree := float64(top1Match) / float64(totalRows)
+	t.Logf("[BATCH_DEC] B=%d top1_agree=%d/%d (%.4f%%) max_top1_prob_diff=%.6g", B, top1Match, totalRows, agree*100, maxProbDiff)
+	if agree < 0.995 || maxProbDiff >= 1e-2 {
+		t.Fatalf("batched decoder mismatch: top1_agree=%.4f%% max_top1_prob_diff=%.6g", agree*100, maxProbDiff)
+	}
+}

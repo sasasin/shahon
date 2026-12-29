@@ -408,3 +408,50 @@ func broadcastStrides(in, out []int64) []int64 {
 	}
 	return res
 }
+
+// SetBatchSize rewrites leading batch-1 input, output, and non-constant Reshape target
+// dimensions to batch. Shared initializers are never mutated in place; rewritten Reshape
+// shape tensors are appended as unique new initializers.
+func SetBatchSize(g *Graph, batch int64) error {
+	if batch <= 1 {
+		return nil
+	}
+	initMap := make(map[string]*Tensor, len(g.Initializers))
+	for _, t := range g.Initializers {
+		initMap[t.Name] = t
+	}
+	for i := range g.Inputs {
+		if len(g.Inputs[i].Shape) >= 2 && g.Inputs[i].Shape[0] == 1 {
+			g.Inputs[i].Shape[0] = batch
+		}
+	}
+	for i := range g.Outputs {
+		if len(g.Outputs[i].Shape) >= 2 && g.Outputs[i].Shape[0] == 1 {
+			g.Outputs[i].Shape[0] = batch
+		}
+	}
+	for i, n := range g.Nodes {
+		if n.OpType != "Reshape" || len(n.Inputs) < 2 {
+			continue
+		}
+		if _, isConstData := initMap[n.Inputs[0]]; isConstData {
+			continue
+		}
+		shT, ok := initMap[n.Inputs[1]]
+		if !ok {
+			continue
+		}
+		dims, err := shT.AsInt64()
+		if err != nil || len(dims) < 2 || dims[0] != 1 {
+			continue
+		}
+		newDims := slices.Clone(dims)
+		newDims[0] = batch
+		newName := fmt.Sprintf("%s__b%d_%d", n.Inputs[1], batch, i)
+		nt := int64Tensor(newName, shT.Dims, newDims)
+		g.Initializers = append(g.Initializers, nt)
+		initMap[newName] = nt
+		n.Inputs[1] = newName
+	}
+	return nil
+}

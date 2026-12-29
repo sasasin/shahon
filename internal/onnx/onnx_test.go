@@ -267,3 +267,74 @@ func TestRealModelsParseAndInferShapes(t *testing.T) {
 		})
 	}
 }
+
+func TestSetBatchSizeTransformers(t *testing.T) {
+	const batch int64 = 8
+	specs := []struct {
+		file    string
+		inputs  map[string][]int64
+		outputs map[string][]int64
+	}{
+		{
+			file:    "TransformerEncoder.onnx",
+			inputs:  map[string][]int64{"encoder_input": {batch, 100, 106}, "key_mask": {batch, 1, 1, 100}},
+			outputs: map[string][]int64{"encoder_output": {batch, 100, 512}},
+		},
+		{
+			file:    "TransformerDecoder.onnx",
+			inputs:  map[string][]int64{"encoder_output": {batch, 100, 512}, "decoder_input": {batch, 100}, "key_mask": {batch, 1, 1, 100}},
+			outputs: map[string][]int64{"modulo_1091": {batch, 100, 1091}, "modulo_1093": {batch, 100, 1093}, "modulo_1097": {batch, 100, 1097}},
+		},
+	}
+
+	dir := modelDir()
+	for _, s := range specs {
+		t.Run(s.file, func(t *testing.T) {
+			m, err := LoadFile(filepath.Join(dir, s.file))
+			if err != nil {
+				t.Fatalf("LoadFile: %v", err)
+			}
+			if _, err := FoldBatchNorm(&m.Graph); err != nil {
+				t.Fatalf("FoldBatchNorm: %v", err)
+			}
+			if _, err := FoldConstants(&m.Graph); err != nil {
+				t.Fatalf("FoldConstants: %v", err)
+			}
+			if err := SetBatchSize(&m.Graph, batch); err != nil {
+				t.Fatalf("SetBatchSize: %v", err)
+			}
+			si, err := InferShapes(&m.Graph)
+			if err != nil {
+				t.Fatalf("InferShapes: %v", err)
+			}
+			for name, want := range s.inputs {
+				got := si.Values[name].Shape
+				if !slices.Equal(got, want) {
+					t.Fatalf("input %s shape: got %v, want %v", name, got, want)
+				}
+			}
+			for name, want := range s.outputs {
+				got := si.Values[name].Shape
+				if !slices.Equal(got, want) {
+					t.Fatalf("output %s shape: got %v, want %v", name, got, want)
+				}
+			}
+			for _, n := range m.Graph.Nodes {
+				for _, out := range n.Outputs {
+					if out == "" {
+						continue
+					}
+					vi, ok := si.Values[out]
+					if !ok {
+						t.Fatalf("missing inferred value for %s (%s)", out, n.OpType)
+					}
+					for _, d := range vi.Shape {
+						if d < 0 {
+							t.Fatalf("unresolved dim in %s (%s): %v", out, n.OpType, vi.Shape)
+						}
+					}
+				}
+			}
+		})
+	}
+}
