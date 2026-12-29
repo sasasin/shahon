@@ -160,7 +160,7 @@ type UnaryPC struct {
 }
 
 // BuildUnaryOp generates an elementwise FP32 unary kernel.
-// Supported ops: "sigmoid", "exp", "erf".
+// Supported ops: "sigmoid", "exp", "erf", "silu", "gelu".
 func BuildUnaryOp(op string) []uint32 {
 	kb := NewKernelBuilder(256, []uint32{PCTypeU64, PCTypeU64, PCTypeU32}, []uint32{0, 8, 16}, false)
 	kb.BeginMain(256)
@@ -198,6 +198,10 @@ func BuildUnaryOp(op string) []uint32 {
 			poly = kb.FMul(poly, t)
 			mag := kb.FSub(kb.CF1, kb.FMul(poly, kb.Exp(kb.FNeg(kb.FMul(ax, ax)))))
 			y = kb.Select(kb.TF32, kb.FLt(x, kb.CF0), kb.FNeg(mag), mag)
+		case "silu":
+			y = kb.applyActivation(x, kb.C1)
+		case "gelu":
+			y = kb.applyActivation(x, kb.C2)
 		default:
 			panic("unknown unary op: " + op)
 		}
@@ -263,7 +267,7 @@ func BuildWhereF32() []uint32 {
 	return kb.EndMain()
 }
 
-// BatchedGEMMPC is the push-constant layout for BuildBatchedGEMM (60 bytes).
+// BatchedGEMMPC is the push-constant layout for BuildBatchedGEMM (64 bytes).
 // BiasMode: 0=none, 1=bias[m] (Conv bias), 2=bias[n] (Linear/Add bias).
 type BatchedGEMMPC struct {
 	AddrA    uint64
@@ -277,6 +281,7 @@ type BatchedGEMMPC struct {
 	StrideB  uint32
 	StrideC  uint32
 	BiasMode uint32
+	ActMode  uint32
 }
 
 // BuildBatchedGEMM generates a 16x16 shared-memory tiled FP32 batched GEMM kernel.
@@ -284,9 +289,9 @@ type BatchedGEMMPC struct {
 func BuildBatchedGEMM() []uint32 {
 	types := []uint32{
 		PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64,
-		PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32,
+		PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32,
 	}
-	offsets := []uint32{0, 8, 16, 24, 32, 36, 40, 44, 48, 52, 56}
+	offsets := []uint32{0, 8, 16, 24, 32, 36, 40, 44, 48, 52, 56, 60}
 	kb := NewKernelBuilder(256, types, offsets, false)
 	smemA, ptrA := kb.DeclareWorkgroupF32(256)
 	smemB, ptrB := kb.DeclareWorkgroupF32(256)
@@ -303,6 +308,7 @@ func BuildBatchedGEMM() []uint32 {
 	strideB := kb.LoadPC(8, kb.TU32)
 	strideC := kb.LoadPC(9, kb.TU32)
 	biasMode := kb.LoadPC(10, kb.TU32)
+	actMode := kb.LoadPC(11, kb.TU32)
 
 	lid := kb.LocalIdx()
 	tx := kb.BitAnd(lid, kb.M.ConstantU32(kb.TU32, 15))
@@ -358,7 +364,7 @@ func BuildBatchedGEMM() []uint32 {
 			kb.StoreLocal(outVar, kb.FAdd(kb.LoadLocal(kb.TF32, outVar), kb.LoadF32(biasBuf, col)))
 		})
 		cIdx := kb.IAdd(baseC, kb.IAdd(kb.IMul(row, N), col))
-		kb.StoreF32(cBuf, cIdx, kb.LoadLocal(kb.TF32, outVar))
+		kb.StoreF32(cBuf, cIdx, kb.applyActivation(kb.LoadLocal(kb.TF32, outVar), actMode))
 	})
 	return kb.EndMain()
 }
@@ -436,7 +442,7 @@ func (kb *KernelBuilder) S32ToS32(u uint32) uint32 {
 	return r
 }
 
-// DepthwiseConv3x3PC is the push-constant layout for BuildDepthwiseConv3x3 (64 bytes).
+// DepthwiseConv3x3PC is the push-constant layout for BuildDepthwiseConv3x3 (72 bytes).
 type DepthwiseConv3x3PC struct {
 	AddrX    uint64
 	AddrW    uint64
@@ -450,15 +456,17 @@ type DepthwiseConv3x3PC struct {
 	Stride   uint32
 	Pad      uint32
 	HasBias  uint32
+	ActMode  uint32
+	Pad0     uint32
 }
 
 // BuildDepthwiseConv3x3 generates a 3x3 depthwise convolution kernel (group == C).
 func BuildDepthwiseConv3x3() []uint32 {
 	types := []uint32{
 		PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64,
-		PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32,
+		PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32,
 	}
-	offsets := []uint32{0, 8, 16, 24, 32, 36, 40, 44, 48, 52, 56, 60}
+	offsets := []uint32{0, 8, 16, 24, 32, 36, 40, 44, 48, 52, 56, 60, 64, 68}
 	kb := NewKernelBuilder(256, types, offsets, false)
 	kb.BeginMain(256)
 
@@ -474,6 +482,7 @@ func BuildDepthwiseConv3x3() []uint32 {
 	stride := kb.LoadPC(9, kb.TU32)
 	pad := kb.LoadPC(10, kb.TU32)
 	hasBias := kb.LoadPC(11, kb.TU32)
+	actMode := kb.LoadPC(12, kb.TU32)
 
 	oHW := kb.IMul(oH, oW)
 	total := kb.IMul(C, oHW)
@@ -514,12 +523,12 @@ func BuildDepthwiseConv3x3() []uint32 {
 				})
 			})
 		})
-		kb.StoreF32(yBuf, gid, kb.LoadLocal(kb.TF32, acc))
+		kb.StoreF32(yBuf, gid, kb.applyActivation(kb.LoadLocal(kb.TF32, acc), actMode))
 	})
 	return kb.EndMain()
 }
 
-// ChannelAffinePC is the push-constant layout for BuildChannelAffine (40 bytes).
+// ChannelAffinePC is the push-constant layout for BuildChannelAffine (48 bytes).
 type ChannelAffinePC struct {
 	AddrX     uint64
 	AddrScale uint64
@@ -527,12 +536,14 @@ type ChannelAffinePC struct {
 	AddrY     uint64
 	C         uint32
 	HW        uint32
+	ActMode   uint32
+	Pad0      uint32
 }
 
-// BuildChannelAffine computes y[c, hw] = x[c, hw] * scale[c] + bias[c].
+// BuildChannelAffine computes y[c, hw] = act(x[c, hw] * scale[c] + bias[c]).
 func BuildChannelAffine() []uint32 {
-	types := []uint32{PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU32, PCTypeU32}
-	offsets := []uint32{0, 8, 16, 24, 32, 36}
+	types := []uint32{PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32}
+	offsets := []uint32{0, 8, 16, 24, 32, 36, 40, 44}
 	kb := NewKernelBuilder(256, types, offsets, false)
 	kb.BeginMain(256)
 
@@ -542,6 +553,7 @@ func BuildChannelAffine() []uint32 {
 	yBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(3, kb.TU64))
 	C := kb.LoadPC(4, kb.TU32)
 	HW := kb.LoadPC(5, kb.TU32)
+	actMode := kb.LoadPC(6, kb.TU32)
 	total := kb.IMul(C, HW)
 	gid := kb.GIdX()
 
@@ -550,7 +562,7 @@ func BuildChannelAffine() []uint32 {
 		x := kb.LoadF32(xBuf, gid)
 		s := kb.LoadF32(sBuf, c)
 		b := kb.LoadF32(bBuf, c)
-		kb.StoreF32(yBuf, gid, kb.FMA(x, s, b))
+		kb.StoreF32(yBuf, gid, kb.applyActivation(kb.FMA(x, s, b), actMode))
 	})
 	return kb.EndMain()
 }

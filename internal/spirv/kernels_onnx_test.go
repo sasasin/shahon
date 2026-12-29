@@ -483,10 +483,12 @@ func runKernelTestSubgroup(t *testing.T, ctx *vk.Context, spv []uint32, pc unsaf
 
 func refAct(x float64, mode uint32) float64 {
 	switch mode {
-	case 1:
+	case ActSiLU:
 		return x / (1.0 + math.Exp(-x))
-	case 2:
+	case ActGELU:
 		return 0.5 * x * (1.0 + math.Erf(x*0.7071067811865475))
+	case ActSigmoid:
+		return 1.0 / (1.0 + math.Exp(-x))
 	default:
 		return x
 	}
@@ -726,4 +728,238 @@ func TestCoopGEMMAndGEMVGPU(t *testing.T) {
 			assertClose(t, tc.name, ySl, want, 1e-4)
 		})
 	}
+}
+
+func TestFusedKernelsGPU(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping GPU fused kernel test in -short mode")
+	}
+	ctx, err := vk.NewContext()
+	if err != nil {
+		t.Fatalf("vk.NewContext: %v", err)
+	}
+	defer ctx.Close()
+
+	t.Run("UnarySiLUAndGELU", func(t *testing.T) {
+		in := []float32{-4, -1.5, -0.5, 0, 0.5, 1.5, 4, 10}
+		inB, _ := allocHostF32(t, ctx, in)
+		defer ctx.DestroyBuffer(inB)
+		outB, outS := allocHostF32(t, ctx, make([]float32, len(in)))
+		defer ctx.DestroyBuffer(outB)
+		pc := UnaryPC{AddrIn: inB.BDA, AddrOut: outB.BDA, N: uint32(len(in))}
+
+		runKernelTest(t, ctx, BuildUnaryOp("silu"), unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), 1, 1, 1)
+		want := make([]float32, len(in))
+		for i, x := range in {
+			want[i] = float32(refAct(float64(x), ActSiLU))
+		}
+		assertClose(t, "silu", outS, want, 1e-5)
+
+		runKernelTest(t, ctx, BuildUnaryOp("gelu"), unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), 1, 1, 1)
+		for i, x := range in {
+			want[i] = float32(refAct(float64(x), ActGELU))
+		}
+		assertClose(t, "gelu", outS, want, 1e-5)
+	})
+
+	t.Run("ContigBinOp", func(t *testing.T) {
+		a := []float32{1, 2, 3, 4, -5, 6}
+		b := []float32{2, -4, 1.5, 8, 2.5, -3}
+		aB, _ := allocHostF32(t, ctx, a)
+		defer ctx.DestroyBuffer(aB)
+		bB, _ := allocHostF32(t, ctx, b)
+		defer ctx.DestroyBuffer(bB)
+		oB, oS := allocHostF32(t, ctx, make([]float32, len(a)))
+		defer ctx.DestroyBuffer(oB)
+		pc := ContigBinPC{AddrA: aB.BDA, AddrB: bB.BDA, AddrOut: oB.BDA, N: uint32(len(a))}
+		for _, op := range []string{"add", "sub", "mul", "div"} {
+			runKernelTest(t, ctx, BuildContiguousBinOp(op), unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), 1, 1, 1)
+			want := make([]float32, len(a))
+			for i := range a {
+				switch op {
+				case "add":
+					want[i] = a[i] + b[i]
+				case "sub":
+					want[i] = a[i] - b[i]
+				case "mul":
+					want[i] = a[i] * b[i]
+				case "div":
+					want[i] = a[i] / b[i]
+				}
+			}
+			assertClose(t, "contig_"+op, oS, want, 1e-6)
+		}
+	})
+
+	t.Run("ChannelMulAndFastCopy", func(t *testing.T) {
+		const C, HW = 5, 300
+		x := make([]float32, C*HW)
+		s := make([]float32, C)
+		for i := range x {
+			x[i] = float32((i%23)-11) * 0.1
+		}
+		for c := range s {
+			s[c] = 0.5 + float32(c)*0.25
+		}
+		xB, _ := allocHostF32(t, ctx, x)
+		defer ctx.DestroyBuffer(xB)
+		sB, _ := allocHostF32(t, ctx, s)
+		defer ctx.DestroyBuffer(sB)
+		yB, yS := allocHostF32(t, ctx, make([]float32, C*HW))
+		defer ctx.DestroyBuffer(yB)
+		pc := ChannelMulPC{AddrX: xB.BDA, AddrScale: sB.BDA, AddrY: yB.BDA, C: C, HW: HW}
+		runKernelTest(t, ctx, BuildChannelMul(), unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), (HW+255)/256, C, 1)
+		want := make([]float32, C*HW)
+		for c := 0; c < C; c++ {
+			for hw := 0; hw < HW; hw++ {
+				want[c*HW+hw] = x[c*HW+hw] * s[c]
+			}
+		}
+		assertClose(t, "chan_mul", yS, want, 1e-6)
+
+		cpB, cpS := allocHostF32(t, ctx, make([]float32, C*HW))
+		defer ctx.DestroyBuffer(cpB)
+		cpc := FastCopyPC{AddrSrc: xB.BDA, AddrDst: cpB.BDA, CountU32: C * HW}
+		runKernelTest(t, ctx, BuildFastCopy(), unsafe.Pointer(&cpc), uint32(unsafe.Sizeof(cpc)), (C*HW+255)/256, 1, 1)
+		assertClose(t, "fast_copy", cpS, x, 0)
+	})
+
+	t.Run("FusedActModes", func(t *testing.T) {
+		// DepthwiseConv3x3 with SiLU, GELU, Sigmoid
+		const C, iH, iW, oH, oW = 4, 5, 5, 5, 5
+		x := make([]float32, C*iH*iW)
+		w := make([]float32, C*9)
+		b := make([]float32, C)
+		for i := range x {
+			x[i] = float32((i%13)-6) * 0.15
+		}
+		for i := range w {
+			w[i] = float32((i%7)-3) * 0.2
+		}
+		for i := range b {
+			b[i] = float32(i) * 0.1
+		}
+		xB, _ := allocHostF32(t, ctx, x)
+		defer ctx.DestroyBuffer(xB)
+		wB, _ := allocHostF32(t, ctx, w)
+		defer ctx.DestroyBuffer(wB)
+		bB, _ := allocHostF32(t, ctx, b)
+		defer ctx.DestroyBuffer(bB)
+		yB, yS := allocHostF32(t, ctx, make([]float32, C*oH*oW))
+		defer ctx.DestroyBuffer(yB)
+		dwSPV := BuildDepthwiseConv3x3()
+		for _, act := range []uint32{ActSiLU, ActGELU, ActSigmoid} {
+			dwPC := DepthwiseConv3x3PC{
+				AddrX: xB.BDA, AddrW: wB.BDA, AddrBias: bB.BDA, AddrY: yB.BDA,
+				C: C, IH: iH, IW: iW, OH: oH, OW: oW, Stride: 1, Pad: 1, HasBias: 1, ActMode: act,
+			}
+			runKernelTest(t, ctx, dwSPV, unsafe.Pointer(&dwPC), uint32(unsafe.Sizeof(dwPC)), (C*oH*oW+255)/256, 1, 1)
+			want := make([]float32, C*oH*oW)
+			for c := 0; c < C; c++ {
+				for oh := 0; oh < oH; oh++ {
+					for ow := 0; ow < oW; ow++ {
+						s := float64(b[c])
+						for kh := 0; kh < 3; kh++ {
+							for kw := 0; kw < 3; kw++ {
+								ih := oh + kh - 1
+								iw := ow + kw - 1
+								if ih >= 0 && ih < iH && iw >= 0 && iw < iW {
+									s += float64(x[(c*iH+ih)*iW+iw]) * float64(w[c*9+kh*3+kw])
+								}
+							}
+						}
+						want[(c*oH+oh)*oW+ow] = float32(refAct(s, act))
+					}
+				}
+			}
+			assertClose(t, "dw_act", yS, want, 1e-5)
+		}
+
+		// ChannelAffine with SiLU, GELU, Sigmoid
+		caSPV := BuildChannelAffine()
+		for _, act := range []uint32{ActSiLU, ActGELU, ActSigmoid} {
+			caPC := ChannelAffinePC{
+				AddrX: xB.BDA, AddrScale: bB.BDA, AddrBias: bB.BDA, AddrY: yB.BDA,
+				C: C, HW: iH * iW, ActMode: act,
+			}
+			runKernelTest(t, ctx, caSPV, unsafe.Pointer(&caPC), uint32(unsafe.Sizeof(caPC)), (C*iH*iW+255)/256, 1, 1)
+			want := make([]float32, C*iH*iW)
+			for c := 0; c < C; c++ {
+				for hw := 0; hw < iH*iW; hw++ {
+					want[c*iH*iW+hw] = float32(refAct(float64(x[c*iH*iW+hw])*float64(b[c])+float64(b[c]), act))
+				}
+			}
+			assertClose(t, "chan_affine_act", yS, want, 1e-5)
+		}
+
+		// BatchedGEMM with bias[n] + SiLU/GELU/Sigmoid
+		const M, N, K = 7, 9, 11
+		a := make([]float32, M*K)
+		matB := make([]float32, K*N)
+		bn := make([]float32, N)
+		for i := range a {
+			a[i] = float32((i%9)-4) * 0.1
+		}
+		for i := range matB {
+			matB[i] = float32((i%11)-5) * 0.1
+		}
+		for i := range bn {
+			bn[i] = float32(i-4) * 0.05
+		}
+		aB, _ := allocHostF32(t, ctx, a)
+		defer ctx.DestroyBuffer(aB)
+		matBB, _ := allocHostF32(t, ctx, matB)
+		defer ctx.DestroyBuffer(matBB)
+		bnB, _ := allocHostF32(t, ctx, bn)
+		defer ctx.DestroyBuffer(bnB)
+		cB, cS := allocHostF32(t, ctx, make([]float32, M*N))
+		defer ctx.DestroyBuffer(cB)
+		gmSPV := BuildBatchedGEMM()
+		for _, act := range []uint32{ActSiLU, ActGELU, ActSigmoid} {
+			gmPC := BatchedGEMMPC{
+				AddrA: aB.BDA, AddrB: matBB.BDA, AddrBias: bnB.BDA, AddrC: cB.BDA,
+				M: M, N: N, K: K, BiasMode: 2, ActMode: act,
+			}
+			runKernelTest(t, ctx, gmSPV, unsafe.Pointer(&gmPC), uint32(unsafe.Sizeof(gmPC)), 1, 1, 1)
+			want := make([]float32, M*N)
+			for m := 0; m < M; m++ {
+				for n := 0; n < N; n++ {
+					s := float64(bn[n])
+					for k := 0; k < K; k++ {
+						s += float64(a[m*K+k]) * float64(matB[k*N+n])
+					}
+					want[m*N+n] = float32(refAct(s, act))
+				}
+			}
+			assertClose(t, "gemm_act", cS, want, 1e-5)
+		}
+
+		// GEMV with Sigmoid
+		gvSPV := BuildGEMV()
+		xVec := make([]float32, K)
+		for i := range xVec {
+			xVec[i] = float32(i-5) * 0.1
+		}
+		xvB, _ := allocHostF32(t, ctx, xVec)
+		defer ctx.DestroyBuffer(xvB)
+		bm := make([]float32, M)
+		for i := range bm {
+			bm[i] = float32(i-3) * 0.1
+		}
+		bmB, _ := allocHostF32(t, ctx, bm)
+		defer ctx.DestroyBuffer(bmB)
+		gvOutB, gvOutS := allocHostF32(t, ctx, make([]float32, M))
+		defer ctx.DestroyBuffer(gvOutB)
+		gvPC := GEMVPC{AddrA: aB.BDA, AddrX: xvB.BDA, AddrBias: bmB.BDA, AddrY: gvOutB.BDA, M: M, K: K, HasBias: 1, ActMode: ActSigmoid}
+		runKernelTestSubgroup(t, ctx, gvSPV, unsafe.Pointer(&gvPC), uint32(unsafe.Sizeof(gvPC)), 32, M, 1, 1)
+		wantGV := make([]float32, M)
+		for m := 0; m < M; m++ {
+			s := float64(bm[m])
+			for k := 0; k < K; k++ {
+				s += float64(a[m*K+k]) * float64(xVec[k])
+			}
+			wantGV[m] = float32(refAct(s, ActSigmoid))
+		}
+		assertClose(t, "gemv_sigmoid", gvOutS, wantGV, 1e-5)
+	})
 }

@@ -1,5 +1,13 @@
 package spirv
 
+// Activation modes supported by fused kernels.
+const (
+	ActNone    uint32 = 0
+	ActSiLU    uint32 = 1
+	ActGELU    uint32 = 2
+	ActSigmoid uint32 = 3
+)
+
 // CastF16PadPC is the push-constant layout for BuildCastF32ToF16Pad (40 bytes).
 // Converts [Batch, Rows, Cols] FP32 -> [Batch, RowsPad, ColsPad] FP16 (ColsPad must be even).
 type CastF16PadPC struct {
@@ -113,6 +121,12 @@ func (kb *KernelBuilder) applyActivation(val, actMode uint32) uint32 {
 		mag := kb.FSub(kb.CF1, kb.FMul(poly, kb.Exp(kb.FNeg(kb.FMul(az, az)))))
 		erfv := kb.Select(kb.TF32, kb.FLt(z, kb.CF0), kb.FNeg(mag), mag)
 		kb.StoreLocal(out, kb.FMul(half, kb.FMul(val, kb.FAdd(kb.CF1, erfv))))
+	})
+	kb.If(kb.IEq(actMode, kb.C3), func() {
+		lo := kb.M.ConstantF32(kb.TF32, -80.0)
+		hi := kb.M.ConstantF32(kb.TF32, 80.0)
+		xc := kb.FClamp(val, lo, hi)
+		kb.StoreLocal(out, kb.FDiv(kb.CF1, kb.FAdd(kb.CF1, kb.Exp(kb.FNeg(xc)))))
 	})
 	return kb.LoadLocal(kb.TF32, out)
 }

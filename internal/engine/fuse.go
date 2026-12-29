@@ -1,0 +1,574 @@
+package engine
+
+import (
+	"math"
+
+	"github.com/sasasin/ftcn-ocr/internal/onnx"
+	"github.com/sasasin/ftcn-ocr/internal/spirv"
+)
+
+const attrFusedAct = "ftcn_act"
+
+// FusionStats summarizes how many operator fusions were applied to a graph.
+type FusionStats struct {
+	MatMulBias   int
+	ConvSiLU     int
+	BNSiLU       int
+	MatMulSiLU   int
+	ConvGELU     int
+	BNGELU       int
+	ConvSigmoid  int
+	BNSigmoid    int
+	StandaloneSiLU int
+	StandaloneGELU int
+	RemovedNodes int
+}
+
+func setNodeAct(n *onnx.Node, act uint32) {
+	if n.Attrs == nil {
+		n.Attrs = make(map[string]*onnx.Attribute, 1)
+	}
+	n.Attrs[attrFusedAct] = &onnx.Attribute{
+		Name: attrFusedAct,
+		Type: onnx.AttrInt,
+		I:    int64(act),
+	}
+}
+
+func buildUseCounts(g *onnx.Graph) map[string]int {
+	uses := make(map[string]int, len(g.Nodes)*2+len(g.Outputs))
+	for _, n := range g.Nodes {
+		for _, inp := range n.Inputs {
+			if inp != "" {
+				uses[inp]++
+			}
+		}
+	}
+	for _, out := range g.Outputs {
+		if out.Name != "" {
+			uses[out.Name]++
+		}
+	}
+	return uses
+}
+
+func buildNodeIndex(g *onnx.Graph) (byOut map[string]int, consumers map[string][]int) {
+	byOut = make(map[string]int, len(g.Nodes))
+	consumers = make(map[string][]int, len(g.Nodes)*2)
+	for i, n := range g.Nodes {
+		if len(n.Outputs) == 1 && n.Outputs[0] != "" {
+			byOut[n.Outputs[0]] = i
+		}
+		for _, inp := range n.Inputs {
+			if inp != "" {
+				consumers[inp] = append(consumers[inp], i)
+			}
+		}
+	}
+	return byOut, consumers
+}
+
+func compactNodes(g *onnx.Graph, removed []bool) int {
+	nRemoved := 0
+	kept := make([]*onnx.Node, 0, len(g.Nodes))
+	for i, n := range g.Nodes {
+		if removed[i] {
+			nRemoved++
+			continue
+		}
+		kept = append(kept, n)
+	}
+	g.Nodes = kept
+	return nRemoved
+}
+
+func isConstScalarNear(si *onnx.ShapeInfo, name string, target, tol float64) bool {
+	t, ok := si.Constants[name]
+	if !ok || t.DataType != onnx.DTypeFloat || t.NumElements() != 1 {
+		return false
+	}
+	fs, err := t.AsFloat32()
+	if err != nil || len(fs) != 1 {
+		return false
+	}
+	return math.Abs(float64(fs[0])-target) <= tol
+}
+
+func isLastAxisBias(si *onnx.ShapeInfo, biasName string, nDim int64) bool {
+	t, ok := si.Constants[biasName]
+	if !ok || t.DataType != onnx.DTypeFloat {
+		return false
+	}
+	vi, ok := si.Values[biasName]
+	if !ok || len(vi.Shape) == 0 {
+		return false
+	}
+	if numElems(vi.Shape) != nDim {
+		return false
+	}
+	for i := 0; i < len(vi.Shape)-1; i++ {
+		if vi.Shape[i] != 1 {
+			return false
+		}
+	}
+	return vi.Shape[len(vi.Shape)-1] == nDim
+}
+
+func isCommutativePair(n *onnx.Node, a, b string) bool {
+	if len(n.Inputs) != 2 {
+		return false
+	}
+	return (n.Inputs[0] == a && n.Inputs[1] == b) || (n.Inputs[0] == b && n.Inputs[1] == a)
+}
+
+func otherInput(n *onnx.Node, x string) (string, bool) {
+	if len(n.Inputs) != 2 {
+		return "", false
+	}
+	if n.Inputs[0] == x {
+		return n.Inputs[1], true
+	}
+	if n.Inputs[1] == x {
+		return n.Inputs[0], true
+	}
+	return "", false
+}
+
+// matchGELUChain checks whether x feeds a 5-node erf GELU pattern:
+//
+//	d = Div(x, sqrt2) -> e = Erf(d) -> a = Add(e, 1) -> two Muls combining (x, a, 0.5).
+//
+// It returns the node indices [d, e, a, m1, m2] and true if matched.
+func matchGELUChain(
+	g *onnx.Graph,
+	si *onnx.ShapeInfo,
+	uses map[string]int,
+	consumers map[string][]int,
+	x string,
+	dIdx int,
+	removed []bool,
+) (idx [5]int, ok bool) {
+	d := g.Nodes[dIdx]
+	if removed[dIdx] || d.OpType != "Div" || len(d.Inputs) != 2 || len(d.Outputs) != 1 {
+		return idx, false
+	}
+	if d.Inputs[0] != x || !isConstScalarNear(si, d.Inputs[1], math.Sqrt2, 1e-4) {
+		return idx, false
+	}
+	dOut := d.Outputs[0]
+	if uses[dOut] != 1 || len(consumers[dOut]) != 1 {
+		return idx, false
+	}
+
+	eIdx := consumers[dOut][0]
+	e := g.Nodes[eIdx]
+	if removed[eIdx] || e.OpType != "Erf" || len(e.Inputs) != 1 || len(e.Outputs) != 1 || e.Inputs[0] != dOut {
+		return idx, false
+	}
+	eOut := e.Outputs[0]
+	if uses[eOut] != 1 || len(consumers[eOut]) != 1 {
+		return idx, false
+	}
+
+	aIdx := consumers[eOut][0]
+	a := g.Nodes[aIdx]
+	if removed[aIdx] || a.OpType != "Add" || len(a.Inputs) != 2 || len(a.Outputs) != 1 {
+		return idx, false
+	}
+	cOne, okOne := otherInput(a, eOut)
+	if !okOne || !isConstScalarNear(si, cOne, 1.0, 1e-5) {
+		return idx, false
+	}
+	aOut := a.Outputs[0]
+	if uses[aOut] != 1 || len(consumers[aOut]) != 1 {
+		return idx, false
+	}
+
+	m1Idx := consumers[aOut][0]
+	m1 := g.Nodes[m1Idx]
+	if removed[m1Idx] || m1.OpType != "Mul" || len(m1.Inputs) != 2 || len(m1.Outputs) != 1 {
+		return idx, false
+	}
+
+	// Case 1: m1 = Mul(x, aOut) -> m2 = Mul(m1Out, 0.5)
+	if isCommutativePair(m1, x, aOut) {
+		m1Out := m1.Outputs[0]
+		if uses[m1Out] != 1 || len(consumers[m1Out]) != 1 {
+			return idx, false
+		}
+		m2Idx := consumers[m1Out][0]
+		m2 := g.Nodes[m2Idx]
+		if removed[m2Idx] || m2.OpType != "Mul" || len(m2.Inputs) != 2 || len(m2.Outputs) != 1 {
+			return idx, false
+		}
+		cHalf, okH := otherInput(m2, m1Out)
+		if !okH || !isConstScalarNear(si, cHalf, 0.5, 1e-5) {
+			return idx, false
+		}
+		return [5]int{dIdx, eIdx, aIdx, m1Idx, m2Idx}, true
+	}
+
+	// Case 2: m1 = Mul(aOut, 0.5) -> m2 = Mul(x, m1Out)
+	if cHalf, okH := otherInput(m1, aOut); okH && isConstScalarNear(si, cHalf, 0.5, 1e-5) {
+		m1Out := m1.Outputs[0]
+		if uses[m1Out] != 1 || len(consumers[m1Out]) != 1 {
+			return idx, false
+		}
+		m2Idx := consumers[m1Out][0]
+		m2 := g.Nodes[m2Idx]
+		if removed[m2Idx] || m2.OpType != "Mul" || len(m2.Inputs) != 2 || len(m2.Outputs) != 1 {
+			return idx, false
+		}
+		if !isCommutativePair(m2, x, m1Out) {
+			return idx, false
+		}
+		return [5]int{dIdx, eIdx, aIdx, m1Idx, m2Idx}, true
+	}
+
+	return idx, false
+}
+
+// matchGELUChainAlt checks Case 3: m1 = Mul(x, 0.5) -> m2 = Mul(m1Out, aOut).
+func matchGELUChainAlt(
+	g *onnx.Graph,
+	si *onnx.ShapeInfo,
+	uses map[string]int,
+	consumers map[string][]int,
+	x string,
+	dIdx int,
+	removed []bool,
+) (idx [5]int, ok bool) {
+	d := g.Nodes[dIdx]
+	if removed[dIdx] || d.OpType != "Div" || len(d.Inputs) != 2 || len(d.Outputs) != 1 {
+		return idx, false
+	}
+	if d.Inputs[0] != x || !isConstScalarNear(si, d.Inputs[1], math.Sqrt2, 1e-4) {
+		return idx, false
+	}
+	dOut := d.Outputs[0]
+	if uses[dOut] != 1 || len(consumers[dOut]) != 1 {
+		return idx, false
+	}
+
+	eIdx := consumers[dOut][0]
+	e := g.Nodes[eIdx]
+	if removed[eIdx] || e.OpType != "Erf" || len(e.Inputs) != 1 || len(e.Outputs) != 1 || e.Inputs[0] != dOut {
+		return idx, false
+	}
+	eOut := e.Outputs[0]
+	if uses[eOut] != 1 || len(consumers[eOut]) != 1 {
+		return idx, false
+	}
+
+	aIdx := consumers[eOut][0]
+	a := g.Nodes[aIdx]
+	if removed[aIdx] || a.OpType != "Add" || len(a.Inputs) != 2 || len(a.Outputs) != 1 {
+		return idx, false
+	}
+	cOne, okOne := otherInput(a, eOut)
+	if !okOne || !isConstScalarNear(si, cOne, 1.0, 1e-5) {
+		return idx, false
+	}
+	aOut := a.Outputs[0]
+	if uses[aOut] != 1 || len(consumers[aOut]) != 1 {
+		return idx, false
+	}
+
+	m2Idx := consumers[aOut][0]
+	m2 := g.Nodes[m2Idx]
+	if removed[m2Idx] || m2.OpType != "Mul" || len(m2.Inputs) != 2 || len(m2.Outputs) != 1 {
+		return idx, false
+	}
+	m1Out, okM1 := otherInput(m2, aOut)
+	if !okM1 || uses[m1Out] != 1 {
+		return idx, false
+	}
+	m1Idx := -1
+	for _, c := range consumers[x] {
+		if !removed[c] && len(g.Nodes[c].Outputs) == 1 && g.Nodes[c].Outputs[0] == m1Out {
+			m1Idx = c
+			break
+		}
+	}
+	if m1Idx < 0 {
+		return idx, false
+	}
+	m1 := g.Nodes[m1Idx]
+	if m1.OpType != "Mul" || len(m1.Inputs) != 2 {
+		return idx, false
+	}
+	cHalf, okH := otherInput(m1, x)
+	if !okH || !isConstScalarNear(si, cHalf, 0.5, 1e-5) {
+		return idx, false
+	}
+	return [5]int{dIdx, eIdx, aIdx, m1Idx, m2Idx}, true
+}
+
+// FuseGraph fuses MatMul+BiasAdd, producer+SiLU/GELU/Sigmoid, and standalone SiLU/GELU
+// patterns in place while preserving si.Values for all surviving node outputs.
+// Must be called after FoldBatchNorm, FoldConstants, and InferShapes, and before VRAM planning.
+func FuseGraph(g *onnx.Graph, si *onnx.ShapeInfo) FusionStats {
+	var stats FusionStats
+
+	// Pass 1: MatMul + BiasAdd (last-axis constant float bias).
+	{
+		uses := buildUseCounts(g)
+		_, consumers := buildNodeIndex(g)
+		removed := make([]bool, len(g.Nodes))
+		for i, n := range g.Nodes {
+			if removed[i] || n.OpType != "MatMul" || len(n.Inputs) != 2 || len(n.Outputs) != 1 {
+				continue
+			}
+			if n.AttrInt(attrFusedAct, 0) != 0 {
+				continue
+			}
+			mmOut := n.Outputs[0]
+			if uses[mmOut] != 1 || len(consumers[mmOut]) != 1 {
+				continue
+			}
+			addIdx := consumers[mmOut][0]
+			if removed[addIdx] || addIdx <= i {
+				continue
+			}
+			add := g.Nodes[addIdx]
+			if add.OpType != "Add" || len(add.Inputs) != 2 || len(add.Outputs) != 1 {
+				continue
+			}
+			biasName, ok := otherInput(add, mmOut)
+			if !ok {
+				continue
+			}
+			mmVI, okMM := si.Values[mmOut]
+			addVI, okAdd := si.Values[add.Outputs[0]]
+			if !okMM || !okAdd || len(mmVI.Shape) < 2 || len(addVI.Shape) != len(mmVI.Shape) {
+				continue
+			}
+			nDim := mmVI.Shape[len(mmVI.Shape)-1]
+			if !isLastAxisBias(si, biasName, nDim) {
+				continue
+			}
+			sameShape := true
+			for k := range mmVI.Shape {
+				if mmVI.Shape[k] != addVI.Shape[k] {
+					sameShape = false
+					break
+				}
+			}
+			if !sameShape {
+				continue
+			}
+			n.Inputs = append(n.Inputs, biasName)
+			n.Outputs[0] = add.Outputs[0]
+			removed[addIdx] = true
+			stats.MatMulBias++
+		}
+		stats.RemovedNodes += compactNodes(g, removed)
+	}
+
+	// Pass 2: Producer (Conv / BatchNormalization / MatMul) + SiLU.
+	{
+		uses := buildUseCounts(g)
+		_, consumers := buildNodeIndex(g)
+		removed := make([]bool, len(g.Nodes))
+		for i, n := range g.Nodes {
+			if removed[i] || len(n.Outputs) != 1 {
+				continue
+			}
+			if n.OpType != "Conv" && n.OpType != "BatchNormalization" && n.OpType != "MatMul" {
+				continue
+			}
+			if n.AttrInt(attrFusedAct, 0) != 0 {
+				continue
+			}
+			pOut := n.Outputs[0]
+			if uses[pOut] != 2 || len(consumers[pOut]) != 2 {
+				continue
+			}
+			c0, c1 := consumers[pOut][0], consumers[pOut][1]
+			if removed[c0] || removed[c1] || c0 <= i || c1 <= i {
+				continue
+			}
+			sigIdx, mulIdx := -1, -1
+			if g.Nodes[c0].OpType == "Sigmoid" && g.Nodes[c1].OpType == "Mul" {
+				sigIdx, mulIdx = c0, c1
+			} else if g.Nodes[c1].OpType == "Sigmoid" && g.Nodes[c0].OpType == "Mul" {
+				sigIdx, mulIdx = c1, c0
+			} else {
+				continue
+			}
+			sig, mul := g.Nodes[sigIdx], g.Nodes[mulIdx]
+			if len(sig.Inputs) != 1 || len(sig.Outputs) != 1 || len(mul.Inputs) != 2 || len(mul.Outputs) != 1 {
+				continue
+			}
+			sigOut := sig.Outputs[0]
+			if uses[sigOut] != 1 || !isCommutativePair(mul, pOut, sigOut) {
+				continue
+			}
+			setNodeAct(n, spirv.ActSiLU)
+			n.Outputs[0] = mul.Outputs[0]
+			removed[sigIdx] = true
+			removed[mulIdx] = true
+			switch n.OpType {
+			case "Conv":
+				stats.ConvSiLU++
+			case "BatchNormalization":
+				stats.BNSiLU++
+			case "MatMul":
+				stats.MatMulSiLU++
+			}
+		}
+		stats.RemovedNodes += compactNodes(g, removed)
+	}
+
+	// Pass 3: Producer (Conv / BatchNormalization) + 5-node erf GELU.
+	{
+		uses := buildUseCounts(g)
+		_, consumers := buildNodeIndex(g)
+		removed := make([]bool, len(g.Nodes))
+		for i, n := range g.Nodes {
+			if removed[i] || len(n.Outputs) != 1 {
+				continue
+			}
+			if n.OpType != "Conv" && n.OpType != "BatchNormalization" {
+				continue
+			}
+			if n.AttrInt(attrFusedAct, 0) != 0 {
+				continue
+			}
+			pOut := n.Outputs[0]
+			if uses[pOut] != 2 || len(consumers[pOut]) != 2 {
+				continue
+			}
+			var matched [5]int
+			ok := false
+			for _, cIdx := range consumers[pOut] {
+				if cIdx <= i {
+					continue
+				}
+				if m, okM := matchGELUChain(g, si, uses, consumers, pOut, cIdx, removed); okM {
+					matched, ok = m, true
+					break
+				}
+				if m, okM := matchGELUChainAlt(g, si, uses, consumers, pOut, cIdx, removed); okM {
+					matched, ok = m, true
+					break
+				}
+			}
+			if !ok {
+				continue
+			}
+			setNodeAct(n, spirv.ActGELU)
+			n.Outputs[0] = g.Nodes[matched[4]].Outputs[0]
+			for _, ri := range matched {
+				removed[ri] = true
+			}
+			if n.OpType == "Conv" {
+				stats.ConvGELU++
+			} else {
+				stats.BNGELU++
+			}
+		}
+		stats.RemovedNodes += compactNodes(g, removed)
+	}
+
+	// Pass 4: Producer (Conv / BatchNormalization) + Sigmoid.
+	{
+		uses := buildUseCounts(g)
+		_, consumers := buildNodeIndex(g)
+		removed := make([]bool, len(g.Nodes))
+		for i, n := range g.Nodes {
+			if removed[i] || len(n.Outputs) != 1 {
+				continue
+			}
+			if n.OpType != "Conv" && n.OpType != "BatchNormalization" {
+				continue
+			}
+			if n.AttrInt(attrFusedAct, 0) != 0 {
+				continue
+			}
+			pOut := n.Outputs[0]
+			if uses[pOut] != 1 || len(consumers[pOut]) != 1 {
+				continue
+			}
+			sigIdx := consumers[pOut][0]
+			if removed[sigIdx] || sigIdx <= i {
+				continue
+			}
+			sig := g.Nodes[sigIdx]
+			if sig.OpType != "Sigmoid" || len(sig.Inputs) != 1 || len(sig.Outputs) != 1 || sig.Inputs[0] != pOut {
+				continue
+			}
+			setNodeAct(n, spirv.ActSigmoid)
+			n.Outputs[0] = sig.Outputs[0]
+			removed[sigIdx] = true
+			if n.OpType == "Conv" {
+				stats.ConvSigmoid++
+			} else {
+				stats.BNSigmoid++
+			}
+		}
+		stats.RemovedNodes += compactNodes(g, removed)
+	}
+
+	// Pass 5: Residual standalone SiLU and GELU.
+	{
+		uses := buildUseCounts(g)
+		_, consumers := buildNodeIndex(g)
+		removed := make([]bool, len(g.Nodes))
+		for i, n := range g.Nodes {
+			if removed[i] || n.OpType != "Sigmoid" || len(n.Inputs) != 1 || len(n.Outputs) != 1 {
+				continue
+			}
+			sigOut := n.Outputs[0]
+			if uses[sigOut] != 1 || len(consumers[sigOut]) != 1 {
+				continue
+			}
+			mulIdx := consumers[sigOut][0]
+			if removed[mulIdx] || mulIdx <= i {
+				continue
+			}
+			mul := g.Nodes[mulIdx]
+			if mul.OpType != "Mul" || len(mul.Inputs) != 2 || len(mul.Outputs) != 1 {
+				continue
+			}
+			x := n.Inputs[0]
+			if !isCommutativePair(mul, x, sigOut) {
+				continue
+			}
+			mul.OpType = "SiLU"
+			mul.Inputs = []string{x}
+			removed[i] = true
+			stats.StandaloneSiLU++
+		}
+		stats.RemovedNodes += compactNodes(g, removed)
+	}
+
+	{
+		uses := buildUseCounts(g)
+		_, consumers := buildNodeIndex(g)
+		removed := make([]bool, len(g.Nodes))
+		for i, n := range g.Nodes {
+			if removed[i] || n.OpType != "Div" || len(n.Inputs) != 2 || len(n.Outputs) != 1 {
+				continue
+			}
+			x := n.Inputs[0]
+			matched, ok := matchGELUChain(g, si, uses, consumers, x, i, removed)
+			if !ok {
+				matched, ok = matchGELUChainAlt(g, si, uses, consumers, x, i, removed)
+			}
+			if !ok {
+				continue
+			}
+			m2 := g.Nodes[matched[4]]
+			m2.OpType = "GELU"
+			m2.Inputs = []string{x}
+			for k := 0; k < 4; k++ {
+				removed[matched[k]] = true
+			}
+			stats.StandaloneGELU++
+		}
+		stats.RemovedNodes += compactNodes(g, removed)
+	}
+
+	return stats
+}
