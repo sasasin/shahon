@@ -1,0 +1,101 @@
+package spirv
+
+import (
+	"encoding/binary"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"testing"
+)
+
+func TestAllKernelsPassSpirvVal(t *testing.T) {
+	spirvVal, err := exec.LookPath("spirv-val")
+	if err != nil {
+		t.Skip("spirv-val not installed")
+	}
+
+	cases := []struct {
+		name  string
+		build func() []uint32
+	}{
+		// kernels_onnx.go
+		{"broadcast_add", func() []uint32 { return BuildBroadcastBinOp("add") }},
+		{"broadcast_sub", func() []uint32 { return BuildBroadcastBinOp("sub") }},
+		{"broadcast_mul", func() []uint32 { return BuildBroadcastBinOp("mul") }},
+		{"broadcast_div", func() []uint32 { return BuildBroadcastBinOp("div") }},
+		{"broadcast_less", func() []uint32 { return BuildBroadcastBinOp("less") }},
+		{"unary_sigmoid", func() []uint32 { return BuildUnaryOp("sigmoid") }},
+		{"unary_silu", func() []uint32 { return BuildUnaryOp("silu") }},
+		{"unary_gelu", func() []uint32 { return BuildUnaryOp("gelu") }},
+		{"unary_exp", func() []uint32 { return BuildUnaryOp("exp") }},
+		{"unary_erf", func() []uint32 { return BuildUnaryOp("erf") }},
+		{"where_f32", BuildWhereF32},
+		{"batched_gemm", BuildBatchedGEMM},
+		{"im2col_3x3", BuildIm2Col3x3},
+		{"dw_conv3x3", BuildDepthwiseConv3x3},
+		{"channel_affine", BuildChannelAffine},
+		{"reduce_mean_hw", BuildReduceMeanHW},
+		{"resize_bilinear", BuildResizeBilinearAlignCorners},
+		{"pad2d_constant", BuildPad2DConstant},
+		{"maxpool_3x3", BuildMaxPool3x3},
+		{"layer_norm", BuildLayerNorm},
+		{"softmax_last_axis", BuildSoftmaxLastAxis},
+		{"transpose_4d", BuildTranspose4D},
+		{"mod_i64", BuildModI64},
+		{"gather_axis0_i64", BuildGatherAxis0I64},
+		{"gather_scalar_axis", BuildGatherScalarAxis},
+
+		// kernels_fused.go
+		{"contig_add", func() []uint32 { return BuildContiguousBinOp("add") }},
+		{"contig_sub", func() []uint32 { return BuildContiguousBinOp("sub") }},
+		{"contig_mul", func() []uint32 { return BuildContiguousBinOp("mul") }},
+		{"contig_div", func() []uint32 { return BuildContiguousBinOp("div") }},
+		{"channel_mul", BuildChannelMul},
+		{"fast_copy", BuildFastCopy},
+		{"softmax_topk5", BuildSoftmaxTopK5},
+		{"unpack_bgr_u8", BuildUnpackBGRU8ToCHWF32},
+		{"pack_det_peaks", BuildPackDetectorPeaks},
+
+		// kernels_coop_gemm.go
+		{"cast_f32_to_f16_pad", BuildCastF32ToF16Pad},
+		{"im2col_3x3_f16", BuildIm2Col3x3F16},
+		{"coop_gemm_f16_64", BuildCoopGEMMF16xF16_64x64},
+		{"coop_gemm_f16_128", BuildCoopGEMMF16xF16_128x128},
+		{"row_gemv_f16", BuildRowGEMVF16},
+		{"gemv", BuildGEMV},
+
+		// kernels_conv3x3.go
+		{"conv3x3_f16_64", BuildImplicitConv3x3F16_64},
+		{"conv3x3_f16_128", BuildImplicitConv3x3F16_128},
+		{"conv3x3_f16_sk_64", BuildImplicitConv3x3F16SplitK_64},
+		{"conv3x3_f16_sk_128", BuildImplicitConv3x3F16SplitK_128},
+		{"reduce_splitk", BuildReduceSplitK},
+		{"conv3x3_smallm", BuildDirectConv3x3SmallM},
+		{"dw_conv3x3_t16", BuildDepthwiseConv3x3Tile16},
+		{"conv3x3_smallm_t16", BuildDirectConv3x3SmallMTile16},
+	}
+
+	tmpDir := t.TempDir()
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			words := tc.build()
+			buf := make([]byte, len(words)*4)
+			for i, w := range words {
+				binary.LittleEndian.PutUint32(buf[i*4:i*4+4], w)
+			}
+			spvPath := filepath.Join(tmpDir, tc.name+".spv")
+			if err := os.WriteFile(spvPath, buf, 0o600); err != nil {
+				t.Fatalf("write %s: %v", spvPath, err)
+			}
+			cmd := exec.Command(spirvVal,
+				"--relax-block-layout",
+				"--workgroup-scalar-block-layout",
+				"--target-env", "vulkan1.4",
+				spvPath,
+			)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("spirv-val failed for %s: %v\n%s", tc.name, err, string(out))
+			}
+		})
+	}
+}

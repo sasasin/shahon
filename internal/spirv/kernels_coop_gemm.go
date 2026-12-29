@@ -317,8 +317,7 @@ func buildCoopGEMMF16xF16(tile128 bool) []uint32 {
 	tPtrFnMatC := kb.M.TypePointer(StorageFunction, tMatC)
 	vC := make([]uint32, numAcc)
 	for i := range vC {
-		vC[i] = kb.M.NewID()
-		kb.M.Op(OpVariable, tPtrFnMatC, vC[i], StorageFunction)
+		vC[i] = kb.DeclareFunctionVar(tPtrFnMatC)
 		kb.M.Op(OpStore, vC[i], cNullC)
 	}
 
@@ -430,12 +429,12 @@ func buildCoopGEMMF16xF16(tile128 bool) []uint32 {
 			a := make([]uint32, hmCount)
 			for hm := uint32(0); hm < hmCount; hm++ {
 				a[hm] = kb.M.NewID()
-				kb.M.Op(OpCooperativeMatrixLoadKHR, tMatA, a[hm], ptrA[hm][ks], cRowMajor, c20)
+				kb.M.Op(OpCooperativeMatrixLoadKHR, tMatA, a[hm], ptrA[hm][ks], cRowMajor, c20, MemAccessNonPrivatePointer)
 			}
 			b0 := kb.M.NewID()
-			kb.M.Op(OpCooperativeMatrixLoadKHR, tMatB, b0, ptrB[0][ks], cRowMajor, cSmBStride)
+			kb.M.Op(OpCooperativeMatrixLoadKHR, tMatB, b0, ptrB[0][ks], cRowMajor, cSmBStride, MemAccessNonPrivatePointer)
 			b1 := kb.M.NewID()
-			kb.M.Op(OpCooperativeMatrixLoadKHR, tMatB, b1, ptrB[1][ks], cRowMajor, cSmBStride)
+			kb.M.Op(OpCooperativeMatrixLoadKHR, tMatB, b1, ptrB[1][ks], cRowMajor, cSmBStride, MemAccessNonPrivatePointer)
 			for hm := uint32(0); hm < hmCount; hm++ {
 				n0 := kb.M.NewID()
 				kb.M.Op(OpCooperativeMatrixMulAddKHR, tMatC, n0, a[hm], b0, cReg[hm*2])
@@ -485,7 +484,7 @@ func buildCoopGEMMF16xF16(tile128 bool) []uint32 {
 			ci := hm*hnCount + hn
 			mat := kb.M.NewID()
 			kb.M.Op(OpLoad, tMatC, mat, vC[ci])
-			kb.M.Op(OpCooperativeMatrixStoreKHR, ptrSubC, mat, cRowMajor, c16)
+			kb.M.Op(OpCooperativeMatrixStoreKHR, ptrSubC, mat, cRowMajor, c16, MemAccessNonPrivatePointer)
 			kb.WorkgroupBarrier()
 
 			kb.ForU32DontUnroll(kb.C0, kb.M.ConstantU32(kb.TU32, 8), kb.C1, func(e uint32) {

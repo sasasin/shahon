@@ -167,6 +167,8 @@ type KernelBuilder struct {
 
 	VWGID, VLID, VGID, VLIdx, VSubLane uint32
 	curBlock                           uint32
+	entryVarPos                        int
+	funcVars                           []uint32
 }
 
 // NewKernelBuilder creates a Wave32 BDA compute module with common types, constants, and builtins.
@@ -304,9 +306,11 @@ func (kb *KernelBuilder) BeginMain(localX uint32) {
 	entry := kb.M.NewID()
 	kb.M.Op(OpFunction, kb.TVoid, fn, FuncControlNone, tFn)
 	kb.Label(entry)
+	kb.entryVarPos = kb.M.FunctionLen()
 }
 
 func (kb *KernelBuilder) EndMain() []uint32 {
+	kb.M.InsertFunctionWordsAt(kb.entryVarPos, kb.funcVars)
 	kb.M.Op(OpReturn)
 	kb.M.Op(OpFunctionEnd)
 	return kb.M.Build()
@@ -358,20 +362,20 @@ func (kb *KernelBuilder) LoadVec4F32(bufV4, idx uint32) uint32 {
 	p := kb.M.NewID()
 	kb.M.Op(OpAccessChain, kb.PtrVec4F32, p, bufV4, kb.C0, idx)
 	v := kb.M.NewID()
-	kb.M.Op(OpLoad, kb.TVec4F32, v, p, MemAccessAligned, 16)
+	kb.M.Op(OpLoad, kb.TVec4F32, v, p, MemAccessAligned|MemAccessNonPrivatePointer, 16)
 	return v
 }
 
 func (kb *KernelBuilder) StoreVec4F32(bufV4, idx, val uint32) {
 	p := kb.M.NewID()
 	kb.M.Op(OpAccessChain, kb.PtrVec4F32, p, bufV4, kb.C0, idx)
-	kb.M.Op(OpStore, p, val, MemAccessAligned, 16)
+	kb.M.Op(OpStore, p, val, MemAccessAligned|MemAccessNonPrivatePointer, 16)
 }
 
 func (kb *KernelBuilder) StoreVec4U32(bufV4, idx, val uint32) {
 	p := kb.M.NewID()
 	kb.M.Op(OpAccessChain, kb.PtrVec4U32, p, bufV4, kb.C0, idx)
-	kb.M.Op(OpStore, p, val, MemAccessAligned, 16)
+	kb.M.Op(OpStore, p, val, MemAccessAligned|MemAccessNonPrivatePointer, 16)
 }
 
 func (kb *KernelBuilder) PackHalf2x16(a, b uint32) uint32 {
@@ -386,7 +390,7 @@ func (kb *KernelBuilder) LoadVec4U32(bufV4, idx uint32) uint32 {
 	p := kb.M.NewID()
 	kb.M.Op(OpAccessChain, kb.PtrVec4U32, p, bufV4, kb.C0, idx)
 	v := kb.M.NewID()
-	kb.M.Op(OpLoad, kb.TVec4U32, v, p, MemAccessAligned, 16)
+	kb.M.Op(OpLoad, kb.TVec4U32, v, p, MemAccessAligned|MemAccessNonPrivatePointer, 16)
 	return v
 }
 
@@ -440,21 +444,21 @@ func (kb *KernelBuilder) LoadF32(bufF32, idx uint32) uint32 {
 	p := kb.M.NewID()
 	kb.M.Op(OpAccessChain, kb.PtrF32, p, bufF32, kb.C0, idx)
 	v := kb.M.NewID()
-	kb.M.Op(OpLoad, kb.TF32, v, p, MemAccessAligned, 4)
+	kb.M.Op(OpLoad, kb.TF32, v, p, MemAccessAligned|MemAccessNonPrivatePointer, 4)
 	return v
 }
 
 func (kb *KernelBuilder) StoreF32(bufF32, idx, val uint32) {
 	p := kb.M.NewID()
 	kb.M.Op(OpAccessChain, kb.PtrF32, p, bufF32, kb.C0, idx)
-	kb.M.Op(OpStore, p, val, MemAccessAligned, 4)
+	kb.M.Op(OpStore, p, val, MemAccessAligned|MemAccessNonPrivatePointer, 4)
 }
 
 func (kb *KernelBuilder) LoadU32(bufU32, idx uint32) uint32 {
 	p := kb.M.NewID()
 	kb.M.Op(OpAccessChain, kb.PtrU32, p, bufU32, kb.C0, idx)
 	v := kb.M.NewID()
-	kb.M.Op(OpLoad, kb.TU32, v, p, MemAccessAligned, 4)
+	kb.M.Op(OpLoad, kb.TU32, v, p, MemAccessAligned|MemAccessNonPrivatePointer, 4)
 	return v
 }
 
@@ -462,7 +466,7 @@ func (kb *KernelBuilder) LoadU64(bufU64, idx uint32) uint32 {
 	p := kb.M.NewID()
 	kb.M.Op(OpAccessChain, kb.PtrU64, p, bufU64, kb.C0, idx)
 	v := kb.M.NewID()
-	kb.M.Op(OpLoad, kb.TU64, v, p, MemAccessAligned, 8)
+	kb.M.Op(OpLoad, kb.TU64, v, p, MemAccessAligned|MemAccessNonPrivatePointer, 8)
 	return v
 }
 
@@ -470,7 +474,7 @@ func (kb *KernelBuilder) LoadU16AsU32(bufU16, idx uint32) uint32 {
 	p := kb.M.NewID()
 	kb.M.Op(OpAccessChain, kb.PtrU16, p, bufU16, kb.C0, idx)
 	v16 := kb.M.NewID()
-	kb.M.Op(OpLoad, kb.TU16, v16, p, MemAccessAligned, 2)
+	kb.M.Op(OpLoad, kb.TU16, v16, p, MemAccessAligned|MemAccessNonPrivatePointer, 2)
 	v32 := kb.M.NewID()
 	kb.M.Op(OpUConvert, kb.TU32, v32, v16)
 	return v32
@@ -480,21 +484,21 @@ func (kb *KernelBuilder) LoadU16(bufU16, idx uint32) uint32 {
 	p := kb.M.NewID()
 	kb.M.Op(OpAccessChain, kb.PtrU16, p, bufU16, kb.C0, idx)
 	v16 := kb.M.NewID()
-	kb.M.Op(OpLoad, kb.TU16, v16, p, MemAccessAligned, 2)
+	kb.M.Op(OpLoad, kb.TU16, v16, p, MemAccessAligned|MemAccessNonPrivatePointer, 2)
 	return v16
 }
 
 func (kb *KernelBuilder) StoreU16(bufU16, idx, val uint32) {
 	p := kb.M.NewID()
 	kb.M.Op(OpAccessChain, kb.PtrU16, p, bufU16, kb.C0, idx)
-	kb.M.Op(OpStore, p, val, MemAccessAligned, 2)
+	kb.M.Op(OpStore, p, val, MemAccessAligned|MemAccessNonPrivatePointer, 2)
 }
 
 func (kb *KernelBuilder) LoadU8AsU32(bufU8, idx uint32) uint32 {
 	p := kb.M.NewID()
 	kb.M.Op(OpAccessChain, kb.PtrU8, p, bufU8, kb.C0, idx)
 	v8 := kb.M.NewID()
-	kb.M.Op(OpLoad, kb.TU8, v8, p, MemAccessAligned, 1)
+	kb.M.Op(OpLoad, kb.TU8, v8, p, MemAccessAligned|MemAccessNonPrivatePointer, 1)
 	v32 := kb.M.NewID()
 	kb.M.Op(OpUConvert, kb.TU32, v32, v8)
 	return v32
@@ -504,7 +508,7 @@ func (kb *KernelBuilder) LoadS8(bufS8, idx uint32) uint32 {
 	p := kb.M.NewID()
 	kb.M.Op(OpAccessChain, kb.PtrS8, p, bufS8, kb.C0, idx)
 	v8 := kb.M.NewID()
-	kb.M.Op(OpLoad, kb.TS8, v8, p, MemAccessAligned, 1)
+	kb.M.Op(OpLoad, kb.TS8, v8, p, MemAccessAligned|MemAccessNonPrivatePointer, 1)
 	return v8
 }
 
@@ -512,7 +516,7 @@ func (kb *KernelBuilder) LoadS8AsF32(bufS8, idx uint32) uint32 {
 	p := kb.M.NewID()
 	kb.M.Op(OpAccessChain, kb.PtrS8, p, bufS8, kb.C0, idx)
 	v8 := kb.M.NewID()
-	kb.M.Op(OpLoad, kb.TS8, v8, p, MemAccessAligned, 1)
+	kb.M.Op(OpLoad, kb.TS8, v8, p, MemAccessAligned|MemAccessNonPrivatePointer, 1)
 	v32 := kb.M.NewID()
 	kb.M.Op(OpSConvert, kb.TS32, v32, v8)
 	vf := kb.M.NewID()
@@ -523,7 +527,7 @@ func (kb *KernelBuilder) LoadS8AsF32(bufS8, idx uint32) uint32 {
 func (kb *KernelBuilder) StoreS8(bufS8, idx, valS8 uint32) {
 	p := kb.M.NewID()
 	kb.M.Op(OpAccessChain, kb.PtrS8, p, bufS8, kb.C0, idx)
-	kb.M.Op(OpStore, p, valS8, MemAccessAligned, 1)
+	kb.M.Op(OpStore, p, valS8, MemAccessAligned|MemAccessNonPrivatePointer, 1)
 }
 
 // LoadUnalignedU16AsU32 reads 2 bytes from a uint8 BDA buffer at byteOffset.
@@ -760,13 +764,13 @@ func (kb *KernelBuilder) SubgroupBarrier() {
 func (kb *KernelBuilder) StoreU32(bufU32, idx, val uint32) {
 	p := kb.M.NewID()
 	kb.M.Op(OpAccessChain, kb.PtrU32, p, bufU32, kb.C0, idx)
-	kb.M.Op(OpStore, p, val, MemAccessAligned, 4)
+	kb.M.Op(OpStore, p, val, MemAccessAligned|MemAccessNonPrivatePointer, 4)
 }
 
 func (kb *KernelBuilder) StoreU64(bufU64, idx, val uint32) {
 	p := kb.M.NewID()
 	kb.M.Op(OpAccessChain, kb.PtrU64, p, bufU64, kb.C0, idx)
-	kb.M.Op(OpStore, p, val, MemAccessAligned, 8)
+	kb.M.Op(OpStore, p, val, MemAccessAligned|MemAccessNonPrivatePointer, 8)
 }
 
 func (kb *KernelBuilder) Select(resType, cond, trueVal, falseVal uint32) uint32 {
@@ -814,14 +818,14 @@ func (kb *KernelBuilder) LoadF64(bufF64, idx uint32) uint32 {
 	p := kb.M.NewID()
 	kb.M.Op(OpAccessChain, kb.PtrF64, p, bufF64, kb.C0, idx)
 	v := kb.M.NewID()
-	kb.M.Op(OpLoad, kb.TF64, v, p, MemAccessAligned, 8)
+	kb.M.Op(OpLoad, kb.TF64, v, p, MemAccessAligned|MemAccessNonPrivatePointer, 8)
 	return v
 }
 
 func (kb *KernelBuilder) StoreF64(bufF64, idx, val uint32) {
 	p := kb.M.NewID()
 	kb.M.Op(OpAccessChain, kb.PtrF64, p, bufF64, kb.C0, idx)
-	kb.M.Op(OpStore, p, val, MemAccessAligned, 8)
+	kb.M.Op(OpStore, p, val, MemAccessAligned|MemAccessNonPrivatePointer, 8)
 }
 
 func (kb *KernelBuilder) DeclareWorkgroupF64(n uint32) (uint32, uint32) {
@@ -837,14 +841,14 @@ func (kb *KernelBuilder) DeclareWorkgroupF64(n uint32) (uint32, uint32) {
 func (kb *KernelBuilder) StoreSharedF64(smemVar, ptrElemT, idx, val uint32) {
 	p := kb.M.NewID()
 	kb.M.Op(OpAccessChain, ptrElemT, p, smemVar, idx)
-	kb.M.Op(OpStore, p, val)
+	kb.M.Op(OpStore, p, val, MemAccessNonPrivatePointer)
 }
 
 func (kb *KernelBuilder) LoadSharedF64(smemVar, ptrElemT, idx uint32) uint32 {
 	p := kb.M.NewID()
 	kb.M.Op(OpAccessChain, ptrElemT, p, smemVar, idx)
 	v := kb.M.NewID()
-	kb.M.Op(OpLoad, kb.TF64, v, p)
+	kb.M.Op(OpLoad, kb.TF64, v, p, MemAccessNonPrivatePointer)
 	return v
 }
 
@@ -901,12 +905,17 @@ func (kb *KernelBuilder) FLe64(a, b uint32) uint32  { return kb.BinOp(OpFOrdLess
 func (kb *KernelBuilder) FEq64(a, b uint32) uint32  { return kb.BinOp(OpFOrdEqual, kb.TBool, a, b) }
 func (kb *KernelBuilder) FNe64(a, b uint32) uint32  { return kb.BinOp(OpFOrdNotEqual, kb.TBool, a, b) }
 
-// DeclareLocal declares a StorageFunction local variable (MUST be called at the start of the entry block right after BeginMain).
+// DeclareFunctionVar declares a StorageFunction variable hoisted to the start of the entry block.
+func (kb *KernelBuilder) DeclareFunctionVar(ptrType uint32) uint32 {
+	id := kb.M.NewID()
+	emit(&kb.funcVars, OpVariable, ptrType, id, StorageFunction)
+	return id
+}
+
+// DeclareLocal declares a StorageFunction local variable hoisted to the start of the entry block.
 func (kb *KernelBuilder) DeclareLocal(elemType uint32) uint32 {
 	ptrT := kb.M.TypePointer(StorageFunction, elemType)
-	id := kb.M.NewID()
-	kb.M.Op(OpVariable, ptrT, id, StorageFunction)
-	return id
+	return kb.DeclareFunctionVar(ptrT)
 }
 
 func (kb *KernelBuilder) LoadLocal(elemType, varID uint32) uint32 {
@@ -1039,14 +1048,14 @@ func (kb *KernelBuilder) DeclareWorkgroupF32(n uint32) (uint32, uint32) {
 func (kb *KernelBuilder) StoreSharedF32(smemVar, ptrElemT, idx, val uint32) {
 	p := kb.M.NewID()
 	kb.M.Op(OpAccessChain, ptrElemT, p, smemVar, idx)
-	kb.M.Op(OpStore, p, val)
+	kb.M.Op(OpStore, p, val, MemAccessNonPrivatePointer)
 }
 
 func (kb *KernelBuilder) LoadSharedF32(smemVar, ptrElemT, idx uint32) uint32 {
 	p := kb.M.NewID()
 	kb.M.Op(OpAccessChain, ptrElemT, p, smemVar, idx)
 	v := kb.M.NewID()
-	kb.M.Op(OpLoad, kb.TF32, v, p)
+	kb.M.Op(OpLoad, kb.TF32, v, p, MemAccessNonPrivatePointer)
 	return v
 }
 
@@ -1064,14 +1073,14 @@ func (kb *KernelBuilder) DeclareWorkgroupU32(n uint32) (uint32, uint32) {
 func (kb *KernelBuilder) StoreSharedU32(smemVar, ptrElemT, idx, val uint32) {
 	p := kb.M.NewID()
 	kb.M.Op(OpAccessChain, ptrElemT, p, smemVar, idx)
-	kb.M.Op(OpStore, p, val)
+	kb.M.Op(OpStore, p, val, MemAccessNonPrivatePointer)
 }
 
 func (kb *KernelBuilder) LoadSharedU32(smemVar, ptrElemT, idx uint32) uint32 {
 	p := kb.M.NewID()
 	kb.M.Op(OpAccessChain, ptrElemT, p, smemVar, idx)
 	v := kb.M.NewID()
-	kb.M.Op(OpLoad, kb.TU32, v, p)
+	kb.M.Op(OpLoad, kb.TU32, v, p, MemAccessNonPrivatePointer)
 	return v
 }
 
@@ -1090,14 +1099,14 @@ func (kb *KernelBuilder) DeclareWorkgroupVec2U32(n uint32) (uint32, uint32, uint
 func (kb *KernelBuilder) StoreSharedVec2U32(smemVar, ptrElemT, idx, val uint32) {
 	p := kb.M.NewID()
 	kb.M.Op(OpAccessChain, ptrElemT, p, smemVar, idx)
-	kb.M.Op(OpStore, p, val)
+	kb.M.Op(OpStore, p, val, MemAccessNonPrivatePointer)
 }
 
 func (kb *KernelBuilder) LoadSharedVec2U32(smemVar, ptrElemT, tV2, idx uint32) uint32 {
 	p := kb.M.NewID()
 	kb.M.Op(OpAccessChain, ptrElemT, p, smemVar, idx)
 	v := kb.M.NewID()
-	kb.M.Op(OpLoad, tV2, v, p)
+	kb.M.Op(OpLoad, tV2, v, p, MemAccessNonPrivatePointer)
 	return v
 }
 
@@ -1115,14 +1124,14 @@ func (kb *KernelBuilder) DeclareWorkgroupU64(n uint32) (uint32, uint32) {
 func (kb *KernelBuilder) StoreSharedU64(smemVar, ptrElemT, idx, val uint32) {
 	p := kb.M.NewID()
 	kb.M.Op(OpAccessChain, ptrElemT, p, smemVar, idx)
-	kb.M.Op(OpStore, p, val)
+	kb.M.Op(OpStore, p, val, MemAccessNonPrivatePointer)
 }
 
 func (kb *KernelBuilder) LoadSharedU64(smemVar, ptrElemT, idx uint32) uint32 {
 	p := kb.M.NewID()
 	kb.M.Op(OpAccessChain, ptrElemT, p, smemVar, idx)
 	v := kb.M.NewID()
-	kb.M.Op(OpLoad, kb.TU64, v, p)
+	kb.M.Op(OpLoad, kb.TU64, v, p, MemAccessNonPrivatePointer)
 	return v
 }
 
@@ -1140,14 +1149,14 @@ func (kb *KernelBuilder) DeclareWorkgroupVec4F32(n uint32) (uint32, uint32) {
 func (kb *KernelBuilder) StoreSharedVec4F32(smemVar, ptrElemT, idx, val uint32) {
 	p := kb.M.NewID()
 	kb.M.Op(OpAccessChain, ptrElemT, p, smemVar, idx)
-	kb.M.Op(OpStore, p, val)
+	kb.M.Op(OpStore, p, val, MemAccessNonPrivatePointer)
 }
 
 func (kb *KernelBuilder) LoadSharedVec4F32(smemVar, ptrElemT, idx uint32) uint32 {
 	p := kb.M.NewID()
 	kb.M.Op(OpAccessChain, ptrElemT, p, smemVar, idx)
 	v := kb.M.NewID()
-	kb.M.Op(OpLoad, kb.TVec4F32, v, p)
+	kb.M.Op(OpLoad, kb.TVec4F32, v, p, MemAccessNonPrivatePointer)
 	return v
 }
 
@@ -1164,14 +1173,14 @@ func (kb *KernelBuilder) DeclareWorkgroupVec4U32(n uint32) (uint32, uint32) {
 func (kb *KernelBuilder) StoreSharedVec4U32(smemVar, ptrElemT, idx, val uint32) {
 	p := kb.M.NewID()
 	kb.M.Op(OpAccessChain, ptrElemT, p, smemVar, idx)
-	kb.M.Op(OpStore, p, val)
+	kb.M.Op(OpStore, p, val, MemAccessNonPrivatePointer)
 }
 
 func (kb *KernelBuilder) LoadSharedVec4U32(smemVar, ptrElemT, idx uint32) uint32 {
 	p := kb.M.NewID()
 	kb.M.Op(OpAccessChain, ptrElemT, p, smemVar, idx)
 	v := kb.M.NewID()
-	kb.M.Op(OpLoad, kb.TVec4U32, v, p)
+	kb.M.Op(OpLoad, kb.TVec4U32, v, p, MemAccessNonPrivatePointer)
 	return v
 }
 

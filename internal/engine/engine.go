@@ -51,6 +51,10 @@ func chooseConv3x3Plan(cout, N, cinPad uint32) (tile128 bool, splitK uint32) {
 }
 
 func dtypeBytes(dt onnx.DataType) int64 {
+	// GPU kernels (encodeBoolU32, BuildBroadcastBinOp("less"), BuildWhereF32) store bool tensors as 4-byte uint32 words.
+	if dt == onnx.DTypeBool {
+		return 4
+	}
 	b := dt.ByteSize()
 	if b <= 0 {
 		return 4

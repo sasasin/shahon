@@ -429,10 +429,14 @@ func run(args []string) int {
 		nw := min(opts.workers, total)
 		workers := make([]*ocr.Pipeline, nw)
 		workers[0] = pipe
+		nq := pipe.QueueCount()
 		for w := 1; w < nw; w++ {
-			// Bind all workers to queue 0 so GPU submits serialize via queueMu[0] while CPU stages overlap.
-			// Concurrent submissions across separate compute queues trigger non-deterministic corruption on Mesa RADV 26.2.4 (gfx1201).
-			cl, err := pipe.Clone(0)
+			// Distribute workers across hardware compute queues while sharing read-only model weights.
+			qIdx := uint32(0)
+			if nq > 1 {
+				qIdx = uint32(w % nq)
+			}
+			cl, err := pipe.Clone(qIdx)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "ERROR: ワーカー %d 初期化失敗: %v\n", w, err)
 				for k := 1; k < w; k++ {
@@ -444,7 +448,7 @@ func run(args []string) int {
 			defer cl.Close()
 		}
 		if opts.verbose {
-			fmt.Fprintf(os.Stderr, "[engine] 並列実行: workers=%d (shared-weight queue=0)\n", nw)
+			fmt.Fprintf(os.Stderr, "[engine] 並列実行: workers=%d (shared-weight queues=%d)\n", nw, min(nw, nq))
 		}
 		jobs := make(chan int, total)
 		for i := 0; i < total; i++ {

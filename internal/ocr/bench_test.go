@@ -150,16 +150,21 @@ func TestBenchBookDataset(t *testing.T) {
 	results := make([]pageOut, len(targets))
 
 	tWall0 := time.Now()
+	singleQueue := envTrue("FTCN_OCR_SINGLE_QUEUE")
 	if workers > 1 && len(targets) > 1 {
 		nw := min(workers, len(targets))
 		pipes := make([]*Pipeline, nw)
 		profs := make([]*OCRProfile, nw)
 		pipes[0] = pipe
 		profs[0] = stageProf
+		nq := pipe.QueueCount()
 		for w := 1; w < nw; w++ {
-			// Bind all workers to queue 0 so GPU submits serialize via queueMu[0] while CPU stages overlap.
-			// Concurrent submissions across separate compute queues trigger non-deterministic corruption on Mesa RADV 26.2.4 (gfx1201).
-			cl, err := pipe.Clone(0)
+			// Distribute workers across hardware compute queues via w % nq (override with FTCN_OCR_SINGLE_QUEUE=1).
+			qIdx := uint32(0)
+			if !singleQueue && nq > 1 {
+				qIdx = uint32(w % nq)
+			}
+			cl, err := pipe.Clone(qIdx)
 			if err != nil {
 				for k := 1; k < w; k++ {
 					pipes[k].Close()
@@ -229,9 +234,10 @@ func TestBenchBookDataset(t *testing.T) {
 				if edits == 0 {
 					goldenMatched++
 				} else {
-					t.Logf("[GOLDEN_DIFF] %s: edits=%d ref=%d cer=%.6f (got=%d want=%d runes)",
+					t.Logf("[GOLDEN_DIFF] %s: edits=%d ref=%d cer=%.6f (got=%d want=%d runes) raw=%d line=%d tiles=%d",
 						filepath.Base(imgPath), edits, refRunes, cer,
-						utf8.RuneCountInString(NormalizeOCRText(res.Text)), refRunes)
+						utf8.RuneCountInString(NormalizeOCRText(res.Text)), refRunes,
+						tm.BoxesRaw, tm.BoxesLine, tm.Tiles)
 				}
 			} else if os.IsNotExist(err) {
 				if err := os.WriteFile(gpPath, []byte(res.Text), 0o644); err != nil {
@@ -342,8 +348,7 @@ func TestRealPagesExactMatch(t *testing.T) {
 }
 
 // TestMultiQueueConcurrentDeterminism verifies concurrent execution of shared-weight workers
-// (serialized on queue 0 via queueMu[0] while overlapping CPU stages, avoiding Mesa RADV 26.2.4
-// gfx1201 concurrent multi-queue corruption) produces byte-for-byte identical OCR text compared to
+// across distinct hardware compute queues produces byte-for-byte identical OCR text compared to
 // single-worker sequential execution.
 func TestMultiQueueConcurrentDeterminism(t *testing.T) {
 	if testing.Short() {
@@ -363,11 +368,23 @@ func TestMultiQueueConcurrentDeterminism(t *testing.T) {
 		t.Fatalf("NewPipeline: %v", err)
 	}
 	defer pipe.Close()
-	cl, err := pipe.Clone(0)
+	testQ := uint32(0)
+	if pipe.QueueCount() > 1 {
+		testQ = 1
+	}
+	if raw := strings.TrimSpace(os.Getenv("FTCN_OCR_TEST_QUEUE")); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v < 0 || v >= pipe.QueueCount() {
+			t.Fatalf("invalid FTCN_OCR_TEST_QUEUE=%q (queue_count=%d)", raw, pipe.QueueCount())
+		}
+		testQ = uint32(v)
+	}
+	cl, err := pipe.Clone(testQ)
 	if err != nil {
-		t.Fatalf("Clone(0): %v", err)
+		t.Fatalf("Clone(%d): %v", testQ, err)
 	}
 	defer cl.Close()
+	t.Logf("testing concurrent determinism with Clone(%d) (queue_count=%d)", testQ, pipe.QueueCount())
 
 	params := config.DefaultParamConfig()
 	rubyCfg := config.DefaultRubyConfig()

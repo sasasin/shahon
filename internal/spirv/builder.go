@@ -108,7 +108,8 @@ const (
 	LoopControlDontUnroll uint32 = 0x2
 
 	// MemoryAccess
-	MemAccessAligned uint32 = 0x2
+	MemAccessAligned           uint32 = 0x2
+	MemAccessNonPrivatePointer uint32 = 0x20
 
 	// Scope
 	ScopeSubgroup uint32 = 3
@@ -300,6 +301,21 @@ func (m *Module) GlobalVar(ptrType, storageClass uint32) uint32 {
 
 func (m *Module) Op(op uint16, words ...uint32) {
 	emit(&m.functions, op, words...)
+}
+
+func (m *Module) FunctionLen() int {
+	return len(m.functions)
+}
+
+func (m *Module) InsertFunctionWordsAt(idx int, words []uint32) {
+	if len(words) == 0 {
+		return
+	}
+	out := make([]uint32, 0, len(m.functions)+len(words))
+	out = append(out, m.functions[:idx]...)
+	out = append(out, words...)
+	out = append(out, m.functions[idx:]...)
+	m.functions = out
 }
 
 func (m *Module) Build() []uint32 {
