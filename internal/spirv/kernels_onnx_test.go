@@ -1182,6 +1182,95 @@ func TestConv3x3OptimizedGPU(t *testing.T) {
 			assertClose(t, tc.name, yS, want, 2e-2)
 		})
 	}
+
+	// Split-K implicit Conv3x3 + ReduceSplitK tests.
+	spvSK64 := BuildImplicitConv3x3F16SplitK_64()
+	spvSK128 := BuildImplicitConv3x3F16SplitK_128()
+	spvRedSK := BuildReduceSplitK()
+	for _, tc := range []struct {
+		name              string
+		cout, cin, ih, iw uint32
+		stride, pad       uint32
+		splitK            uint32
+		act               uint32
+		tile128           bool
+	}{
+		{"sk64_M65_cin160_s1_silu_k3", 65, 160, 12, 12, 1, 1, 3, ActSiLU, false},
+		{"sk128_M192_cin256_s1_none_k4", 192, 256, 12, 16, 1, 1, 4, ActNone, true},
+	} {
+		t.Run("Conv3x3SplitK/"+tc.name, func(t *testing.T) {
+			oh := (tc.ih+2*tc.pad-3)/tc.stride + 1
+			ow := (tc.iw+2*tc.pad-3)/tc.stride + 1
+			oHW := oh * ow
+			cinPad := (tc.cin + 31) &^ 31
+
+			x := make([]float32, tc.cin*tc.ih*tc.iw)
+			w := make([]float32, tc.cout*tc.cin*9)
+			b := make([]float32, tc.cout)
+			for i := range x {
+				x[i] = float32(((i*7+3)%17)-8) * 0.05
+			}
+			for i := range w {
+				w[i] = float32(((i*11+5)%15)-7) * 0.04
+			}
+			for i := range b {
+				b[i] = float32((i%9)-4) * 0.03
+			}
+			want := make([]float32, tc.cout*oHW)
+			for m := uint32(0); m < tc.cout; m++ {
+				for oy := uint32(0); oy < oh; oy++ {
+					for ox := uint32(0); ox < ow; ox++ {
+						acc := float64(b[m])
+						for ic := uint32(0); ic < tc.cin; ic++ {
+							for kh := uint32(0); kh < 3; kh++ {
+								ih := int(oy*tc.stride+kh) - int(tc.pad)
+								if ih < 0 || ih >= int(tc.ih) {
+									continue
+								}
+								for kw := uint32(0); kw < 3; kw++ {
+									iw := int(ox*tc.stride+kw) - int(tc.pad)
+									if iw < 0 || iw >= int(tc.iw) {
+										continue
+									}
+									acc += float64(x[(ic*tc.ih+uint32(ih))*tc.iw+uint32(iw)]) * float64(w[(m*tc.cin+ic)*9+kh*3+kw])
+								}
+							}
+						}
+						want[(m*oh+oy)*ow+ox] = float32(refAct(acc, tc.act))
+					}
+				}
+			}
+
+			wB, _ := allocHostU32(t, ctx, packW(w, int(tc.cout), int(tc.cin), int(cinPad)))
+			defer ctx.DestroyBuffer(wB)
+			xB, _ := allocHostF32(t, ctx, x)
+			defer ctx.DestroyBuffer(xB)
+			bB, _ := allocHostF32(t, ctx, b)
+			defer ctx.DestroyBuffer(bB)
+			partB, _ := allocHostF32(t, ctx, make([]float32, tc.splitK*tc.cout*oHW))
+			defer ctx.DestroyBuffer(partB)
+			yB, yS := allocHostF32(t, ctx, make([]float32, len(want)))
+			defer ctx.DestroyBuffer(yB)
+
+			ipc := ImplicitConv3x3F16PC{
+				AddrW: wB.BDA, AddrX: xB.BDA, AddrBias: bB.BDA, AddrY: partB.BDA,
+				Cout: tc.cout, Cin: tc.cin, CinPad: cinPad,
+				IH: tc.ih, IW: tc.iw, OH: oh, OW: ow, Stride: tc.stride, Pad: tc.pad,
+				HasBias: 1, ActMode: tc.act, SplitK: tc.splitK,
+			}
+			if tc.tile128 {
+				runKernelTestSubgroup(t, ctx, spvSK128, unsafe.Pointer(&ipc), uint32(unsafe.Sizeof(ipc)), 32, (oHW+127)/128, (tc.cout+127)/128, tc.splitK)
+			} else {
+				runKernelTestSubgroup(t, ctx, spvSK64, unsafe.Pointer(&ipc), uint32(unsafe.Sizeof(ipc)), 32, (oHW+63)/64, (tc.cout+63)/64, tc.splitK)
+			}
+			rpc := ReduceSplitKPC{
+				AddrPartial: partB.BDA, AddrBias: bB.BDA, AddrY: yB.BDA,
+				Cout: tc.cout, OHW: oHW, SplitK: tc.splitK, HasBias: 1, ActMode: tc.act,
+			}
+			runKernelTest(t, ctx, spvRedSK, unsafe.Pointer(&rpc), uint32(unsafe.Sizeof(rpc)), (tc.cout*oHW+255)/256, 1, 1)
+			assertClose(t, tc.name, yS, want, 2e-2)
+		})
+	}
 }
 
 func TestSoftmaxTopK5GPU(t *testing.T) {

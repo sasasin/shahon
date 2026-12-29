@@ -104,7 +104,8 @@ const (
 	FuncControlNone uint32 = 0
 
 	// LoopControl
-	LoopControlNone uint32 = 0
+	LoopControlNone       uint32 = 0
+	LoopControlDontUnroll uint32 = 0x2
 
 	// MemoryAccess
 	MemAccessAligned uint32 = 0x2
