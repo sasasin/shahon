@@ -120,25 +120,36 @@ type Timing struct {
 	LineDetect  time.Duration
 	Transformer time.Duration
 	Total       time.Duration
+	Tiles       int
 	BoxesRaw    int
 	BoxesLine   int
 }
 
 // Pipeline holds the Vulkan context, compiled compute pipelines, and 3 loaded ONNX sessions.
 type Pipeline struct {
-	ctx   *vk.Context
-	pipes *engine.Pipelines
-	det   *engine.Session
-	enc   *engine.Session
-	dec   *engine.Session
+	ctx       *vk.Context
+	pipes     *engine.Pipelines
+	det       *engine.Session
+	enc       *engine.Session
+	dec       *engine.Session
+	prof      *engine.GPUProfiler
+	stageProf *OCRProfile
 }
 
 // NewPipeline initializes Vulkan, compiles all SPIR-V kernels, and loads the 3 required ONNX models
 // (TextDetector.onnx, TransformerEncoder.onnx, TransformerDecoder.onnx). CodeDecoder.onnx is omitted.
 func NewPipeline(modelDir string) (*Pipeline, error) {
+	return NewPipelineWithOptions(modelDir, false)
+}
+
+// NewPipelineWithOptions is like NewPipeline and optionally enables RADV pipeline executable statistics.
+func NewPipelineWithOptions(modelDir string, capturePipeStats bool) (*Pipeline, error) {
 	ctx, err := vk.NewContext()
 	if err != nil {
 		return nil, err
+	}
+	if capturePipeStats {
+		ctx.SetCapturePipelineStats(true)
 	}
 	pipes, err := engine.NewPipelines(ctx)
 	if err != nil {
@@ -159,6 +170,28 @@ func NewPipeline(modelDir string) (*Pipeline, error) {
 		return nil, err
 	}
 	return p, nil
+}
+
+// SetProfiler attaches (or detaches when nil) a 10 ns GPUProfiler to this pipeline.
+func (p *Pipeline) SetProfiler(prof *engine.GPUProfiler) {
+	p.prof = prof
+}
+
+// SetStageProfiler attaches (or detaches when nil) a lightweight wall-clock stage profiler.
+func (p *Pipeline) SetStageProfiler(sp *OCRProfile) {
+	p.stageProf = sp
+}
+
+func (p *Pipeline) Context() *vk.Context {
+	return p.ctx
+}
+
+func (p *Pipeline) Pipelines() *engine.Pipelines {
+	return p.pipes
+}
+
+func (p *Pipeline) Sessions() (det, enc, dec *engine.Session) {
+	return p.det, p.enc, p.dec
 }
 
 func (p *Pipeline) GPUName() string {
@@ -292,13 +325,21 @@ func (p *Pipeline) ProcessImage(imgPath string, params config.ParamConfig, rubyC
 	t0 := time.Now()
 	bgr, width, height, err := imgutil.LoadBGR(imgPath, resize)
 	tm.Load = time.Since(t0)
+	if p.prof != nil {
+		p.prof.RecordCPU("CPU", "LoadBGR", float64(tm.Load.Nanoseconds())/1000.0)
+	}
+	if p.stageProf != nil {
+		p.stageProf.Detector.Pages++
+		p.stageProf.Detector.ImageLoadMS += float64(tm.Load.Nanoseconds()) / 1e6
+	}
 	if err != nil {
 		return nil, tm, err
 	}
 
 	t0 = time.Now()
-	imW, imH, lineImg, sepImg, detBoxes, err := p.runDetector(bgr, width, height, params)
+	imW, imH, lineImg, sepImg, detBoxes, tiles, err := p.runDetector(bgr, width, height, params)
 	tm.Detect = time.Since(t0)
+	tm.Tiles = tiles
 	if err != nil {
 		return nil, tm, err
 	}
@@ -325,13 +366,35 @@ func (p *Pipeline) ProcessImage(imgPath string, params config.ParamConfig, rubyC
 	}
 	outBoxes, err := textline.Detect(tlParams, imW, imH, lineImg, sepImg, inBoxes)
 	tm.LineDetect = time.Since(t0)
+	if p.prof != nil {
+		p.prof.RecordCPU("CPU", "TextlineDetect", float64(tm.LineDetect.Nanoseconds())/1000.0)
+	}
+	if p.stageProf != nil {
+		p.stageProf.Textline.Calls++
+		p.stageProf.Textline.InputBoxes += len(inBoxes)
+		p.stageProf.Textline.OutputBoxes += len(outBoxes)
+		p.stageProf.Textline.WallMS += float64(tm.LineDetect.Nanoseconds()) / 1e6
+	}
 	if err != nil {
 		return nil, tm, err
 	}
 	tm.BoxesLine = len(outBoxes)
 
 	t0 = time.Now()
+	var tPrep time.Time
+	if p.prof != nil || p.stageProf != nil {
+		tPrep = time.Now()
+	}
 	features, featIdx := makeFeatureInput(outBoxes, detBoxes)
+	if p.prof != nil || p.stageProf != nil {
+		dt := time.Since(tPrep)
+		if p.prof != nil {
+			p.prof.RecordCPU("CPU", "TransformerPrep", float64(dt.Nanoseconds())/1000.0)
+		}
+		if p.stageProf != nil {
+			p.stageProf.Transformer.FeaturePrepMS += float64(dt.Nanoseconds()) / 1e6
+		}
+	}
 	res, err := p.runTransformer(features, detBoxes, featIdx)
 	tm.Transformer = time.Since(t0)
 	if err != nil {
@@ -361,6 +424,10 @@ func (p *Pipeline) ProcessImage(imgPath string, params config.ParamConfig, rubyC
 
 	// Apply ruby postprocessing.
 	if !rubyCfg.RawOutput {
+		var tRuby time.Time
+		if p.stageProf != nil {
+			tRuby = time.Now()
+		}
 		res.Text = config.ApplyRuby(res.Text, rubyCfg)
 		for i := range res.Block {
 			res.Block[i].Text = config.ApplyRuby(res.Block[i].Text, rubyCfg)
@@ -368,13 +435,19 @@ func (p *Pipeline) ProcessImage(imgPath string, params config.ParamConfig, rubyC
 		for i := range res.Line {
 			res.Line[i].Text = config.ApplyRuby(res.Line[i].Text, rubyCfg)
 		}
+		if p.stageProf != nil {
+			p.stageProf.Transformer.RubyPostMS += float64(time.Since(tRuby).Nanoseconds()) / 1e6
+		}
 	}
 
 	tm.Total = time.Since(tAll)
+	if p.stageProf != nil {
+		p.stageProf.TotalWallMS += float64(tm.Total.Nanoseconds()) / 1e6
+	}
 	return res, tm, nil
 }
 
-func (p *Pipeline) runDetector(bgr []byte, width, height int, params config.ParamConfig) (int, int, []float32, []float32, []detBox, error) {
+func (p *Pipeline) runDetector(bgr []byte, width, height int, params config.ParamConfig) (int, int, []float32, []float32, []detBox, int, error) {
 	imW := mapSize
 	if width >= tileSize {
 		imW = (((width + tileSize) / stepPixels + 1) * stepPixels) / 4
@@ -390,12 +463,18 @@ func (p *Pipeline) runDetector(bgr []byte, width, height int, params config.Para
 	const plane = tileSize * tileSize
 	const mapPlane = mapSize * mapSize
 	var rawBoxes []detBox
+	tileCount := 0
 
 	edgeLow := float64(mapSize) * (1.0 - stepRatio) / 2.0
 	edgeHigh := float64(mapSize) * (1.0 - (1.0-stepRatio)/2.0)
 
 	for yi := 0; yi < max(stepPixels, height); yi += stepPixels {
 		for xi := 0; xi < max(stepPixels, width); xi += stepPixels {
+			tileCount++
+			var tTilePrep time.Time
+			if p.prof != nil || p.stageProf != nil {
+				tTilePrep = time.Now()
+			}
 			// Fill tile with 1.0f padding and normalized BGR pixels.
 			for y := 0; y < tileSize; y++ {
 				rowDst := y * tileSize
@@ -421,13 +500,41 @@ func (p *Pipeline) runDetector(bgr []byte, width, height int, params config.Para
 					tile[2*plane+rowDst+x] = float32(bgr[si+2]) / 255.0
 				}
 			}
+			if p.prof != nil || p.stageProf != nil {
+				dt := time.Since(tTilePrep)
+				if p.prof != nil {
+					p.prof.RecordCPU("CPU", "DetTilePrep", float64(dt.Nanoseconds())/1000.0)
+				}
+				if p.stageProf != nil {
+					p.stageProf.Detector.TilePrepMS += float64(dt.Nanoseconds()) / 1e6
+				}
+			}
 
-			outs, err := p.det.Run(map[string]any{"image": tile})
+			var tInfer time.Time
+			if p.stageProf != nil {
+				tInfer = time.Now()
+			}
+			var outs map[string][]float32
+			var err error
+			if p.prof != nil {
+				outs, err = p.det.RunProfiled(p.prof, "TextDetector", map[string]any{"image": tile})
+			} else {
+				outs, err = p.det.Run(map[string]any{"image": tile})
+			}
+			if p.stageProf != nil {
+				p.stageProf.Detector.InferMS += float64(time.Since(tInfer).Nanoseconds()) / 1e6
+				p.stageProf.Detector.Tiles++
+			}
 			if err != nil {
-				return 0, 0, nil, nil, nil, err
+				return 0, 0, nil, nil, nil, tileCount, err
 			}
 			maps := outs["heatmap"]
 			feat := outs["feature"]
+
+			var tPeak time.Time
+			if p.prof != nil || p.stageProf != nil {
+				tPeak = time.Now()
+			}
 
 			type peak struct {
 				idx int
@@ -500,9 +607,22 @@ func (p *Pipeline) runDetector(bgr []byte, width, height int, params config.Para
 				}
 				rawBoxes = append(rawBoxes, db)
 			}
+			if p.prof != nil || p.stageProf != nil {
+				dt := time.Since(tPeak)
+				if p.prof != nil {
+					p.prof.RecordCPU("CPU", "DetPeakPostProc", float64(dt.Nanoseconds())/1000.0)
+				}
+				if p.stageProf != nil {
+					p.stageProf.Detector.PeakExtractMS += float64(dt.Nanoseconds()) / 1e6
+				}
+			}
 		}
 	}
 
+	var tBG time.Time
+	if p.prof != nil || p.stageProf != nil {
+		tBG = time.Now()
+	}
 	// remove_background (using fixed cy - h/2 instead of original cy - h/w typo).
 	var bgFiltered []detBox
 	for _, b := range rawBoxes {
@@ -529,6 +649,18 @@ func (p *Pipeline) runDetector(bgr []byte, width, height int, params config.Para
 		maxDist := math.Max(distHist(&rHist), math.Max(distHist(&gHist), distHist(&bHist)))
 		if maxDist > params.BlankCutoff {
 			bgFiltered = append(bgFiltered, b)
+		}
+	}
+	var tNMS time.Time
+	if p.prof != nil || p.stageProf != nil {
+		tNMS = time.Now()
+		if p.prof != nil {
+			p.prof.RecordCPU("CPU", "DetBGFilter", float64(tNMS.Sub(tBG).Nanoseconds())/1000.0)
+		}
+		if p.stageProf != nil {
+			p.stageProf.Detector.BGFilterMS += float64(tNMS.Sub(tBG).Nanoseconds()) / 1e6
+			p.stageProf.Detector.RawBoxes += len(rawBoxes)
+			p.stageProf.Detector.AfterBGBoxes += len(bgFiltered)
 		}
 	}
 
@@ -599,8 +731,18 @@ func (p *Pipeline) runDetector(bgr []byte, width, height int, params config.Para
 			selected = append(selected, b)
 		}
 	}
+	if p.prof != nil || p.stageProf != nil {
+		dt := time.Since(tNMS)
+		if p.prof != nil {
+			p.prof.RecordCPU("CPU", "DetNMSFilter", float64(dt.Nanoseconds())/1000.0)
+		}
+		if p.stageProf != nil {
+			p.stageProf.Detector.NMSFilterMS += float64(dt.Nanoseconds()) / 1e6
+			p.stageProf.Detector.SelectedBoxes += len(selected)
+		}
+	}
 
-	return imW, imH, lineImg, sepImg, selected, nil
+	return imW, imH, lineImg, sepImg, selected, tileCount, nil
 }
 
 func makeFeatureInput(boxes []textline.OutputBox, detBoxes []detBox) ([]float32, []featIdxInfo) {
@@ -826,10 +968,28 @@ func (p *Pipeline) runTransformer(features []float32, detBoxes []detBox, featIdx
 			}
 		}
 
-		encOuts, err := p.enc.Run(map[string]any{
-			"encoder_input": encIn,
-			"key_mask":      keyMask,
-		})
+		var tEnc time.Time
+		if p.stageProf != nil {
+			tEnc = time.Now()
+		}
+		var encOuts map[string][]float32
+		var err error
+		if p.prof != nil {
+			encOuts, err = p.enc.RunProfiled(p.prof, "TransformerEncoder", map[string]any{
+				"encoder_input": encIn,
+				"key_mask":      keyMask,
+			})
+		} else {
+			encOuts, err = p.enc.Run(map[string]any{
+				"encoder_input": encIn,
+				"key_mask":      keyMask,
+			})
+		}
+		if p.stageProf != nil {
+			p.stageProf.Transformer.Chunks++
+			p.stageProf.Transformer.EncoderCalls++
+			p.stageProf.Transformer.EncoderMS += float64(time.Since(tEnc).Nanoseconds()) / 1e6
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -848,13 +1008,34 @@ func (p *Pipeline) runTransformer(features []float32, detBoxes []detBox, featIdx
 		chosen := make([]cand, maxDecoderLen)
 
 		for k := 0; k < repCount; k++ {
-			decOuts, err := p.dec.Run(map[string]any{
-				"encoder_output": encOut,
-				"decoder_input":  decIn,
-				"key_mask":       keyMask,
-			})
+			var tDec time.Time
+			if p.stageProf != nil {
+				tDec = time.Now()
+			}
+			var decOuts map[string][]float32
+			if p.prof != nil {
+				decOuts, err = p.dec.RunProfiled(p.prof, "TransformerDecoder", map[string]any{
+					"encoder_output": encOut,
+					"decoder_input":  decIn,
+					"key_mask":       keyMask,
+				})
+			} else {
+				decOuts, err = p.dec.Run(map[string]any{
+					"encoder_output": encOut,
+					"decoder_input":  decIn,
+					"key_mask":       keyMask,
+				})
+			}
+			if p.stageProf != nil {
+				p.stageProf.Transformer.DecoderCalls++
+				p.stageProf.Transformer.DecoderMS += float64(time.Since(tDec).Nanoseconds()) / 1e6
+			}
 			if err != nil {
 				return nil, err
+			}
+			var tSM time.Time
+			if p.prof != nil || p.stageProf != nil {
+				tSM = time.Now()
 			}
 			p1091 := softmaxRows(decOuts["modulo_1091"], 1091)
 			p1093 := softmaxRows(decOuts["modulo_1093"], 1093)
@@ -901,6 +1082,15 @@ func (p *Pipeline) runTransformer(features []float32, detBoxes []detBox, featIdx
 				chosen[i] = best
 				predOut[i] = best.code
 			}
+			if p.prof != nil || p.stageProf != nil {
+				dt := time.Since(tSM)
+				if p.prof != nil {
+					p.prof.RecordCPU("CPU", "TransformerSoftmaxTopK", float64(dt.Nanoseconds())/1000.0)
+				}
+				if p.stageProf != nil {
+					p.stageProf.Transformer.SoftmaxTopKMS += float64(dt.Nanoseconds()) / 1e6
+				}
+			}
 
 			if k > 0 {
 				done := 0
@@ -910,6 +1100,9 @@ func (p *Pipeline) runTransformer(features []float32, detBoxes []detBox, featIdx
 					}
 				}
 				if done == maxDecoderLen {
+					if p.stageProf != nil {
+						p.stageProf.Transformer.EarlyStopChunks++
+					}
 					break
 				}
 			}
@@ -952,6 +1145,10 @@ func (p *Pipeline) runTransformer(features []float32, detBoxes []detBox, featIdx
 	}
 
 	// Reconstruct line and box metadata matching Transformer.cpp.
+	var tRecon time.Time
+	if p.prof != nil || p.stageProf != nil {
+		tRecon = time.Now()
+	}
 	lineX1, lineX2, lineY1, lineY2 := float32(-2000), float32(-2000), float32(-2000), float32(-2000)
 	lineVert, blockIdx, lineIdx := 0, -1, -1
 	var lineText []rune
@@ -1094,6 +1291,15 @@ func (p *Pipeline) runTransformer(features []float32, detBoxes []detBox, featIdx
 	}
 	flushBlock()
 	res.Text = string(resultTxt)
+	if p.prof != nil || p.stageProf != nil {
+		dt := time.Since(tRecon)
+		if p.prof != nil {
+			p.prof.RecordCPU("CPU", "TransformerReconstruct", float64(dt.Nanoseconds())/1000.0)
+		}
+		if p.stageProf != nil {
+			p.stageProf.Transformer.ReconstructMS += float64(dt.Nanoseconds()) / 1e6
+		}
+	}
 	return res, nil
 }
 

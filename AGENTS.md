@@ -19,21 +19,32 @@
 - `internal/spirv`: 純 Go SPIR-V 1.6 ビルダー・IR・ONNX コンピュートカーネル群（`sinference` `27ca231~1` 由来）
 - `internal/textline`: `bunkoOCR-windows/textline_detect` の C++20 ソースを CGo 静的リンク（`std::mutex` 排他）。将来純 Go へ置換可能な独立境界として維持
 - `internal/onnx`: 純 Go Protobuf / ONNX パーサ・静的シェイプ推論・BN 折り込み・定数折り込み（28 オペレータ対応）
-- `internal/engine`: Vulkan 静的メモリアリーナ・重みパッキング・事前記録コマンドバッファによる ONNX グラフ実行器
+- `internal/engine`: Vulkan 静的メモリアリーナ・重みパッキング・事前記録コマンドバッファによる ONNX グラフ実行器、10 ns `GPUProfiler` と RADV 静的統計 (`gpu_profiler.go`)
 - `internal/imgutil`: Go 標準ライブラリによる JPEG / PNG / GIF デコードと自前 EXIF Orientation 回転、リサイズ
 - `internal/config`: `param.config` / `ruby.config` / `path.config` 互換ローダ・ルビ整形・出力パス解決
-- `internal/ocr`: タイル分割検出・NMS・`textline` 連携・Transformer 反復デコード・JSON/TXT 出力
+- `internal/ocr`: タイル分割検出・NMS・`textline` 連携・Transformer 反復デコード・JSON/TXT 出力、軽量ステージ別プロファイラ (`profile.go`)
 - `tools/oracle`: CPU オラクル（PEP 723 `uv run`、推論バイナリ本体からは非依存）
+- `tools/verify`: 排他ロック付き品質ゲート・ベンチマーク・差分集計ランナー（ログ保存先: `verifylogs/`）
+- `docs/hardware-roofline.md`: ターゲット環境のハードウェア上限性能・3 モデル計算量・帯域下限定義
 
 ## 3. 検証コマンド
 
 ```bash
 # 高速チェック（モデル・GPU 不要）
-go vet ./...
-go test -short -count=1 ./...
+go run ./tools/verify gate --fast
 
-# フル検証（GPU + 実モデル）
-go test -count=1 ./...
+# フル品質ゲート（GPU + 実モデル + CPU オラクル差分 + testdata）
+go run ./tools/verify gate
+
+# 実データベンチマーク（既定はクリーン計測: FTCN_OCR_GPUPROF=0）
+go run ./tools/verify bench --pages 20
+
+# 10 ns GPUProfiler + RADV 静的統計プロファイル
+go run ./tools/verify bench --prof --pages 3
+
+# 集計・過去ラン比較
+go run ./tools/verify report
+go run ./tools/verify report --diff verifylogs/<base> verifylogs/latest
 
 # オラクル確認（uv 使用）
 uv run tools/oracle/oracle.py --help
@@ -44,6 +55,8 @@ uv run tools/oracle/oracle.py --help
 ## 4. GPU・テスト・品質ルール
 
 - **GPU テストは直列実行し、必ず `-count=1` を付ける。**
+- `power1_cap`（基準計測 `275 W`）を明示指示なく変更しない。
+- 性能比較は同一 `power1_cap`・クリーン条件（`FTCN_OCR_GPUPROF=0`）同士で行い、`GPUProfiler` で `Overflow=true` が出た計測は比較に使わない。
 - GPU または実モデルを必要とするテストの冒頭には `if testing.Short() { t.Skip(...) }` を入れる。
 - 数値精度ゲート：初回 FP32 実装は CPU オラクル（`onnxruntime`）との出力差 `max_abs_diff < 1e-3`（`-inf` 位置は完全一致）、および `testdata` 3 件の `.txt` 完全一致と `.json` 構造・座標一致。
 - 第三者由来のコード・定数・仕様準拠実装を変更した場合は `THIRD_PARTY_NOTICES.md` を更新する。
