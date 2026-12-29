@@ -488,8 +488,8 @@ func buildCoopGEMMF16xF16(tile128 bool) []uint32 {
 			kb.M.Op(OpCooperativeMatrixStoreKHR, ptrSubC, mat, cRowMajor, c16)
 			kb.WorkgroupBarrier()
 
-			for e := uint32(0); e < 8; e++ {
-				idx256 := kb.IAdd(kb.M.ConstantU32(kb.TU32, e*32), lane)
+			kb.ForU32(kb.C0, kb.M.ConstantU32(kb.TU32, 8), kb.C1, func(e uint32) {
+				idx256 := kb.IAdd(kb.Shl(e, kb.C5), lane)
 				lr := kb.Shr(idx256, kb.C4)
 				lc := kb.BitAnd(idx256, c15)
 				mGlob := kb.IAdd(tileM, kb.IAdd(subMInWG, kb.IAdd(kb.M.ConstantU32(kb.TU32, hm*16), lr)))
@@ -507,7 +507,7 @@ func buildCoopGEMMF16xF16(tile128 bool) []uint32 {
 					outV := kb.applyActivation(kb.LoadLocal(kb.TF32, acc), actMode)
 					kb.StoreF32(cBuf, kb.IAdd(baseC, kb.IAdd(kb.IMul(mGlob, N), nGlob)), outV)
 				})
-			}
+			})
 			if ci < numAcc-1 {
 				kb.WorkgroupBarrier()
 			}

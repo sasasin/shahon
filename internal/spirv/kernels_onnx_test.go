@@ -963,3 +963,218 @@ func TestFusedKernelsGPU(t *testing.T) {
 		assertClose(t, "gemv_sigmoid", gvOutS, wantGV, 1e-5)
 	})
 }
+
+func TestConv3x3OptimizedGPU(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping GPU optimized Conv3x3 test in -short mode")
+	}
+	ctx, err := vk.NewContext()
+	if err != nil {
+		t.Fatalf("vk.NewContext: %v", err)
+	}
+	defer ctx.Close()
+
+	// Always test DepthwiseConv3x3Tile16 (does not require CoopMat).
+	dwT16SPV := BuildDepthwiseConv3x3Tile16()
+	for _, tc := range []struct {
+		name    string
+		C, H, W uint32
+		act     uint32
+	}{
+		{"19x19_silu", 7, 19, 19, ActSiLU},
+		{"24x24_gelu", 16, 24, 24, ActGELU},
+		{"48x48_none", 8, 48, 48, ActNone},
+	} {
+		t.Run("DW16/"+tc.name, func(t *testing.T) {
+			x := make([]float32, tc.C*tc.H*tc.W)
+			w := make([]float32, tc.C*9)
+			b := make([]float32, tc.C)
+			for i := range x {
+				x[i] = float32((i%19)-9) * 0.1
+			}
+			for i := range w {
+				w[i] = float32((i%7)-3) * 0.15
+			}
+			for i := range b {
+				b[i] = float32((i%5)-2) * 0.05
+			}
+			want := make([]float32, len(x))
+			for c := uint32(0); c < tc.C; c++ {
+				for oh := uint32(0); oh < tc.H; oh++ {
+					for ow := uint32(0); ow < tc.W; ow++ {
+						s := float64(b[c])
+						for kh := 0; kh < 3; kh++ {
+							for kw := 0; kw < 3; kw++ {
+								ih := int(oh) + kh - 1
+								iw := int(ow) + kw - 1
+								if ih >= 0 && ih < int(tc.H) && iw >= 0 && iw < int(tc.W) {
+									s += float64(x[(c*tc.H+uint32(ih))*tc.W+uint32(iw)]) * float64(w[c*9+uint32(kh*3+kw)])
+								}
+							}
+						}
+						want[(c*tc.H+oh)*tc.W+ow] = float32(refAct(s, tc.act))
+					}
+				}
+			}
+			xB, _ := allocHostF32(t, ctx, x)
+			defer ctx.DestroyBuffer(xB)
+			wB, _ := allocHostF32(t, ctx, w)
+			defer ctx.DestroyBuffer(wB)
+			bB, _ := allocHostF32(t, ctx, b)
+			defer ctx.DestroyBuffer(bB)
+			yB, yS := allocHostF32(t, ctx, make([]float32, len(x)))
+			defer ctx.DestroyBuffer(yB)
+			pc := DepthwiseConv3x3PC{
+				AddrX: xB.BDA, AddrW: wB.BDA, AddrBias: bB.BDA, AddrY: yB.BDA,
+				C: tc.C, IH: tc.H, IW: tc.W, OH: tc.H, OW: tc.W, Stride: 1, Pad: 1, HasBias: 1, ActMode: tc.act,
+			}
+			runKernelTest(t, ctx, dwT16SPV, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), (tc.W+15)/16, (tc.H+15)/16, tc.C)
+			assertClose(t, tc.name, yS, want, 1e-5)
+		})
+	}
+
+	hasCoopF16 := false
+	if ctx.Info.HasCoopMatrix {
+		if props, err := ctx.QueryCoopMatrixProps(); err == nil {
+			for _, pr := range props {
+				if pr.M == 16 && pr.N == 16 && pr.K == 16 &&
+					pr.AType == vk.CompFloat16 && pr.BType == vk.CompFloat16 &&
+					pr.CType == vk.CompFloat32 && pr.ResultType == vk.CompFloat32 &&
+					pr.Scope == vk.ScopeSubgroup {
+					hasCoopF16 = true
+					break
+				}
+			}
+		}
+	}
+	if !hasCoopF16 {
+		t.Log("skipping implicit Conv3x3 CoopF16 tests (unavailable)")
+		return
+	}
+
+	packW := func(src []float32, cout, cin, cinPad int) []uint32 {
+		u16 := make([]uint16, cout*9*cinPad)
+		f32ToF16 := func(f float32) uint16 {
+			bits := math.Float32bits(f)
+			sign := uint16((bits >> 16) & 0x8000)
+			exp := int((bits>>23)&0xFF) - 127 + 15
+			mant := bits & 0x007FFFFF
+			if exp <= 0 {
+				return sign
+			}
+			if exp >= 31 {
+				return sign | 0x7BFF
+			}
+			val := mant >> 13
+			rem := mant & 0x1FFF
+			if rem > 0x1000 || (rem == 0x1000 && (val&1) == 1) {
+				val++
+				if val == 0x400 {
+					val = 0
+					exp++
+				}
+			}
+			return sign | uint16(exp<<10) | uint16(val)
+		}
+		for m := 0; m < cout; m++ {
+			for kIdx := 0; kIdx < 9; kIdx++ {
+				for ic := 0; ic < cin; ic++ {
+					u16[(m*9+kIdx)*cinPad+ic] = f32ToF16(src[(m*cin+ic)*9+kIdx])
+				}
+			}
+		}
+		out := make([]uint32, len(u16)/2)
+		for i := range out {
+			out[i] = uint32(u16[2*i]) | (uint32(u16[2*i+1]) << 16)
+		}
+		return out
+	}
+
+	spv64 := BuildImplicitConv3x3F16_64()
+	spv128 := BuildImplicitConv3x3F16_128()
+	spvSmall := BuildDirectConv3x3SmallM()
+
+	for _, tc := range []struct {
+		name              string
+		cout, cin, ih, iw uint32
+		stride, pad       uint32
+		act               uint32
+		kind              string // "64", "128", "small"
+	}{
+		{"small_M1_cin3_s2_none", 1, 3, 17, 19, 2, 1, ActNone, "small"},
+		{"small_M4_cin35_s1_silu", 4, 35, 13, 15, 1, 1, ActSiLU, "small"},
+		{"64_M32_cin3_s2_silu", 32, 3, 17, 19, 2, 1, ActSiLU, "64"},
+		{"64_M65_cin37_s1_gelu", 65, 37, 11, 13, 1, 1, ActGELU, "64"},
+		{"128_M192_cin35_s1_silu", 192, 35, 13, 15, 1, 1, ActSiLU, "128"},
+	} {
+		t.Run("Conv3x3/"+tc.name, func(t *testing.T) {
+			oh := (tc.ih+2*tc.pad-3)/tc.stride + 1
+			ow := (tc.iw+2*tc.pad-3)/tc.stride + 1
+			cinPad := (tc.cin + 31) &^ 31
+
+			x := make([]float32, tc.cin*tc.ih*tc.iw)
+			w := make([]float32, tc.cout*tc.cin*9)
+			b := make([]float32, tc.cout)
+			for i := range x {
+				x[i] = float32(((i*7+3)%19)-9) * 0.08
+			}
+			for i := range w {
+				w[i] = float32(((i*11+5)%17)-8) * 0.05
+			}
+			for i := range b {
+				b[i] = float32((i%9)-4) * 0.04
+			}
+
+			want := make([]float32, tc.cout*oh*ow)
+			for m := uint32(0); m < tc.cout; m++ {
+				for oy := uint32(0); oy < oh; oy++ {
+					for ox := uint32(0); ox < ow; ox++ {
+						acc := float64(b[m])
+						for ic := uint32(0); ic < tc.cin; ic++ {
+							for kh := uint32(0); kh < 3; kh++ {
+								ih := int(oy*tc.stride+kh) - int(tc.pad)
+								if ih < 0 || ih >= int(tc.ih) {
+									continue
+								}
+								for kw := uint32(0); kw < 3; kw++ {
+									iw := int(ox*tc.stride+kw) - int(tc.pad)
+									if iw < 0 || iw >= int(tc.iw) {
+										continue
+									}
+									acc += float64(x[(ic*tc.ih+uint32(ih))*tc.iw+uint32(iw)]) * float64(w[(m*tc.cin+ic)*9+kh*3+kw])
+								}
+							}
+						}
+						want[(m*oh+oy)*ow+ox] = float32(refAct(acc, tc.act))
+					}
+				}
+			}
+
+			wB, _ := allocHostU32(t, ctx, packW(w, int(tc.cout), int(tc.cin), int(cinPad)))
+			defer ctx.DestroyBuffer(wB)
+			xB, _ := allocHostF32(t, ctx, x)
+			defer ctx.DestroyBuffer(xB)
+			bB, _ := allocHostF32(t, ctx, b)
+			defer ctx.DestroyBuffer(bB)
+			yB, yS := allocHostF32(t, ctx, make([]float32, len(want)))
+			defer ctx.DestroyBuffer(yB)
+
+			pc := ImplicitConv3x3F16PC{
+				AddrW: wB.BDA, AddrX: xB.BDA, AddrBias: bB.BDA, AddrY: yB.BDA,
+				Cout: tc.cout, Cin: tc.cin, CinPad: cinPad,
+				IH: tc.ih, IW: tc.iw, OH: oh, OW: ow, Stride: tc.stride, Pad: tc.pad,
+				HasBias: 1, ActMode: tc.act,
+			}
+			oHW := oh * ow
+			switch tc.kind {
+			case "small":
+				runKernelTest(t, ctx, spvSmall, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), (oHW+255)/256, tc.cout, 1)
+			case "64":
+				runKernelTestSubgroup(t, ctx, spv64, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), 32, (oHW+63)/64, (tc.cout+63)/64, 1)
+			case "128":
+				runKernelTestSubgroup(t, ctx, spv128, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), 32, (oHW+127)/128, (tc.cout+127)/128, 1)
+			}
+			assertClose(t, tc.name, yS, want, 2e-2)
+		})
+	}
+}

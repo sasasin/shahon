@@ -72,3 +72,31 @@ func TestFloat32ToFloat16(t *testing.T) {
 		}
 	}
 }
+
+func TestPackConv3x3WeightF16(t *testing.T) {
+	const cout, cin = 2, 3
+	cinPad := alignUpInt(cin, 32)
+	src := make([]float32, cout*cin*9)
+	for i := range src {
+		src[i] = float32(i+1) * 0.25
+	}
+	packed := packConv3x3WeightF16(src, cout, cin, cinPad)
+	if len(packed) != cout*9*cinPad*2 {
+		t.Fatalf("packed len=%d want %d", len(packed), cout*9*cinPad*2)
+	}
+	for m := 0; m < cout; m++ {
+		for kIdx := 0; kIdx < 9; kIdx++ {
+			for ic := 0; ic < cinPad; ic++ {
+				off := ((m*9+kIdx)*cinPad + ic) * 2
+				got := float16ToFloat32(binary.LittleEndian.Uint16(packed[off : off+2]))
+				want := float32(0)
+				if ic < cin {
+					want = src[(m*cin+ic)*9+kIdx]
+				}
+				if got != want {
+					t.Fatalf("(m=%d,k=%d,ic=%d): got %g want %g", m, kIdx, ic, got, want)
+				}
+			}
+		}
+	}
+}

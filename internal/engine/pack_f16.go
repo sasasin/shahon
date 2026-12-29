@@ -73,3 +73,20 @@ func packMatrixF16(src []float32, rows, cols, rowsPad, colsPad int) []byte {
 	}
 	return out
 }
+
+// packConv3x3WeightF16 converts ONNX [cout, cin, 3, 3] FP32 weights into
+// [cout, 9, cinPad] IEEE-754 FP16 little-endian bytes (kIdx = kh*3 + kw),
+// zero-padding ic in [cin, cinPad) where cinPad is a multiple of 32.
+func packConv3x3WeightF16(src []float32, cout, cin, cinPad int) []byte {
+	out := make([]byte, cout*9*cinPad*2)
+	for m := 0; m < cout; m++ {
+		for kIdx := 0; kIdx < 9; kIdx++ {
+			dstBase := (m*9 + kIdx) * cinPad * 2
+			for ic := 0; ic < cin; ic++ {
+				srcIdx := (m*cin+ic)*9 + kIdx
+				binary.LittleEndian.PutUint16(out[dstBase+ic*2:dstBase+ic*2+2], float32ToFloat16(src[srcIdx]))
+			}
+		}
+	}
+	return out
+}
