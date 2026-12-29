@@ -669,7 +669,18 @@ func LoadSession(ctx *vk.Context, pipes *Pipelines, modelPath string) (*Session,
 	if outStageSize == 0 {
 		outStageSize = alignBytes
 	}
-	s.stageOutBuf, err = ctx.CreateBuffer(alignUp(outStageSize, alignBytes), vk.BufUsageTransferDst, vk.MemPropHostVisible|vk.MemPropHostCoherent, 0)
+	// Prefer SysRAM HOST_CACHED memory so CPU readbacks run at DDR speed instead of uncached WC BAR.
+	outStageAlloc := alignUp(outStageSize, alignBytes)
+	s.stageOutBuf, err = ctx.CreateBuffer(outStageAlloc, vk.BufUsageTransferDst,
+		vk.MemPropHostVisible|vk.MemPropHostCoherent|vk.MemPropHostCached, vk.MemPropDeviceLocal)
+	if err != nil {
+		s.stageOutBuf, err = ctx.CreateBuffer(outStageAlloc, vk.BufUsageTransferDst,
+			vk.MemPropHostVisible|vk.MemPropHostCoherent|vk.MemPropHostCached, 0)
+	}
+	if err != nil {
+		s.stageOutBuf, err = ctx.CreateBuffer(outStageAlloc, vk.BufUsageTransferDst,
+			vk.MemPropHostVisible|vk.MemPropHostCoherent, 0)
+	}
 	if err != nil {
 		s.Close()
 		return nil, err
@@ -1231,9 +1242,64 @@ func (s *Session) Run(inputs map[string]any) (map[string][]float32, error) {
 	return out, nil
 }
 
+// RunView executes the pre-recorded command buffer and returns zero-copy slices backed by stageOutBuf.
+// The returned slices stay valid until the next Run/RunView/Close call on this session.
+func (s *Session) RunView(inputs map[string]any) (map[string][]float32, error) {
+	if err := s.copyInputs(inputs); err != nil {
+		return nil, err
+	}
+	if err := s.ctx.SubmitAndWait(0, s.cb); err != nil {
+		return nil, err
+	}
+	out := make(map[string][]float32, len(s.outOrder))
+	for _, name := range s.outOrder {
+		b := s.outputs[name]
+		n := int(b.byteSize / 4)
+		out[name] = unsafe.Slice((*float32)(unsafe.Add(s.stageOutPtr, b.stageOff)), n)
+	}
+	return out, nil
+}
+
+func (s *Session) copyInputs(inputs map[string]any) error {
+	for name, b := range s.inputs {
+		val, ok := inputs[name]
+		if !ok {
+			return fmt.Errorf("missing input %q", name)
+		}
+		dst := unsafe.Slice((*byte)(unsafe.Add(s.stageInPtr, b.stageOff)), b.byteSize)
+		switch v := val.(type) {
+		case []float32:
+			if uint64(len(v)*4) != b.byteSize {
+				return fmt.Errorf("input %q size mismatch: got %d bytes, want %d", name, len(v)*4, b.byteSize)
+			}
+			copy(dst, unsafe.Slice((*byte)(unsafe.Pointer(&v[0])), len(v)*4))
+		case []int64:
+			if uint64(len(v)*8) != b.byteSize {
+				return fmt.Errorf("input %q size mismatch: got %d bytes, want %d", name, len(v)*8, b.byteSize)
+			}
+			copy(dst, unsafe.Slice((*byte)(unsafe.Pointer(&v[0])), len(v)*8))
+		default:
+			return fmt.Errorf("input %q unsupported Go type %T", name, val)
+		}
+	}
+	return nil
+}
+
 // RunProfiled executes the graph while recording 10 ns GPU dispatch timestamps and CPU copy/wait times.
 // When prof is nil it falls back to Run with zero overhead.
 func (s *Session) RunProfiled(prof *GPUProfiler, scope string, inputs map[string]any) (map[string][]float32, error) {
+	return s.runProfiled(prof, scope, inputs, true)
+}
+
+// RunViewProfiled is the zero-copy variant of RunProfiled. Returned slices remain valid until the next call.
+func (s *Session) RunViewProfiled(prof *GPUProfiler, scope string, inputs map[string]any) (map[string][]float32, error) {
+	if prof == nil {
+		return s.RunView(inputs)
+	}
+	return s.runProfiled(prof, scope, inputs, false)
+}
+
+func (s *Session) runProfiled(prof *GPUProfiler, scope string, inputs map[string]any, copyOut bool) (map[string][]float32, error) {
 	if prof == nil {
 		return s.Run(inputs)
 	}
@@ -1246,26 +1312,8 @@ func (s *Session) RunProfiled(prof *GPUProfiler, scope string, inputs map[string
 	}
 
 	tCopyIn := time.Now()
-	for name, b := range s.inputs {
-		val, ok := inputs[name]
-		if !ok {
-			return nil, fmt.Errorf("missing input %q", name)
-		}
-		dst := unsafe.Slice((*byte)(unsafe.Add(s.stageInPtr, b.stageOff)), b.byteSize)
-		switch v := val.(type) {
-		case []float32:
-			if uint64(len(v)*4) != b.byteSize {
-				return nil, fmt.Errorf("input %q size mismatch: got %d bytes, want %d", name, len(v)*4, b.byteSize)
-			}
-			copy(dst, unsafe.Slice((*byte)(unsafe.Pointer(&v[0])), len(v)*4))
-		case []int64:
-			if uint64(len(v)*8) != b.byteSize {
-				return nil, fmt.Errorf("input %q size mismatch: got %d bytes, want %d", name, len(v)*8, b.byteSize)
-			}
-			copy(dst, unsafe.Slice((*byte)(unsafe.Pointer(&v[0])), len(v)*8))
-		default:
-			return nil, fmt.Errorf("input %q unsupported Go type %T", name, val)
-		}
+	if err := s.copyInputs(inputs); err != nil {
+		return nil, err
 	}
 	prof.RecordCPU(scope, "CopyIn", float64(time.Since(tCopyIn).Nanoseconds())/1000.0)
 
@@ -1320,9 +1368,13 @@ func (s *Session) RunProfiled(prof *GPUProfiler, scope string, inputs map[string
 		b := s.outputs[name]
 		n := int(b.byteSize / 4)
 		src := unsafe.Slice((*float32)(unsafe.Add(s.stageOutPtr, b.stageOff)), n)
-		cp := make([]float32, n)
-		copy(cp, src)
-		out[name] = cp
+		if copyOut {
+			cp := make([]float32, n)
+			copy(cp, src)
+			out[name] = cp
+		} else {
+			out[name] = src
+		}
 	}
 	prof.RecordCPU(scope, "CopyOut", float64(time.Since(tCopyOut).Nanoseconds())/1000.0)
 	return out, nil

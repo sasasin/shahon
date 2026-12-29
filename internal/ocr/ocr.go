@@ -517,9 +517,9 @@ func (p *Pipeline) runDetector(bgr []byte, width, height int, params config.Para
 			var outs map[string][]float32
 			var err error
 			if p.prof != nil {
-				outs, err = p.det.RunProfiled(p.prof, "TextDetector", map[string]any{"image": tile})
+				outs, err = p.det.RunViewProfiled(p.prof, "TextDetector", map[string]any{"image": tile})
 			} else {
-				outs, err = p.det.Run(map[string]any{"image": tile})
+				outs, err = p.det.RunView(map[string]any{"image": tile})
 			}
 			if p.stageProf != nil {
 				p.stageProf.Detector.InferMS += float64(time.Since(tInfer).Nanoseconds()) / 1e6
@@ -868,6 +868,58 @@ func topKRows(probs []float32, lastDim, k int) []idxProb {
 	return out
 }
 
+func softmaxTopK5(logits []float32, lastDim int, out []idxProb) {
+	rows := len(logits) / lastDim
+	negInf := float32(math.Inf(-1))
+	for r := 0; r < rows; r++ {
+		base := r * lastDim
+		row := logits[base : base+lastDim]
+		var top [5]struct {
+			idx int
+			val float32
+		}
+		for i := 0; i < 5; i++ {
+			top[i].idx = -1
+			top[i].val = negInf
+		}
+		mx := negInf
+		for j, v := range row {
+			if v > mx {
+				mx = v
+			}
+			if v > top[4].val {
+				pos := 4
+				for pos > 0 && v > top[pos-1].val {
+					top[pos] = top[pos-1]
+					pos--
+				}
+				top[pos].idx = j
+				top[pos].val = v
+			}
+		}
+		// exp(-25) ~= 1.4e-11, well below FP32 relative precision.
+		cut := mx - 25.0
+		sum := 0.0
+		for _, v := range row {
+			if v > cut {
+				sum += math.Exp(float64(v - mx))
+			}
+		}
+		inv := 1.0 / sum
+		outBase := r * 5
+		for i := 0; i < 5; i++ {
+			if top[i].idx >= 0 {
+				out[outBase+i] = idxProb{
+					idx: top[i].idx,
+					p:   float32(math.Exp(float64(top[i].val-mx)) * inv),
+				}
+			} else {
+				out[outBase+i] = idxProb{idx: 0, p: 0}
+			}
+		}
+	}
+}
+
 func isUnicodeSpace(c rune) bool {
 	return (c >= 0x9 && c <= 0xD) || c == 0x20 || c == 0x85 || c == 0xA0 ||
 		c == 0x1680 || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 ||
@@ -906,6 +958,9 @@ func (p *Pipeline) runTransformer(features []float32, detBoxes []detBox, featIdx
 	keyMask := make([]float32, maxEncoderLen)
 	decIn := make([]int64, maxDecoderLen)
 	predOut := make([]int, maxDecoderLen)
+	t1 := make([]idxProb, maxDecoderLen*5)
+	t2 := make([]idxProb, maxDecoderLen*5)
+	t3 := make([]idxProb, maxDecoderLen*5)
 
 	curI, curJ, prevJ, keepBack := 0, 0, 0, 0
 	for curI < maxFeatures {
@@ -1014,13 +1069,13 @@ func (p *Pipeline) runTransformer(features []float32, detBoxes []detBox, featIdx
 			}
 			var decOuts map[string][]float32
 			if p.prof != nil {
-				decOuts, err = p.dec.RunProfiled(p.prof, "TransformerDecoder", map[string]any{
+				decOuts, err = p.dec.RunViewProfiled(p.prof, "TransformerDecoder", map[string]any{
 					"encoder_output": encOut,
 					"decoder_input":  decIn,
 					"key_mask":       keyMask,
 				})
 			} else {
-				decOuts, err = p.dec.Run(map[string]any{
+				decOuts, err = p.dec.RunView(map[string]any{
 					"encoder_output": encOut,
 					"decoder_input":  decIn,
 					"key_mask":       keyMask,
@@ -1037,12 +1092,9 @@ func (p *Pipeline) runTransformer(features []float32, detBoxes []detBox, featIdx
 			if p.prof != nil || p.stageProf != nil {
 				tSM = time.Now()
 			}
-			p1091 := softmaxRows(decOuts["modulo_1091"], 1091)
-			p1093 := softmaxRows(decOuts["modulo_1093"], 1093)
-			p1097 := softmaxRows(decOuts["modulo_1097"], 1097)
-			t1 := topKRows(p1091, 1091, 5)
-			t2 := topKRows(p1093, 1093, 5)
-			t3 := topKRows(p1097, 1097, 5)
+			softmaxTopK5(decOuts["modulo_1091"], 1091, t1)
+			softmaxTopK5(decOuts["modulo_1093"], 1093, t2)
+			softmaxTopK5(decOuts["modulo_1097"], 1097, t3)
 
 			for i := 0; i < maxDecoderLen; i++ {
 				var cands []cand
