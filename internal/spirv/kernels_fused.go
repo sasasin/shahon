@@ -47,6 +47,44 @@ func BuildContiguousBinOp(op string) []uint32 {
 	return kb.EndMain()
 }
 
+// BuildContiguousBinOpVec4 generates a 128-bit LoadVec4F32/StoreVec4F32 contiguous binary kernel
+// for "add" or "mul" (requires N % 4 == 0 and 16B-aligned buffers).
+// Dispatch: gx = (N/4 + 255)/256, gy = 1, gz = 1, local_size_x = 256.
+func BuildContiguousBinOpVec4(op string) []uint32 {
+	types := []uint32{PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU32, PCTypeU32}
+	offsets := []uint32{0, 8, 16, 24, 28}
+	kb := NewKernelBuilder(256, types, offsets, false)
+	kb.BeginMain(256)
+
+	aV4 := kb.U64ToBuf(kb.PtrBufVec4F32, kb.LoadPC(0, kb.TU64))
+	bV4 := kb.U64ToBuf(kb.PtrBufVec4F32, kb.LoadPC(1, kb.TU64))
+	oV4 := kb.U64ToBuf(kb.PtrBufVec4F32, kb.LoadPC(2, kb.TU64))
+	n4 := kb.Shr(kb.LoadPC(3, kb.TU32), kb.C2)
+	gid := kb.GIdX()
+
+	kb.If(kb.ULt(gid, n4), func() {
+		va := kb.LoadVec4F32(aV4, gid)
+		vb := kb.LoadVec4F32(bV4, gid)
+		var r [4]uint32
+		for i := uint32(0); i < 4; i++ {
+			ea := kb.Extract(kb.TF32, va, i)
+			eb := kb.Extract(kb.TF32, vb, i)
+			switch op {
+			case "add":
+				r[i] = kb.FAdd(ea, eb)
+			case "mul":
+				r[i] = kb.FMul(ea, eb)
+			default:
+				panic("unsupported vec4 binary op: " + op)
+			}
+		}
+		out := kb.M.NewID()
+		kb.M.Op(OpCompositeConstruct, kb.TVec4F32, out, r[0], r[1], r[2], r[3])
+		kb.StoreVec4F32(oV4, gid, out)
+	})
+	return kb.EndMain()
+}
+
 // ChannelMulPC is the push-constant layout for BuildChannelMul (32 bytes).
 type ChannelMulPC struct {
 	AddrX     uint64
@@ -80,6 +118,109 @@ func BuildChannelMul() []uint32 {
 	return kb.EndMain()
 }
 
+// BuildChannelMulVec4 computes y[c, hw] = x[c, hw] * scale[c] with 128-bit LoadVec4F32/StoreVec4F32
+// (requires HW % 4 == 0 and 16B-aligned X/Y).
+// Dispatch: gx = (HW/4 + 255)/256, gy = C, gz = 1, local_size_x = 256.
+func BuildChannelMulVec4() []uint32 {
+	types := []uint32{PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU32, PCTypeU32}
+	offsets := []uint32{0, 8, 16, 24, 28}
+	kb := NewKernelBuilder(256, types, offsets, false)
+	kb.BeginMain(256)
+
+	xV4 := kb.U64ToBuf(kb.PtrBufVec4F32, kb.LoadPC(0, kb.TU64))
+	sBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(1, kb.TU64))
+	yV4 := kb.U64ToBuf(kb.PtrBufVec4F32, kb.LoadPC(2, kb.TU64))
+	c := kb.WGIdY()
+	hw4 := kb.Shr(kb.LoadPC(4, kb.TU32), kb.C2)
+	q := kb.GIdX()
+
+	kb.If(kb.ULt(q, hw4), func() {
+		idx := kb.IAdd(kb.IMul(c, hw4), q)
+		xv := kb.LoadVec4F32(xV4, idx)
+		s := kb.LoadF32(sBuf, c)
+		r0 := kb.FMul(kb.Extract(kb.TF32, xv, 0), s)
+		r1 := kb.FMul(kb.Extract(kb.TF32, xv, 1), s)
+		r2 := kb.FMul(kb.Extract(kb.TF32, xv, 2), s)
+		r3 := kb.FMul(kb.Extract(kb.TF32, xv, 3), s)
+		out := kb.M.NewID()
+		kb.M.Op(OpCompositeConstruct, kb.TVec4F32, out, r0, r1, r2, r3)
+		kb.StoreVec4F32(yV4, idx, out)
+	})
+	return kb.EndMain()
+}
+
+// BuildChannelAffineVec4 computes y[c, hw] = act(x[c, hw] * scale[c] + bias[c]) with 128-bit loads/stores
+// and a 2D (HW/4, C) grid eliminating integer division (requires HW % 4 == 0 and 16B-aligned X/Y).
+// Dispatch: gx = (HW/4 + 255)/256, gy = C, gz = 1, local_size_x = 256.
+func BuildChannelAffineVec4() []uint32 {
+	types := []uint32{PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32}
+	offsets := []uint32{0, 8, 16, 24, 32, 36, 40, 44}
+	kb := NewKernelBuilder(256, types, offsets, false)
+	kb.BeginMain(256)
+
+	xV4 := kb.U64ToBuf(kb.PtrBufVec4F32, kb.LoadPC(0, kb.TU64))
+	sBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(1, kb.TU64))
+	bBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(2, kb.TU64))
+	yV4 := kb.U64ToBuf(kb.PtrBufVec4F32, kb.LoadPC(3, kb.TU64))
+	c := kb.WGIdY()
+	hw4 := kb.Shr(kb.LoadPC(5, kb.TU32), kb.C2)
+	actMode := kb.LoadPC(6, kb.TU32)
+	q := kb.GIdX()
+
+	kb.If(kb.ULt(q, hw4), func() {
+		idx := kb.IAdd(kb.IMul(c, hw4), q)
+		xv := kb.LoadVec4F32(xV4, idx)
+		s := kb.LoadF32(sBuf, c)
+		b := kb.LoadF32(bBuf, c)
+		r0 := kb.applyActivation(kb.FMA(kb.Extract(kb.TF32, xv, 0), s, b), actMode)
+		r1 := kb.applyActivation(kb.FMA(kb.Extract(kb.TF32, xv, 1), s, b), actMode)
+		r2 := kb.applyActivation(kb.FMA(kb.Extract(kb.TF32, xv, 2), s, b), actMode)
+		r3 := kb.applyActivation(kb.FMA(kb.Extract(kb.TF32, xv, 3), s, b), actMode)
+		out := kb.M.NewID()
+		kb.M.Op(OpCompositeConstruct, kb.TVec4F32, out, r0, r1, r2, r3)
+		kb.StoreVec4F32(yV4, idx, out)
+	})
+	return kb.EndMain()
+}
+
+// BuildReduceMeanHWVec4 reduces [1, C, H, W] -> [1, C, 1, 1] using 128-bit LoadVec4F32 and Wave32 subgroup add.
+// Requires HW % 4 == 0 and 16B-aligned X.
+// Dispatch: gx = C, gy = 1, gz = 1, local_size_x = 64, reqSubgroupSize = 32.
+func BuildReduceMeanHWVec4() []uint32 {
+	const localX = 64
+	kb := NewKernelBuilder(localX, []uint32{PCTypeU64, PCTypeU64, PCTypeU32, PCTypeU32}, []uint32{0, 8, 16, 20}, true)
+	smem, ptrS := kb.DeclareWorkgroupF32(2)
+	kb.BeginMain(localX)
+
+	xV4 := kb.U64ToBuf(kb.PtrBufVec4F32, kb.LoadPC(0, kb.TU64))
+	yBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(1, kb.TU64))
+	HW := kb.LoadPC(3, kb.TU32)
+	hw4 := kb.Shr(HW, kb.C2)
+	c := kb.WGIdX()
+	lid := kb.LocalIdx()
+	lane := kb.SubLane()
+	subID := kb.Shr(lid, kb.C5)
+	base := kb.IMul(c, hw4)
+	c64 := kb.M.ConstantU32(kb.TU32, 64)
+
+	sum := kb.ForU32Accum(lid, hw4, c64, kb.CF0, func(i, acc uint32) uint32 {
+		v := kb.LoadVec4F32(xV4, kb.IAdd(base, i))
+		s01 := kb.FAdd(kb.Extract(kb.TF32, v, 0), kb.Extract(kb.TF32, v, 1))
+		s23 := kb.FAdd(kb.Extract(kb.TF32, v, 2), kb.Extract(kb.TF32, v, 3))
+		return kb.FAdd(acc, kb.FAdd(s01, s23))
+	})
+	sSum := kb.SubgroupFAdd(sum)
+	kb.If(kb.IEq(lane, kb.C0), func() {
+		kb.StoreSharedF32(smem, ptrS, subID, sSum)
+	})
+	kb.WorkgroupBarrier()
+	kb.If(kb.IEq(lid, kb.C0), func() {
+		total := kb.FAdd(kb.LoadSharedF32(smem, ptrS, kb.C0), kb.LoadSharedF32(smem, ptrS, kb.C1))
+		kb.StoreF32(yBuf, c, kb.FDiv(total, kb.U32ToF32(HW)))
+	})
+	return kb.EndMain()
+}
+
 // FastCopyPC is the push-constant layout for BuildFastCopy (24 bytes).
 type FastCopyPC struct {
 	AddrSrc  uint64
@@ -104,6 +245,26 @@ func BuildFastCopy() []uint32 {
 
 	kb.If(kb.ULt(gid, count), func() {
 		kb.StoreU32(dstBuf, gid, kb.LoadU32(srcBuf, gid))
+	})
+	return kb.EndMain()
+}
+
+// BuildFastCopyVec4 copies CountU32 32-bit words using 128-bit LoadVec4U32/StoreVec4U32
+// (requires CountU32 % 4 == 0 and 16B-aligned src/dst).
+// Dispatch: gx = (CountU32/4 + 255)/256, gy = 1, gz = 1, local_size_x = 256.
+func BuildFastCopyVec4() []uint32 {
+	types := []uint32{PCTypeU64, PCTypeU64, PCTypeU32, PCTypeU32}
+	offsets := []uint32{0, 8, 16, 20}
+	kb := NewKernelBuilder(256, types, offsets, false)
+	kb.BeginMain(256)
+
+	srcV4 := kb.U64ToBuf(kb.PtrBufVec4U32, kb.LoadPC(0, kb.TU64))
+	dstV4 := kb.U64ToBuf(kb.PtrBufVec4U32, kb.LoadPC(1, kb.TU64))
+	cnt4 := kb.Shr(kb.LoadPC(2, kb.TU32), kb.C2)
+	gid := kb.GIdX()
+
+	kb.If(kb.ULt(gid, cnt4), func() {
+		kb.StoreVec4U32(dstV4, gid, kb.LoadVec4U32(srcV4, gid))
 	})
 	return kb.EndMain()
 }

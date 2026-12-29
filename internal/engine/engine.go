@@ -69,12 +69,16 @@ type Pipelines struct {
 	sub        *vk.ComputePipeline
 	mul        *vk.ComputePipeline
 	div        *vk.ComputePipeline
-	addFast    *vk.ComputePipeline
-	subFast    *vk.ComputePipeline
-	mulFast    *vk.ComputePipeline
-	divFast    *vk.ComputePipeline
-	chanMul    *vk.ComputePipeline
-	fastCopy   *vk.ComputePipeline
+	addFast      *vk.ComputePipeline
+	subFast      *vk.ComputePipeline
+	mulFast      *vk.ComputePipeline
+	divFast      *vk.ComputePipeline
+	addFastV4    *vk.ComputePipeline
+	mulFastV4    *vk.ComputePipeline
+	chanMul      *vk.ComputePipeline
+	chanMulV4    *vk.ComputePipeline
+	fastCopy     *vk.ComputePipeline
+	fastCopyV4   *vk.ComputePipeline
 	less       *vk.ComputePipeline
 	where      *vk.ComputePipeline
 	sigmoid    *vk.ComputePipeline
@@ -93,15 +97,20 @@ type Pipelines struct {
 	conv3x3SmallM       *vk.ComputePipeline
 	conv3x3SmallMT16    *vk.ComputePipeline
 	castF16Pad      *vk.ComputePipeline
+	castF16PadV4    *vk.ComputePipeline
 	im2col3x3F16    *vk.ComputePipeline
 	rowGemvF16      *vk.ComputePipeline
 	gemv            *vk.ComputePipeline
+	gemvV4          *vk.ComputePipeline
 	hasCoopF16      bool
 	im2col3x3       *vk.ComputePipeline
 	dwConv3x3       *vk.ComputePipeline
 	dwConv3x3Tile16 *vk.ComputePipeline
-	chanAffine *vk.ComputePipeline
-	reduceMean *vk.ComputePipeline
+	dwConv3x3Tile24 *vk.ComputePipeline
+	chanAffine      *vk.ComputePipeline
+	chanAffineV4    *vk.ComputePipeline
+	reduceMean      *vk.ComputePipeline
+	reduceMeanV4    *vk.ComputePipeline
 	resize     *vk.ComputePipeline
 	pad2d      *vk.ComputePipeline
 	maxPool3x3 *vk.ComputePipeline
@@ -134,8 +143,12 @@ func NewPipelines(ctx *vk.Context) (*Pipelines, error) {
 		{&p.subFast, spirv.BuildContiguousBinOp("sub"), uint32(unsafe.Sizeof(spirv.ContigBinPC{})), "sub_fast"},
 		{&p.mulFast, spirv.BuildContiguousBinOp("mul"), uint32(unsafe.Sizeof(spirv.ContigBinPC{})), "mul_fast"},
 		{&p.divFast, spirv.BuildContiguousBinOp("div"), uint32(unsafe.Sizeof(spirv.ContigBinPC{})), "div_fast"},
+		{&p.addFastV4, spirv.BuildContiguousBinOpVec4("add"), uint32(unsafe.Sizeof(spirv.ContigBinPC{})), "add_fast_v4"},
+		{&p.mulFastV4, spirv.BuildContiguousBinOpVec4("mul"), uint32(unsafe.Sizeof(spirv.ContigBinPC{})), "mul_fast_v4"},
 		{&p.chanMul, spirv.BuildChannelMul(), uint32(unsafe.Sizeof(spirv.ChannelMulPC{})), "chan_mul"},
+		{&p.chanMulV4, spirv.BuildChannelMulVec4(), uint32(unsafe.Sizeof(spirv.ChannelMulPC{})), "chan_mul_v4"},
 		{&p.fastCopy, spirv.BuildFastCopy(), uint32(unsafe.Sizeof(spirv.FastCopyPC{})), "fast_copy"},
+		{&p.fastCopyV4, spirv.BuildFastCopyVec4(), uint32(unsafe.Sizeof(spirv.FastCopyPC{})), "fast_copy_v4"},
 		{&p.less, spirv.BuildBroadcastBinOp("less"), uint32(unsafe.Sizeof(spirv.BroadcastBinPC{})), "less"},
 		{&p.where, spirv.BuildWhereF32(), uint32(unsafe.Sizeof(spirv.WherePC{})), "where"},
 		{&p.sigmoid, spirv.BuildUnaryOp("sigmoid"), uint32(unsafe.Sizeof(spirv.UnaryPC{})), "sigmoid"},
@@ -147,7 +160,9 @@ func NewPipelines(ctx *vk.Context) (*Pipelines, error) {
 		{&p.im2col3x3, spirv.BuildIm2Col3x3(), uint32(unsafe.Sizeof(spirv.Im2Col3x3PC{})), "im2col3x3"},
 		{&p.dwConv3x3, spirv.BuildDepthwiseConv3x3(), uint32(unsafe.Sizeof(spirv.DepthwiseConv3x3PC{})), "dw_conv3x3"},
 		{&p.dwConv3x3Tile16, spirv.BuildDepthwiseConv3x3Tile16(), uint32(unsafe.Sizeof(spirv.DepthwiseConv3x3PC{})), "dw_conv3x3_t16"},
+		{&p.dwConv3x3Tile24, spirv.BuildDepthwiseConv3x3Tile24(), uint32(unsafe.Sizeof(spirv.DepthwiseConv3x3PC{})), "dw_conv3x3_t24"},
 		{&p.chanAffine, spirv.BuildChannelAffine(), uint32(unsafe.Sizeof(spirv.ChannelAffinePC{})), "chan_affine"},
+		{&p.chanAffineV4, spirv.BuildChannelAffineVec4(), uint32(unsafe.Sizeof(spirv.ChannelAffinePC{})), "chan_affine_v4"},
 		{&p.reduceMean, spirv.BuildReduceMeanHW(), uint32(unsafe.Sizeof(spirv.ReduceMeanHWPC{})), "reduce_mean_hw"},
 		{&p.resize, spirv.BuildResizeBilinearAlignCorners(), uint32(unsafe.Sizeof(spirv.ResizePC{})), "resize"},
 		{&p.pad2d, spirv.BuildPad2DConstant(), uint32(unsafe.Sizeof(spirv.Pad2DPC{})), "pad2d"},
@@ -177,6 +192,24 @@ func NewPipelines(ctx *vk.Context) (*Pipelines, error) {
 	ctx.SetPipelineName(gemvPipe, "gemv")
 	p.named = append(p.named, gemvPipe)
 	p.gemv = gemvPipe
+
+	gemvV4Pipe, err := ctx.CreateComputePipeline(spirv.BuildGEMVVec4(), uint32(unsafe.Sizeof(spirv.GEMVPC{})), 32)
+	if err != nil {
+		p.Close()
+		return nil, fmt.Errorf("compile pipeline gemv_v4: %w", err)
+	}
+	ctx.SetPipelineName(gemvV4Pipe, "gemv_v4")
+	p.named = append(p.named, gemvV4Pipe)
+	p.gemvV4 = gemvV4Pipe
+
+	reduceMeanV4Pipe, err := ctx.CreateComputePipeline(spirv.BuildReduceMeanHWVec4(), uint32(unsafe.Sizeof(spirv.ReduceMeanHWPC{})), 32)
+	if err != nil {
+		p.Close()
+		return nil, fmt.Errorf("compile pipeline reduce_mean_hw_v4: %w", err)
+	}
+	ctx.SetPipelineName(reduceMeanV4Pipe, "reduce_mean_hw_v4")
+	p.named = append(p.named, reduceMeanV4Pipe)
+	p.reduceMeanV4 = reduceMeanV4Pipe
 
 	topKPipe, err := ctx.CreateComputePipeline(spirv.BuildSoftmaxTopK5(), uint32(unsafe.Sizeof(spirv.SoftmaxTopK5PC{})), 32)
 	if err != nil {
@@ -214,6 +247,7 @@ func NewPipelines(ctx *vk.Context) (*Pipelines, error) {
 			name string
 		}{
 			{&p.castF16Pad, spirv.BuildCastF32ToF16Pad(), uint32(unsafe.Sizeof(spirv.CastF16PadPC{})), 0, "cast_f16_pad"},
+			{&p.castF16PadV4, spirv.BuildCastF32ToF16PadVec4(), uint32(unsafe.Sizeof(spirv.CastF16PadPC{})), 0, "cast_f16_pad_v4"},
 			{&p.im2col3x3F16, spirv.BuildIm2Col3x3F16(), uint32(unsafe.Sizeof(spirv.Im2Col3x3F16PC{})), 0, "im2col3x3_f16"},
 			{&p.rowGemvF16, spirv.BuildRowGEMVF16(), uint32(unsafe.Sizeof(spirv.RowGEMVF16PC{})), 0, "row_gemv_f16"},
 			{&p.gemmCoopF16_64, spirv.BuildCoopGEMMF16xF16_64x64(), uint32(unsafe.Sizeof(spirv.CoopGEMMF16PC{})), 32, "gemm_coop_f16_64"},
@@ -247,10 +281,10 @@ func (p *Pipelines) Close() {
 	}
 	for _, pipe := range []*vk.ComputePipeline{
 		p.add, p.sub, p.mul, p.div,
-		p.addFast, p.subFast, p.mulFast, p.divFast, p.chanMul, p.fastCopy,
+		p.addFast, p.subFast, p.mulFast, p.divFast, p.addFastV4, p.mulFastV4, p.chanMul, p.chanMulV4, p.fastCopy, p.fastCopyV4,
 		p.less, p.where, p.sigmoid, p.silu, p.gelu, p.exp, p.erf,
-		p.gemm, p.gemmCoopF16_64, p.gemmCoopF16_128, p.conv3x3F16_64, p.conv3x3F16_128, p.conv3x3F16SplitK_64, p.conv3x3F16SplitK_128, p.reduceSplitK, p.conv3x3SmallM, p.conv3x3SmallMT16, p.castF16Pad, p.im2col3x3F16, p.rowGemvF16,
-		p.gemv, p.im2col3x3, p.dwConv3x3, p.dwConv3x3Tile16, p.chanAffine, p.reduceMean,
+		p.gemm, p.gemmCoopF16_64, p.gemmCoopF16_128, p.conv3x3F16_64, p.conv3x3F16_128, p.conv3x3F16SplitK_64, p.conv3x3F16SplitK_128, p.reduceSplitK, p.conv3x3SmallM, p.conv3x3SmallMT16, p.castF16Pad, p.castF16PadV4, p.im2col3x3F16, p.rowGemvF16,
+		p.gemv, p.gemvV4, p.im2col3x3, p.dwConv3x3, p.dwConv3x3Tile16, p.dwConv3x3Tile24, p.chanAffine, p.chanAffineV4, p.reduceMean, p.reduceMeanV4,
 		p.resize, p.pad2d, p.maxPool3x3, p.layerNorm, p.softmax, p.softmaxTopK5,
 		p.unpackBGRU8, p.packDetPeaks,
 		p.transpose, p.modI64, p.gatherA0, p.gatherSc,
@@ -1337,7 +1371,11 @@ func (s *Session) recordNodes(
 						prof.SetDetail(fmt.Sprintf("chan_mul[C=%d,HW=%d]", c, hw), 0, bytes)
 					}
 					beforeDispatch(reads, writes)
-					ctx.CmdBindDispatch(cb, p.chanMul, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), (hw+255)/256, c, 1)
+					if hw%4 == 0 && xAddr%16 == 0 && outL.bda%16 == 0 {
+						ctx.CmdBindDispatch(cb, p.chanMulV4, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), (hw/4+255)/256, c, 1)
+					} else {
+						ctx.CmdBindDispatch(cb, p.chanMul, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), (hw+255)/256, c, 1)
+					}
 					continue
 				}
 			}
@@ -1347,13 +1385,25 @@ func (s *Session) recordNodes(
 					AddrA: aL.bda, AddrB: bL.bda, AddrOut: outL.bda, N: outN,
 				}
 				var pipe *vk.ComputePipeline
+				gx := (outN + 255) / 256
+				vecOK := outN%4 == 0 && aL.bda%16 == 0 && bL.bda%16 == 0 && outL.bda%16 == 0
 				switch n.OpType {
 				case "Add":
-					pipe = p.addFast
+					if vecOK {
+						pipe = p.addFastV4
+						gx = (outN/4 + 255) / 256
+					} else {
+						pipe = p.addFast
+					}
 				case "Sub":
 					pipe = p.subFast
 				case "Mul":
-					pipe = p.mulFast
+					if vecOK {
+						pipe = p.mulFastV4
+						gx = (outN/4 + 255) / 256
+					} else {
+						pipe = p.mulFast
+					}
 				case "Div":
 					pipe = p.divFast
 				}
@@ -1362,7 +1412,7 @@ func (s *Session) recordNodes(
 					prof.SetDetail(fmt.Sprintf("%s[N=%d]", n.OpType, outN), 0, bytes)
 				}
 				beforeDispatch(reads, writes)
-				ctx.CmdBindDispatch(cb, pipe, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), (outN+255)/256, 1, 1)
+				ctx.CmdBindDispatch(cb, pipe, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), gx, 1, 1)
 				continue
 			}
 
@@ -1453,7 +1503,11 @@ func (s *Session) recordNodes(
 				prof.SetDetail(fmt.Sprintf("bn[C=%d,HW=%d]", C, HW), uint64(C*HW)*2, bytes)
 			}
 			beforeDispatch([]memRange{tRange(n.Inputs[0])}, []memRange{outR})
-			ctx.CmdBindDispatch(cb, p.chanAffine, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), (C*HW+255)/256, 1, 1)
+			if HW%4 == 0 && locOf(n.Inputs[0]).bda%16 == 0 && outL.bda%16 == 0 {
+				ctx.CmdBindDispatch(cb, p.chanAffineV4, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), (HW/4+255)/256, C, 1)
+			} else {
+				ctx.CmdBindDispatch(cb, p.chanAffine, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), (C*HW+255)/256, 1, 1)
+			}
 
 		case "Concat":
 			// All Concats in TextDetector are axis=1 over [1, C_i, H, W].
@@ -1475,7 +1529,11 @@ func (s *Session) recordNodes(
 						AddrSrc: inL.bda, AddrDst: dstBDA, CountU32: cnt,
 					}
 					beforeDispatch([]memRange{tRange(inp)}, []memRange{rangeFor(outL.buf, dstOff, sz, false)})
-					ctx.CmdBindDispatch(cb, p.fastCopy, unsafe.Pointer(&cpc), uint32(unsafe.Sizeof(cpc)), (cnt+255)/256, 1, 1)
+					if sz%16 == 0 && inL.bda%16 == 0 && dstBDA%16 == 0 {
+						ctx.CmdBindDispatch(cb, p.fastCopyV4, unsafe.Pointer(&cpc), uint32(unsafe.Sizeof(cpc)), (cnt/4+255)/256, 1, 1)
+					} else {
+						ctx.CmdBindDispatch(cb, p.fastCopy, unsafe.Pointer(&cpc), uint32(unsafe.Sizeof(cpc)), (cnt+255)/256, 1, 1)
+					}
 				} else {
 					ctx.CmdBarrierAll(cb)
 					bt.Reset()
@@ -1536,7 +1594,11 @@ func (s *Session) recordNodes(
 						M: M, K: K, HasBias: hasBias, ActMode: actMode,
 					}
 					beforeDispatch([]memRange{xR, tRange(n.Inputs[1]), biasR}, []memRange{outR})
-					ctx.CmdBindDispatch(cb, p.gemv, unsafe.Pointer(&gpc), uint32(unsafe.Sizeof(gpc)), M, 1, 1)
+					if K%4 == 0 && wL.bda%16 == 0 && xL.bda%16 == 0 {
+						ctx.CmdBindDispatch(cb, p.gemvV4, unsafe.Pointer(&gpc), uint32(unsafe.Sizeof(gpc)), M, 1, 1)
+					} else {
+						ctx.CmdBindDispatch(cb, p.gemv, unsafe.Pointer(&gpc), uint32(unsafe.Sizeof(gpc)), M, 1, 1)
+					}
 				} else if useCoop {
 					kPad := uint32(alignUpInt(int(K), 32))
 					nPad := uint32(alignUpInt(int(N), 8))
@@ -1552,7 +1614,11 @@ func (s *Session) recordNodes(
 							Rows: K, Cols: N, RowsPad: kPad, ColsPad: nPad, Batch: 1,
 						}
 						beforeDispatch([]memRange{xR}, []memRange{scrR})
-						ctx.CmdBindDispatch(cb, p.castF16Pad, unsafe.Pointer(&cpc), uint32(unsafe.Sizeof(cpc)), (kPad*(nPad/2)+255)/256, 1, 1)
+						if N%4 == 0 && nPad >= 1024 && nPad%8 == 0 && xL.bda%16 == 0 && s.scratchBuf.BDA%8 == 0 {
+							ctx.CmdBindDispatch(cb, p.castF16PadV4, unsafe.Pointer(&cpc), uint32(unsafe.Sizeof(cpc)), (nPad/4+255)/256, kPad, 1)
+						} else {
+							ctx.CmdBindDispatch(cb, p.castF16Pad, unsafe.Pointer(&cpc), uint32(unsafe.Sizeof(cpc)), (kPad*(nPad/2)+255)/256, 1, 1)
+						}
 						castCache = castCacheEntry{
 							valid: true, srcName: n.Inputs[0], srcRange: xR,
 							rows: K, cols: N, rowsPad: kPad, colsPad: nPad, batch: 1, scrRange: scrR,
@@ -1587,7 +1653,9 @@ func (s *Session) recordNodes(
 					prof.SetDetail(fmt.Sprintf("dw3x3[C=%d,OH=%d,OW=%d]", cin, oH, oW), flops, bytes)
 				}
 				beforeDispatch([]memRange{xR, tRange(n.Inputs[1]), biasR}, []memRange{outR})
-				if sH == 1 && pT == 1 && oH == iH && oW == iW {
+				if sH == 1 && pT == 1 && oH == iH && oW == iW && iH >= 24 && iW >= 24 {
+					ctx.CmdBindDispatch(cb, p.dwConv3x3Tile24, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), (oW+23)/24, (oH+23)/24, cin)
+				} else if sH == 1 && pT == 1 && oH == iH && oW == iW {
 					ctx.CmdBindDispatch(cb, p.dwConv3x3Tile16, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), (oW+15)/16, (oH+15)/16, cin)
 				} else {
 					ctx.CmdBindDispatch(cb, p.dwConv3x3, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), (tot+255)/256, 1, 1)
@@ -1695,7 +1763,11 @@ func (s *Session) recordNodes(
 				prof.SetDetail(fmt.Sprintf("reduce[C=%d,HW=%d]", C, HW), 0, uint64(C*HW+C)*4)
 			}
 			beforeDispatch([]memRange{tRange(n.Inputs[0])}, []memRange{outR})
-			ctx.CmdBindDispatch(cb, p.reduceMean, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), C, 1, 1)
+			if HW%4 == 0 && locOf(n.Inputs[0]).bda%16 == 0 {
+				ctx.CmdBindDispatch(cb, p.reduceMeanV4, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), C, 1, 1)
+			} else {
+				ctx.CmdBindDispatch(cb, p.reduceMean, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), C, 1, 1)
+			}
 
 		case "Resize":
 			xVI := si.Values[n.Inputs[0]]
@@ -1853,7 +1925,11 @@ func (s *Session) recordNodes(
 						Rows: M, Cols: K, RowsPad: M, ColsPad: kPad, Batch: batchA,
 					}
 					beforeDispatch([]memRange{srcAR}, []memRange{scrRA})
-					ctx.CmdBindDispatch(cb, p.castF16Pad, unsafe.Pointer(&caPC), uint32(unsafe.Sizeof(caPC)), (M*(kPad/2)+255)/256, batchA, 1)
+					if K%4 == 0 && kPad >= 1024 && kPad%8 == 0 && locOf(n.Inputs[0]).bda%16 == 0 && addrA%8 == 0 {
+						ctx.CmdBindDispatch(cb, p.castF16PadV4, unsafe.Pointer(&caPC), uint32(unsafe.Sizeof(caPC)), (kPad/4+255)/256, M, batchA)
+					} else {
+						ctx.CmdBindDispatch(cb, p.castF16Pad, unsafe.Pointer(&caPC), uint32(unsafe.Sizeof(caPC)), (M*(kPad/2)+255)/256, batchA, 1)
+					}
 					castCache = castCacheEntry{
 						valid: true, srcName: n.Inputs[0], srcRange: srcAR,
 						rows: M, cols: K, rowsPad: M, colsPad: kPad, batch: batchA, scrRange: scrRA,
@@ -1883,7 +1959,11 @@ func (s *Session) recordNodes(
 						Rows: K, Cols: N, RowsPad: kPad, ColsPad: nPad, Batch: batchB,
 					}
 					beforeDispatch([]memRange{tRange(n.Inputs[1])}, []memRange{scrRB})
-					ctx.CmdBindDispatch(cb, p.castF16Pad, unsafe.Pointer(&cbPC), uint32(unsafe.Sizeof(cbPC)), (kPad*(nPad/2)+255)/256, batchB, 1)
+					if N%4 == 0 && nPad >= 1024 && nPad%8 == 0 && locOf(n.Inputs[1]).bda%16 == 0 && addrB%8 == 0 {
+						ctx.CmdBindDispatch(cb, p.castF16PadV4, unsafe.Pointer(&cbPC), uint32(unsafe.Sizeof(cbPC)), (nPad/4+255)/256, kPad, batchB)
+					} else {
+						ctx.CmdBindDispatch(cb, p.castF16Pad, unsafe.Pointer(&cbPC), uint32(unsafe.Sizeof(cbPC)), (kPad*(nPad/2)+255)/256, batchB, 1)
+					}
 					gemmReads = append(gemmReads, scrRB)
 				}
 

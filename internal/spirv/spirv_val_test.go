@@ -73,6 +73,17 @@ func TestAllKernelsPassSpirvVal(t *testing.T) {
 		{"conv3x3_smallm", BuildDirectConv3x3SmallM},
 		{"dw_conv3x3_t16", BuildDepthwiseConv3x3Tile16},
 		{"conv3x3_smallm_t16", BuildDirectConv3x3SmallMTile16},
+
+		// Stage 2.6A lossless vec4 & tiled kernels
+		{"cast_f32_to_f16_pad_v4", BuildCastF32ToF16PadVec4},
+		{"dw_conv3x3_t24", BuildDepthwiseConv3x3Tile24},
+		{"gemv_v4", BuildGEMVVec4},
+		{"fast_copy_v4", BuildFastCopyVec4},
+		{"contig_add_v4", func() []uint32 { return BuildContiguousBinOpVec4("add") }},
+		{"contig_mul_v4", func() []uint32 { return BuildContiguousBinOpVec4("mul") }},
+		{"channel_mul_v4", BuildChannelMulVec4},
+		{"channel_affine_v4", BuildChannelAffineVec4},
+		{"reduce_mean_hw_v4", BuildReduceMeanHWVec4},
 	}
 
 	tmpDir := t.TempDir()

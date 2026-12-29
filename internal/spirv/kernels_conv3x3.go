@@ -588,6 +588,111 @@ func BuildDepthwiseConv3x3Tile16() []uint32 {
 	return kb.EndMain()
 }
 
+// BuildDepthwiseConv3x3Tile24 generates a 24x24 shared-memory halo-tiled 3x3 depthwise Conv kernel
+// specialized for Stride == 1, Pad == 1, OH == IH, OW == IW (26x26 LDS tile = 2,704 B, 32 W/SM).
+// Preloads the 9 weights and optional bias once per thread across up to 3 output pixels.
+// Dispatch: gx = (OW+23)/24, gy = (OH+23)/24, gz = C, local_size_x = 256.
+func BuildDepthwiseConv3x3Tile24() []uint32 {
+	types := []uint32{
+		PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64,
+		PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32,
+	}
+	offsets := []uint32{0, 8, 16, 24, 32, 36, 40, 44, 48, 52, 56, 60, 64, 68}
+	kb := NewKernelBuilder(256, types, offsets, false)
+	smemX, ptrSX := kb.DeclareWorkgroupF32(26 * 26)
+	kb.BeginMain(256)
+
+	xBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(0, kb.TU64))
+	wBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(1, kb.TU64))
+	bBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(2, kb.TU64))
+	yBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(3, kb.TU64))
+	iH := kb.LoadPC(5, kb.TU32)
+	iW := kb.LoadPC(6, kb.TU32)
+	hasBias := kb.LoadPC(11, kb.TU32)
+	actMode := kb.LoadPC(12, kb.TU32)
+
+	c24 := kb.M.ConstantU32(kb.TU32, 24)
+	c26 := kb.M.ConstantU32(kb.TU32, 26)
+	c256 := kb.M.ConstantU32(kb.TU32, 256)
+	c512 := kb.M.ConstantU32(kb.TU32, 512)
+	c576 := kb.M.ConstantU32(kb.TU32, 576)
+	c676 := kb.M.ConstantU32(kb.TU32, 676)
+	c0s := kb.M.ConstantS32(kb.TS32, 0)
+	c1s := kb.M.ConstantS32(kb.TS32, 1)
+	iHS := kb.S32ToS32(iH)
+	iWS := kb.S32ToS32(iW)
+
+	c := kb.WGIdZ()
+	tileX := kb.IMul(kb.WGIdX(), c24)
+	tileY := kb.IMul(kb.WGIdY(), c24)
+	lid := kb.LocalIdx()
+	iHW := kb.IMul(iH, iW)
+	xBase := kb.IMul(c, iHW)
+	wBase := kb.IMul(c, kb.M.ConstantU32(kb.TU32, 9))
+
+	loadHalo := func(idx uint32) {
+		sy := kb.UDiv(idx, c26)
+		sx := kb.UMod(idx, c26)
+		ihS := kb.SSub(kb.S32ToS32(kb.IAdd(tileY, sy)), c1s)
+		iwS := kb.SSub(kb.S32ToS32(kb.IAdd(tileX, sx)), c1s)
+		inB := kb.LogAnd(
+			kb.LogAnd(kb.SGe(ihS, c0s), kb.SLt(ihS, iHS)),
+			kb.LogAnd(kb.SGe(iwS, c0s), kb.SLt(iwS, iWS)),
+		)
+		val := kb.DeclareLocal(kb.TF32)
+		kb.StoreLocal(val, kb.CF0)
+		kb.If(inB, func() {
+			kb.StoreLocal(val, kb.LoadF32(xBuf, kb.IAdd(xBase, kb.IAdd(kb.IMul(kb.S32ToU32(ihS), iW), kb.S32ToU32(iwS)))))
+		})
+		kb.StoreSharedF32(smemX, ptrSX, idx, kb.LoadLocal(kb.TF32, val))
+	}
+
+	loadHalo(lid)
+	loadHalo(kb.IAdd(lid, c256))
+	idx3 := kb.IAdd(lid, c512)
+	kb.If(kb.ULt(idx3, c676), func() {
+		loadHalo(idx3)
+	})
+	kb.WorkgroupBarrier()
+
+	var w [9]uint32
+	for k := uint32(0); k < 9; k++ {
+		w[k] = kb.LoadF32(wBuf, kb.IAdd(wBase, kb.M.ConstantU32(kb.TU32, k)))
+	}
+	biasVal := kb.DeclareLocal(kb.TF32)
+	kb.StoreLocal(biasVal, kb.CF0)
+	kb.If(kb.INe(hasBias, kb.C0), func() {
+		kb.StoreLocal(biasVal, kb.LoadF32(bBuf, c))
+	})
+	bLoaded := kb.LoadLocal(kb.TF32, biasVal)
+
+	evalPix := func(p uint32) {
+		ty := kb.UDiv(p, c24)
+		tx := kb.UMod(p, c24)
+		oy := kb.IAdd(tileY, ty)
+		ox := kb.IAdd(tileX, tx)
+		kb.If(kb.LogAnd(kb.ULt(oy, iH), kb.ULt(ox, iW)), func() {
+			acc := bLoaded
+			for kh := uint32(0); kh < 3; kh++ {
+				sRow := kb.IMul(kb.IAdd(ty, kb.M.ConstantU32(kb.TU32, kh)), c26)
+				for kw := uint32(0); kw < 3; kw++ {
+					xv := kb.LoadSharedF32(smemX, ptrSX, kb.IAdd(sRow, kb.IAdd(tx, kb.M.ConstantU32(kb.TU32, kw))))
+					acc = kb.FMA(xv, w[kh*3+kw], acc)
+				}
+			}
+			kb.StoreF32(yBuf, kb.IAdd(xBase, kb.IAdd(kb.IMul(oy, iW), ox)), kb.applyActivation(acc, actMode))
+		})
+	}
+
+	evalPix(lid)
+	evalPix(kb.IAdd(lid, c256))
+	p3 := kb.IAdd(lid, c512)
+	kb.If(kb.ULt(p3, c576), func() {
+		evalPix(p3)
+	})
+	return kb.EndMain()
+}
+
 // BuildDirectConv3x3SmallMTile16 generates a 16x16 shared-memory halo-tiled direct 3x3 Conv
 // kernel for small Cout (e.g. M <= 8), specialized for Stride == 1, Pad == 1, OH == IH, OW == IW.
 // Processes 2 input channels per K-loop step via two 18x18 float32 LDS tiles (2,592 B total).

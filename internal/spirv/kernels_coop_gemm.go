@@ -182,6 +182,46 @@ func BuildCastF32ToF16Pad() []uint32 {
 	return kb.EndMain()
 }
 
+// BuildCastF32ToF16PadVec4 converts [Batch, Rows, Cols] FP32 -> [Batch, RowsPad, ColsPad] FP16
+// using 128-bit LoadVec4F32 and 64-bit StoreU64 (requires Cols%4==0, ColsPad%8==0, 16B-aligned src, 8B-aligned dst).
+// Dispatch: gx = (ColsPad/4 + 255)/256, gy = RowsPad, gz = Batch, local_size_x = 256.
+func BuildCastF32ToF16PadVec4() []uint32 {
+	types := []uint32{PCTypeU64, PCTypeU64, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32}
+	offsets := []uint32{0, 8, 16, 20, 24, 28, 32, 36}
+	kb := NewKernelBuilder(256, types, offsets, false)
+	kb.BeginMain(256)
+
+	srcV4 := kb.U64ToBuf(kb.PtrBufVec4F32, kb.LoadPC(0, kb.TU64))
+	dstU64 := kb.U64ToBuf(kb.PtrBufU64, kb.LoadPC(1, kb.TU64))
+	rows := kb.LoadPC(2, kb.TU32)
+	cols := kb.LoadPC(3, kb.TU32)
+	rowsPad := kb.LoadPC(4, kb.TU32)
+	colsPad := kb.LoadPC(5, kb.TU32)
+
+	cQuad := kb.GIdX()
+	r := kb.WGIdY()
+	b := kb.WGIdZ()
+	colsPadQ := kb.Shr(colsPad, kb.C2)
+	colsQ := kb.Shr(cols, kb.C2)
+	c32U64 := kb.M.ConstantU64(kb.TU64, 32)
+	c0U64 := kb.M.ConstantU64(kb.TU64, 0)
+
+	kb.If(kb.ULt(cQuad, colsPadQ), func() {
+		outIdx := kb.IAdd(kb.IMul(kb.IAdd(kb.IMul(b, rowsPad), r), colsPadQ), cQuad)
+		packed := kb.DeclareLocal(kb.TU64)
+		kb.StoreLocal(packed, c0U64)
+		kb.If(kb.LogAnd(kb.ULt(r, rows), kb.ULt(cQuad, colsQ)), func() {
+			inIdx := kb.IAdd(kb.IMul(kb.IAdd(kb.IMul(b, rows), r), colsQ), cQuad)
+			v4 := kb.LoadVec4F32(srcV4, inIdx)
+			lo := kb.PackHalf2x16(kb.Extract(kb.TF32, v4, 0), kb.Extract(kb.TF32, v4, 1))
+			hi := kb.PackHalf2x16(kb.Extract(kb.TF32, v4, 2), kb.Extract(kb.TF32, v4, 3))
+			kb.StoreLocal(packed, kb.BinOp(OpBitwiseOr, kb.TU64, kb.U32ToU64(lo), kb.ShlU64(kb.U32ToU64(hi), c32U64)))
+		})
+		kb.StoreU64(dstU64, outIdx, kb.LoadLocal(kb.TU64, packed))
+	})
+	return kb.EndMain()
+}
+
 // BuildIm2Col3x3F16 generates an NCHW 3x3 im2col kernel outputting [KPad, NPad] FP16 (u32 packed).
 // Dispatch: gx = (KPad*(NPad/2) + 255) / 256, gy = 1, gz = 1.
 func BuildIm2Col3x3F16() []uint32 {
@@ -622,6 +662,67 @@ func BuildGEMV() []uint32 {
 		})
 		outV := kb.applyActivation(kb.LoadLocal(kb.TF32, acc), actMode)
 		kb.StoreF32(yBuf, m, outV)
+	})
+	return kb.EndMain()
+}
+
+// BuildGEMVVec4 generates a 128-bit LoadVec4F32 Wave32 subgroup-reduction GEMV kernel
+// for N == 1 and K % 4 == 0 (16B-aligned A and X).
+// Dispatch: gx = M, gy = 1, gz = 1, local_size_x = 256, reqSubgroupSize = 32.
+func BuildGEMVVec4() []uint32 {
+	const localX = 256
+	types := []uint32{
+		PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64,
+		PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32,
+	}
+	offsets := []uint32{0, 8, 16, 24, 32, 36, 40, 44}
+	kb := NewKernelBuilder(localX, types, offsets, true)
+	smem, ptrS := kb.DeclareWorkgroupF32(8)
+	kb.BeginMain(localX)
+
+	aV4 := kb.U64ToBuf(kb.PtrBufVec4F32, kb.LoadPC(0, kb.TU64))
+	xV4 := kb.U64ToBuf(kb.PtrBufVec4F32, kb.LoadPC(1, kb.TU64))
+	biasBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(2, kb.TU64))
+	yBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(3, kb.TU64))
+	M := kb.LoadPC(4, kb.TU32)
+	K := kb.LoadPC(5, kb.TU32)
+	hasBias := kb.LoadPC(6, kb.TU32)
+	actMode := kb.LoadPC(7, kb.TU32)
+
+	m := kb.WGIdX()
+	lid := kb.LocalIdx()
+	lane := kb.SubLane()
+	subID := kb.Shr(lid, kb.C5)
+	c256 := kb.M.ConstantU32(kb.TU32, 256)
+	k4 := kb.Shr(K, kb.C2)
+
+	kb.If(kb.ULt(m, M), func() {
+		rowBase := kb.IMul(m, k4)
+		part := kb.ForU32Accum(lid, k4, c256, kb.CF0, func(i, acc uint32) uint32 {
+			av := kb.LoadVec4F32(aV4, kb.IAdd(rowBase, i))
+			xv := kb.LoadVec4F32(xV4, i)
+			a := kb.FMA(kb.Extract(kb.TF32, av, 0), kb.Extract(kb.TF32, xv, 0), acc)
+			a = kb.FMA(kb.Extract(kb.TF32, av, 1), kb.Extract(kb.TF32, xv, 1), a)
+			a = kb.FMA(kb.Extract(kb.TF32, av, 2), kb.Extract(kb.TF32, xv, 2), a)
+			return kb.FMA(kb.Extract(kb.TF32, av, 3), kb.Extract(kb.TF32, xv, 3), a)
+		})
+		sSum := kb.SubgroupFAdd(part)
+		kb.If(kb.IEq(lane, kb.C0), func() {
+			kb.StoreSharedF32(smem, ptrS, subID, sSum)
+		})
+	})
+	kb.WorkgroupBarrier()
+	kb.If(kb.LogAnd(kb.ULt(m, M), kb.IEq(lid, kb.C0)), func() {
+		total := kb.LoadSharedF32(smem, ptrS, kb.C0)
+		for k := uint32(1); k < 8; k++ {
+			total = kb.FAdd(total, kb.LoadSharedF32(smem, ptrS, kb.M.ConstantU32(kb.TU32, k)))
+		}
+		acc := kb.DeclareLocal(kb.TF32)
+		kb.StoreLocal(acc, total)
+		kb.If(kb.INe(hasBias, kb.C0), func() {
+			kb.StoreLocal(acc, kb.FAdd(kb.LoadLocal(kb.TF32, acc), kb.LoadF32(biasBuf, m)))
+		})
+		kb.StoreF32(yBuf, m, kb.applyActivation(kb.LoadLocal(kb.TF32, acc), actMode))
 	})
 	return kb.EndMain()
 }
