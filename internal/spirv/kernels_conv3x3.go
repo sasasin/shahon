@@ -196,17 +196,20 @@ func buildImplicitConv3x3F16(tile128, splitK bool) []uint32 {
 			kb.M.Op(OpLoad, tMatC, cReg[i], vC[i])
 		}
 		for ks := uint32(0); ks < 2; ks++ {
+			a := make([]uint32, hmCount)
+			for hm := uint32(0); hm < hmCount; hm++ {
+				a[hm] = kb.M.NewID()
+				kb.M.Op(OpCooperativeMatrixLoadKHR, tMatA, a[hm], ptrA[hm][ks], cRowMajor, c20)
+			}
 			b0 := kb.M.NewID()
 			kb.M.Op(OpCooperativeMatrixLoadKHR, tMatB, b0, ptrB[0][ks], cRowMajor, cSmBStride)
 			b1 := kb.M.NewID()
 			kb.M.Op(OpCooperativeMatrixLoadKHR, tMatB, b1, ptrB[1][ks], cRowMajor, cSmBStride)
 			for hm := uint32(0); hm < hmCount; hm++ {
-				a := kb.M.NewID()
-				kb.M.Op(OpCooperativeMatrixLoadKHR, tMatA, a, ptrA[hm][ks], cRowMajor, c20)
 				n0 := kb.M.NewID()
-				kb.M.Op(OpCooperativeMatrixMulAddKHR, tMatC, n0, a, b0, cReg[hm*2])
+				kb.M.Op(OpCooperativeMatrixMulAddKHR, tMatC, n0, a[hm], b0, cReg[hm*2])
 				n1 := kb.M.NewID()
-				kb.M.Op(OpCooperativeMatrixMulAddKHR, tMatC, n1, a, b1, cReg[hm*2+1])
+				kb.M.Op(OpCooperativeMatrixMulAddKHR, tMatC, n1, a[hm], b1, cReg[hm*2+1])
 				cReg[hm*2], cReg[hm*2+1] = n0, n1
 			}
 		}
