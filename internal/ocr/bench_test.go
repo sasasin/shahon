@@ -15,13 +15,27 @@ import (
 )
 
 const (
-	defaultBenchDir  = "/home/sasasin/src/github.com/sasasin/bunkoOCR-models/9784480093523"
-	defaultModelsDir = "/home/sasasin/src/github.com/sasasin/bunkoOCR-models"
+	defaultBenchDir      = "/home/sasasin/src/github.com/sasasin/bunkoOCR-models/9784480093523"
+	defaultModelsDir     = "/home/sasasin/src/github.com/sasasin/bunkoOCR-models"
+	defaultRealGoldenDir = "../../verifylogs/golden/real_png"
 )
 
 func envTrue(name string) bool {
 	v := strings.ToLower(strings.TrimSpace(os.Getenv(name)))
 	return v == "1" || v == "true" || v == "yes" || v == "on"
+}
+
+func envFloat(t *testing.T, name string, def float64) float64 {
+	t.Helper()
+	raw := strings.TrimSpace(os.Getenv(name))
+	if raw == "" {
+		return def
+	}
+	v, err := strconv.ParseFloat(raw, 64)
+	if err != nil || v < 0 {
+		t.Fatalf("invalid %s=%q", name, raw)
+	}
+	return v
 }
 
 func listBenchImages(dir string) ([]string, error) {
@@ -64,6 +78,7 @@ func TestBenchBookDataset(t *testing.T) {
 	}
 	useGPUProf := envTrue("FTCN_OCR_GPUPROF")
 	goldenDir := strings.TrimSpace(os.Getenv("FTCN_OCR_GOLDEN_DIR"))
+	maxAllowedCER := envFloat(t, "FTCN_OCR_MAX_CER", 0.0)
 	traceOut := strings.TrimSpace(os.Getenv("FTCN_OCR_TRACE_OUT"))
 
 	pipe, err := NewPipeline(modelDir())
@@ -114,6 +129,8 @@ func TestBenchBookDataset(t *testing.T) {
 	var sumLoad, sumDet, sumLine, sumTr time.Duration
 	var totalTiles, totalBoxes, totalChars int
 	var goldenChecked, goldenMatched, goldenWrote int
+	var totalEdits, totalRefRunes int
+	var maxPageCER float64
 
 	tWall0 := time.Now()
 	for _, imgPath := range targets {
@@ -133,13 +150,18 @@ func TestBenchBookDataset(t *testing.T) {
 			gpPath := filepath.Join(goldenDir, filepath.Base(imgPath)+".txt")
 			if wantBytes, err := os.ReadFile(gpPath); err == nil {
 				goldenChecked++
-				want := strings.TrimSpace(string(wantBytes))
-				got := strings.TrimSpace(res.Text)
-				if got == want {
+				edits, refRunes, cer := ComputeCER(res.Text, string(wantBytes))
+				totalEdits += edits
+				totalRefRunes += refRunes
+				if cer > maxPageCER {
+					maxPageCER = cer
+				}
+				if edits == 0 {
 					goldenMatched++
 				} else {
-					t.Logf("[GOLDEN_DIFF] %s: got=%d runes want=%d runes",
-						filepath.Base(imgPath), utf8.RuneCountInString(got), utf8.RuneCountInString(want))
+					t.Logf("[GOLDEN_DIFF] %s: edits=%d ref=%d cer=%.6f (got=%d want=%d runes)",
+						filepath.Base(imgPath), edits, refRunes, cer,
+						utf8.RuneCountInString(NormalizeOCRText(res.Text)), refRunes)
 				}
 			} else if os.IsNotExist(err) {
 				if err := os.WriteFile(gpPath, []byte(res.Text), 0o644); err != nil {
@@ -163,11 +185,6 @@ func TestBenchBookDataset(t *testing.T) {
 		float64(sumLoad.Microseconds())/1000.0,
 		totalTiles, totalBoxes, totalChars, useGPUProf)
 
-	if goldenDir != "" {
-		t.Logf("[GOLDEN_SUMMARY] wrote=%d checked=%d matched=%d mismatched=%d",
-			goldenWrote, goldenChecked, goldenMatched, goldenChecked-goldenMatched)
-	}
-
 	t.Logf("\n%s", stageProf.FormatSummary())
 
 	if gp != nil {
@@ -183,11 +200,28 @@ func TestBenchBookDataset(t *testing.T) {
 			t.Logf("Wrote Chrome Trace to %s", traceOut)
 		}
 	}
+
+	if goldenDir != "" {
+		overallCER := 0.0
+		if totalRefRunes > 0 {
+			overallCER = float64(totalEdits) / float64(totalRefRunes)
+		} else if totalEdits > 0 {
+			overallCER = 1.0
+		}
+		mismatched := goldenChecked - goldenMatched
+		t.Logf("[GOLDEN_SUMMARY] wrote=%d checked=%d matched=%d mismatched=%d total_edits=%d ref_runes=%d cer=%.6f max_page_cer=%.6f max_allowed_cer=%.6f",
+			goldenWrote, goldenChecked, goldenMatched, mismatched, totalEdits, totalRefRunes, overallCER, maxPageCER, maxAllowedCER)
+		if goldenChecked > 0 && (overallCER > maxAllowedCER || (maxAllowedCER == 0 && mismatched > 0)) {
+			t.Fatalf("golden CER gate failed: matched=%d/%d total_edits=%d cer=%.6f > max_allowed_cer=%.6f",
+				goldenMatched, goldenChecked, totalEdits, overallCER, maxAllowedCER)
+		}
+	}
 }
 
-func TestRealPagesSmoke(t *testing.T) {
+// TestRealPagesExactMatch checks the two 12-tile ruby-heavy PNG pages against CPU ORT golden outputs.
+func TestRealPagesExactMatch(t *testing.T) {
 	if testing.Short() {
-		t.Skip("skipping GPU real-page smoke test in -short mode")
+		t.Skip("skipping GPU real-page golden test in -short mode")
 	}
 	paths := []string{
 		filepath.Join(defaultModelsDir, "貼り付けられた画像.png"),
@@ -203,6 +237,12 @@ func TestRealPagesSmoke(t *testing.T) {
 		t.Skip("real page PNGs not present")
 	}
 
+	goldenDir := strings.TrimSpace(os.Getenv("FTCN_OCR_REAL_GOLDEN_DIR"))
+	if goldenDir == "" {
+		goldenDir = defaultRealGoldenDir
+	}
+	maxCER := envFloat(t, "FTCN_OCR_REAL_MAX_CER", 0.0)
+
 	pipe, err := NewPipeline(modelDir())
 	if err != nil {
 		t.Fatalf("NewPipeline: %v", err)
@@ -213,21 +253,21 @@ func TestRealPagesSmoke(t *testing.T) {
 	rubyCfg := config.DefaultRubyConfig()
 
 	for _, p := range existing {
+		base := filepath.Base(p)
+		goldenPath := filepath.Join(goldenDir, base+".txt")
+		wantBytes, err := os.ReadFile(goldenPath)
+		if err != nil {
+			t.Fatalf("missing real-page golden %s: %v", goldenPath, err)
+		}
 		res, tm, err := pipe.ProcessImage(p, params, rubyCfg, false)
 		if err != nil {
 			t.Fatalf("ProcessImage(%s): %v", p, err)
 		}
-		if strings.TrimSpace(res.Text) == "" {
-			t.Fatalf("%s: empty OCR output", p)
+		edits, refRunes, cer := ComputeCER(res.Text, string(wantBytes))
+		t.Logf("[REAL_PAGE] name=%s edits=%d ref=%d cer=%.6f tiles=%d boxes=%d total_ms=%.1f",
+			base, edits, refRunes, cer, tm.Tiles, tm.BoxesLine, float64(tm.Total.Microseconds())/1000.0)
+		if cer > maxCER || (maxCER == 0 && edits > 0) {
+			t.Fatalf("%s CER gate failed: edits=%d ref=%d cer=%.6f > %.6f", base, edits, refRunes, cer, maxCER)
 		}
-		if !strings.Contains(res.Text, "｜") || !strings.Contains(res.Text, "《") {
-			t.Fatalf("%s: expected ruby annotations in output", p)
-		}
-		t.Logf("OK %s: tiles=%d boxes=%d chars=%d total=%.1fms (det=%.1f line=%.1f tr=%.1f)",
-			filepath.Base(p), tm.Tiles, tm.BoxesLine, utf8.RuneCountInString(res.Text),
-			float64(tm.Total.Microseconds())/1000.0,
-			float64(tm.Detect.Microseconds())/1000.0,
-			float64(tm.LineDetect.Microseconds())/1000.0,
-			float64(tm.Transformer.Microseconds())/1000.0)
 	}
 }

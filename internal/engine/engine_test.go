@@ -59,11 +59,68 @@ func readI64Bin(t *testing.T, path string) []int64 {
 	return out
 }
 
-func TestRealModelsMatchCPUOracle(t *testing.T) {
-	if testing.Short() {
-		t.Skip("skipping GPU/model oracle test in -short mode")
+func compareOracleOutput(t *testing.T, mode, model, name string, actual, want []float32, maxAbsTol, maxRMSETol, minCos float64) {
+	t.Helper()
+	if len(actual) != len(want) {
+		t.Fatalf("output %s len=%d want %d", name, len(actual), len(want))
+	}
+	maxDiff := 0.0
+	sqErr := 0.0
+	dot := 0.0
+	normA := 0.0
+	normB := 0.0
+	finiteCount := 0
+	infCount := 0
+
+	for i := range want {
+		w := float64(want[i])
+		a := float64(actual[i])
+		if math.IsInf(w, 0) {
+			infCount++
+			if actual[i] != want[i] {
+				t.Fatalf("output %s[%d]: inf mismatch got %g want %g", name, i, actual[i], want[i])
+			}
+			continue
+		}
+		if math.IsNaN(a) || math.IsInf(a, 0) {
+			t.Fatalf("output %s[%d]: unexpected non-finite got %g want %g", name, i, actual[i], want[i])
+		}
+		d := math.Abs(a - w)
+		if d > maxDiff {
+			maxDiff = d
+		}
+		sqErr += d * d
+		dot += a * w
+		normA += a * a
+		normB += w * w
+		finiteCount++
 	}
 
+	rmse := 0.0
+	if finiteCount > 0 {
+		rmse = math.Sqrt(sqErr / float64(finiteCount))
+	}
+	cos := 1.0
+	if normA > 0 && normB > 0 {
+		cos = dot / (math.Sqrt(normA) * math.Sqrt(normB))
+	}
+
+	t.Logf("[ORACLE_CHECK] mode=%s model=%s out=%s max_abs_diff=%.6g rmse=%.6g cos=%.8f inf_match=%d",
+		mode, model, name, maxDiff, rmse, cos, infCount)
+
+	if maxAbsTol > 0 && maxDiff >= maxAbsTol {
+		t.Fatalf("mode=%s output %s max_abs_diff=%g >= %g", mode, name, maxDiff, maxAbsTol)
+	}
+	if maxRMSETol > 0 && rmse >= maxRMSETol {
+		t.Fatalf("mode=%s output %s rmse=%g >= %g", mode, name, rmse, maxRMSETol)
+	}
+	if minCos > 0 && cos < minCos {
+		t.Fatalf("mode=%s output %s cos=%.8f < %.8f", mode, name, cos, minCos)
+	}
+}
+
+func runOracleSuite(t *testing.T, maxAbsTol, maxRMSETol, minCos float64) {
+	t.Helper()
 	ctx, err := vk.NewContext()
 	if err != nil {
 		t.Fatalf("vk.NewContext: %v", err)
@@ -126,42 +183,15 @@ func TestRealModelsMatchCPUOracle(t *testing.T) {
 				}
 			}
 
-			// Warmup run + compare against CPU oracle.
 			got, err := sess.Run(feeds)
 			if err != nil {
 				t.Fatalf("Run: %v", err)
 			}
 			for name, spec := range man.Outputs {
 				want := readF32Bin(t, filepath.Join(refDir, spec.File))
-				actual := got[name]
-				if len(actual) != len(want) {
-					t.Fatalf("output %s len=%d want %d", name, len(actual), len(want))
-				}
-				maxDiff := 0.0
-				infCount := 0
-				for i := range want {
-					if math.IsInf(float64(want[i]), 0) {
-						infCount++
-						if actual[i] != want[i] {
-							t.Fatalf("output %s[%d]: inf mismatch got %g want %g", name, i, actual[i], want[i])
-						}
-						continue
-					}
-					if math.IsNaN(float64(actual[i])) || math.IsInf(float64(actual[i]), 0) {
-						t.Fatalf("output %s[%d]: unexpected non-finite got %g want %g", name, i, actual[i], want[i])
-					}
-					d := math.Abs(float64(actual[i] - want[i]))
-					if d > maxDiff {
-						maxDiff = d
-					}
-				}
-				t.Logf("  out=%s max_abs_diff=%.6g inf_match=%d", name, maxDiff, infCount)
-				if maxDiff >= 1e-3 {
-					t.Fatalf("output %s max_abs_diff=%g >= 1e-3", name, maxDiff)
-				}
+				compareOracleOutput(t, sess.PrecisionMode, fname, name, got[name], want, maxAbsTol, maxRMSETol, minCos)
 			}
 
-			// Timing (5 runs after warmup).
 			const nIter = 5
 			t0 := time.Now()
 			for i := 0; i < nIter; i++ {
@@ -170,9 +200,41 @@ func TestRealModelsMatchCPUOracle(t *testing.T) {
 				}
 			}
 			avgMS := float64(time.Since(t0).Microseconds()) / float64(nIter) / 1000.0
-			t.Logf("  load=%v nodes=%d avg=%.2fms wt=%.1fMB act=%.1fMB scratch=%.1fMB",
-				tLoad.Round(time.Millisecond), sess.NodeCount, avgMS,
+			t.Logf("  mode=%s load=%v nodes=%d avg=%.2fms wt=%.1fMB act=%.1fMB scratch=%.1fMB",
+				sess.PrecisionMode, tLoad.Round(time.Millisecond), sess.NodeCount, avgMS,
 				float64(sess.WeightBytes)/(1<<20), float64(sess.ActBytes)/(1<<20), float64(sess.ScratchBytes)/(1<<20))
 		})
+	}
+}
+
+// TestRealModelsMatchCPUOracleFP32 enforces the strict FP32 oracle contract (max_abs_diff < 1e-3).
+func TestRealModelsMatchCPUOracleFP32(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping GPU/model oracle test in -short mode")
+	}
+	t.Setenv("FTCN_OCR_FP32", "")
+	t.Setenv("FTCN_OCR_PRECISION", PrecisionFP32)
+	runOracleSuite(t, 1e-3, 1e-4, 0.999999)
+}
+
+// TestRealModelsMatchCPUOracleDefault validates the default active precision mode against CPU ORT.
+func TestRealModelsMatchCPUOracleDefault(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping GPU/model oracle test in -short mode")
+	}
+	ctx, err := vk.NewContext()
+	if err != nil {
+		t.Fatalf("vk.NewContext: %v", err)
+	}
+	mode, err := ResolvePrecisionMode(ctx)
+	ctx.Close()
+	if err != nil {
+		t.Fatalf("ResolvePrecisionMode: %v", err)
+	}
+	switch mode {
+	case PrecisionFP32:
+		runOracleSuite(t, 1e-3, 1e-4, 0.999999)
+	default:
+		t.Fatalf("no oracle thresholds configured for precision mode %q", mode)
 	}
 }

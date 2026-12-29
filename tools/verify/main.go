@@ -25,38 +25,71 @@ type stepMeta struct {
 }
 
 type runMeta struct {
-	Timestamp string     `json:"timestamp"`
-	Mode      string     `json:"mode"`
-	GitCommit string     `json:"git_commit"`
-	GitDirty  bool       `json:"git_dirty"`
-	GPUName   string     `json:"gpu_name"`
-	CPUModel  string     `json:"cpu_model"`
-	PowerCapW float64    `json:"power_cap_w"`
-	GPUProf   bool       `json:"gpu_prof"`
-	Steps     []stepMeta `json:"steps"`
+	Timestamp     string     `json:"timestamp"`
+	Mode          string     `json:"mode"`
+	GitCommit     string     `json:"git_commit"`
+	GitDirty      bool       `json:"git_dirty"`
+	GPUName       string     `json:"gpu_name"`
+	CPUModel      string     `json:"cpu_model"`
+	PowerCapW     float64    `json:"power_cap_w"`
+	PrecisionMode string     `json:"precision_mode"`
+	GPUProf       bool       `json:"gpu_prof"`
+	Steps         []stepMeta `json:"steps"`
+}
+
+type goldenMetrics struct {
+	Wrote      int
+	Checked    int
+	Matched    int
+	Mismatched int
+	TotalEdits int
+	RefRunes   int
+	CER        float64
+	MaxPageCER float64
+	MaxAllowed float64
 }
 
 type benchMetrics struct {
-	PowerCapW   float64
-	Pages       int
-	WallMS      float64
-	PagesPerMin float64
-	MSPerPage   float64
-	DetMS       float64
-	TrMS        float64
-	LineMS      float64
-	LoadMS      float64
-	Tiles       int
-	Boxes       int
-	Overflow    bool
-	ModelMS     map[string]float64
+	PowerCapW     float64
+	PrecisionMode string
+	Pages         int
+	WallMS        float64
+	PagesPerMin   float64
+	MSPerPage     float64
+	DetMS         float64
+	TrMS          float64
+	LineMS        float64
+	LoadMS        float64
+	Tiles         int
+	Boxes         int
+	Overflow      bool
+	ModelMS       map[string]float64
+	Golden        *goldenMetrics
+	RealPages     []string
+	OracleChecks  []string
 }
 
 var (
-	reBenchResult = regexp.MustCompile(`\[BENCH_RESULT\]\s+(.+)`)
-	reModelClean  = regexp.MustCompile(`\[MODEL_CLEAN\]\s+model=(\S+)\s+avg_ms=([0-9.]+)`)
-	reOverflow    = regexp.MustCompile(`Overflow=(true|false)`)
+	reBenchResult   = regexp.MustCompile(`\[BENCH_RESULT\]\s+(.+)`)
+	reGoldenSummary = regexp.MustCompile(`\[GOLDEN_SUMMARY\]\s+(.+)`)
+	reRealPage      = regexp.MustCompile(`\[REAL_PAGE\]\s+(.+)`)
+	reOracleCheck   = regexp.MustCompile(`\[ORACLE_CHECK\]\s+(.+)`)
+	reModelClean    = regexp.MustCompile(`\[MODEL_CLEAN\]\s+model=(\S+)\s+avg_ms=([0-9.]+)`)
+	reOverflow      = regexp.MustCompile(`Overflow=(true|false)`)
 )
+
+const defaultBookGoldenDir = "verifylogs/golden/9784480093523"
+
+func resolvePrecisionEnv() string {
+	if strings.TrimSpace(os.Getenv("FTCN_OCR_FP32")) == "1" {
+		return "fp32"
+	}
+	raw := strings.ToLower(strings.TrimSpace(os.Getenv("FTCN_OCR_PRECISION")))
+	if raw == "" {
+		return "auto"
+	}
+	return raw
+}
 
 func readTrim(path string) string {
 	b, err := os.ReadFile(path)
@@ -141,7 +174,7 @@ type stepSpec struct {
 	env  []string
 }
 
-func runSteps(mode string, prof bool, steps []stepSpec) int {
+func runSteps(mode string, prof bool, precisionMode string, steps []stepSpec) int {
 	logsRoot := "verifylogs"
 	lock, err := acquireLock(logsRoot)
 	if err != nil {
@@ -161,15 +194,19 @@ func runSteps(mode string, prof bool, steps []stepSpec) int {
 		return 1
 	}
 
+	if precisionMode == "" {
+		precisionMode = resolvePrecisionEnv()
+	}
 	meta := runMeta{
-		Timestamp: now.Format(time.RFC3339),
-		Mode:      mode,
-		GitCommit: sha,
-		GitDirty:  dirty,
-		GPUName:   "AMD Radeon AI PRO R9700 (gfx1201)",
-		CPUModel:  detectCPUModel(),
-		PowerCapW: detectPowerCapW(),
-		GPUProf:   prof,
+		Timestamp:     now.Format(time.RFC3339),
+		Mode:          mode,
+		GitCommit:     sha,
+		GitDirty:      dirty,
+		GPUName:       "AMD Radeon AI PRO R9700 (gfx1201)",
+		CPUModel:      detectCPUModel(),
+		PowerCapW:     detectPowerCapW(),
+		PrecisionMode: precisionMode,
+		GPUProf:       prof,
 	}
 
 	failed := 0
@@ -226,6 +263,17 @@ func runSteps(mode string, prof bool, steps []stepSpec) int {
 	return 0
 }
 
+func parseKV(s string) map[string]string {
+	out := make(map[string]string)
+	for _, tok := range strings.Fields(s) {
+		k, v, ok := strings.Cut(tok, "=")
+		if ok {
+			out[k] = v
+		}
+	}
+	return out
+}
+
 func parseMetrics(runDir string) (benchMetrics, runMeta, error) {
 	m := benchMetrics{ModelMS: make(map[string]float64)}
 	var meta runMeta
@@ -237,6 +285,7 @@ func parseMetrics(runDir string) (benchMetrics, runMeta, error) {
 		return m, meta, err
 	}
 	m.PowerCapW = meta.PowerCapW
+	m.PrecisionMode = meta.PrecisionMode
 
 	for _, st := range meta.Steps {
 		data, err := os.ReadFile(filepath.Join(runDir, st.LogFile))
@@ -254,35 +303,38 @@ func parseMetrics(runDir string) (benchMetrics, runMeta, error) {
 				m.ModelMS[match[1]] = v
 			}
 		}
+		for _, match := range reRealPage.FindAllStringSubmatch(text, -1) {
+			m.RealPages = append(m.RealPages, match[1])
+		}
+		for _, match := range reOracleCheck.FindAllStringSubmatch(text, -1) {
+			m.OracleChecks = append(m.OracleChecks, match[1])
+		}
+		if match := reGoldenSummary.FindStringSubmatch(text); match != nil {
+			kv := parseKV(match[1])
+			g := &goldenMetrics{}
+			g.Wrote, _ = strconv.Atoi(kv["wrote"])
+			g.Checked, _ = strconv.Atoi(kv["checked"])
+			g.Matched, _ = strconv.Atoi(kv["matched"])
+			g.Mismatched, _ = strconv.Atoi(kv["mismatched"])
+			g.TotalEdits, _ = strconv.Atoi(kv["total_edits"])
+			g.RefRunes, _ = strconv.Atoi(kv["ref_runes"])
+			g.CER, _ = strconv.ParseFloat(kv["cer"], 64)
+			g.MaxPageCER, _ = strconv.ParseFloat(kv["max_page_cer"], 64)
+			g.MaxAllowed, _ = strconv.ParseFloat(kv["max_allowed_cer"], 64)
+			m.Golden = g
+		}
 		if match := reBenchResult.FindStringSubmatch(text); match != nil {
-			for _, tok := range strings.Fields(match[1]) {
-				k, v, ok := strings.Cut(tok, "=")
-				if !ok {
-					continue
-				}
-				switch k {
-				case "pages":
-					m.Pages, _ = strconv.Atoi(v)
-				case "wall_ms":
-					m.WallMS, _ = strconv.ParseFloat(v, 64)
-				case "pages_per_min":
-					m.PagesPerMin, _ = strconv.ParseFloat(v, 64)
-				case "ms_per_page":
-					m.MSPerPage, _ = strconv.ParseFloat(v, 64)
-				case "det_ms":
-					m.DetMS, _ = strconv.ParseFloat(v, 64)
-				case "tr_ms":
-					m.TrMS, _ = strconv.ParseFloat(v, 64)
-				case "line_ms":
-					m.LineMS, _ = strconv.ParseFloat(v, 64)
-				case "load_ms":
-					m.LoadMS, _ = strconv.ParseFloat(v, 64)
-				case "tiles":
-					m.Tiles, _ = strconv.Atoi(v)
-				case "boxes":
-					m.Boxes, _ = strconv.Atoi(v)
-				}
-			}
+			kv := parseKV(match[1])
+			m.Pages, _ = strconv.Atoi(kv["pages"])
+			m.WallMS, _ = strconv.ParseFloat(kv["wall_ms"], 64)
+			m.PagesPerMin, _ = strconv.ParseFloat(kv["pages_per_min"], 64)
+			m.MSPerPage, _ = strconv.ParseFloat(kv["ms_per_page"], 64)
+			m.DetMS, _ = strconv.ParseFloat(kv["det_ms"], 64)
+			m.TrMS, _ = strconv.ParseFloat(kv["tr_ms"], 64)
+			m.LineMS, _ = strconv.ParseFloat(kv["line_ms"], 64)
+			m.LoadMS, _ = strconv.ParseFloat(kv["load_ms"], 64)
+			m.Tiles, _ = strconv.Atoi(kv["tiles"])
+			m.Boxes, _ = strconv.Atoi(kv["boxes"])
 		}
 	}
 	return m, meta, nil
@@ -294,7 +346,8 @@ func buildSummary(runDir string, meta runMeta) string {
 	fmt.Fprintf(&b, "# verify summary (%s)\n\n", meta.Mode)
 	fmt.Fprintf(&b, "- Commit: `%s` (dirty=%v)\n", meta.GitCommit, meta.GitDirty)
 	fmt.Fprintf(&b, "- CPU: %s\n", meta.CPUModel)
-	fmt.Fprintf(&b, "- GPU: %s | power1_cap: `%.0f W` | GPUProf: `%v`\n", meta.GPUName, meta.PowerCapW, meta.GPUProf)
+	fmt.Fprintf(&b, "- GPU: %s | power1_cap: `%.0f W` | precision: `%s` | GPUProf: `%v`\n",
+		meta.GPUName, meta.PowerCapW, meta.PrecisionMode, meta.GPUProf)
 	fmt.Fprintf(&b, "- Overflow: `%v`\n\n", m.Overflow)
 
 	fmt.Fprintf(&b, "| Step | Status | Time (s) |\n| --- | --- | ---: |\n")
@@ -312,6 +365,18 @@ func buildSummary(runDir string, meta runMeta) string {
 			fmt.Fprintf(&b, "- `%s`: **%.2f ms**\n", k, m.ModelMS[k])
 		}
 	}
+	if len(m.OracleChecks) > 0 {
+		fmt.Fprintf(&b, "\n## Oracle Checks\n\n")
+		for _, oc := range m.OracleChecks {
+			fmt.Fprintf(&b, "- `%s`\n", oc)
+		}
+	}
+	if len(m.RealPages) > 0 {
+		fmt.Fprintf(&b, "\n## Real-Page Exact Match\n\n")
+		for _, rp := range m.RealPages {
+			fmt.Fprintf(&b, "- `%s`\n", rp)
+		}
+	}
 	if m.Pages > 0 {
 		fmt.Fprintf(&b, "\n## Book Dataset Benchmark\n\n")
 		fmt.Fprintf(&b, "- Throughput: **%.2f pages/min** (`%.2f ms/page`, `%d` pages, `%d` tiles, `%d` boxes)\n",
@@ -319,16 +384,37 @@ func buildSummary(runDir string, meta runMeta) string {
 		fmt.Fprintf(&b, "- Breakdown: `det=%.2f ms`, `tr=%.2f ms`, `line=%.2f ms`, `load=%.2f ms` (wall `%.2f ms`)\n",
 			m.DetMS, m.TrMS, m.LineMS, m.LoadMS, m.WallMS)
 	}
+	if m.Golden != nil {
+		g := m.Golden
+		fmt.Fprintf(&b, "\n## Golden CER Gate\n\n")
+		fmt.Fprintf(&b, "- Matched: `%d/%d` (wrote=`%d`, mismatched=`%d`)\n", g.Matched, g.Checked, g.Wrote, g.Mismatched)
+		fmt.Fprintf(&b, "- CER: `%.6f` (edits=`%d`, ref_runes=`%d`, max_page_cer=`%.6f`, max_allowed=`%.6f`)\n",
+			g.CER, g.TotalEdits, g.RefRunes, g.MaxPageCER, g.MaxAllowed)
+	}
 	return b.String()
 }
 
 func cmdGate(args []string) int {
 	fast := false
-	for _, a := range args {
-		if a == "--fast" {
+	precision := ""
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--fast":
 			fast = true
+		case "--precision":
+			if i+1 < len(args) {
+				precision = args[i+1]
+				i++
+			}
 		}
 	}
+	var env []string
+	if precision != "" {
+		env = append(env, "FTCN_OCR_PRECISION="+precision)
+	} else {
+		precision = resolvePrecisionEnv()
+	}
+
 	steps := []stepSpec{
 		{name: "vet", args: []string{"go", "vet", "./..."}},
 		{name: "short", args: []string{"go", "test", "-short", "-count=1", "./..."}},
@@ -338,26 +424,33 @@ func cmdGate(args []string) int {
 			stepSpec{name: "vk", args: []string{"go", "test", "-v", "-count=1", "./internal/vk/..."}},
 			stepSpec{name: "spirv", args: []string{"go", "test", "-v", "-count=1", "./internal/spirv/..."}},
 			stepSpec{name: "onnx", args: []string{"go", "test", "-v", "-count=1", "./internal/onnx/..."}},
-			stepSpec{name: "engine_oracle", args: []string{"go", "test", "-v", "-count=1", "-run", "TestRealModelsMatchCPUOracle", "./internal/engine/..."}},
-			stepSpec{name: "ocr_testdata", args: []string{"go", "test", "-v", "-count=1", "-run", "TestEndToEndTestdata", "./internal/ocr/..."}},
+			stepSpec{name: "engine_oracle_fp32", args: []string{"go", "test", "-v", "-count=1", "-run", "TestRealModelsMatchCPUOracleFP32", "./internal/engine/..."}},
+			stepSpec{name: "engine_oracle_default", args: []string{"go", "test", "-v", "-count=1", "-run", "TestRealModelsMatchCPUOracleDefault", "./internal/engine/..."}, env: env},
+			stepSpec{name: "ocr_testdata", args: []string{"go", "test", "-v", "-count=1", "-run", "TestEndToEndTestdata", "./internal/ocr/..."}, env: env},
+			stepSpec{name: "ocr_real_pages", args: []string{"go", "test", "-v", "-count=1", "-run", "TestRealPagesExactMatch", "./internal/ocr/..."}, env: env},
 		)
 	}
 	mode := "gate"
 	if fast {
 		mode = "gate-fast"
 	}
-	return runSteps(mode, false, steps)
+	return runSteps(mode, false, precision, steps)
 }
 
 func cmdBench(args []string) int {
 	prof := false
+	noGolden := false
 	pages := 0
 	golden := ""
 	traceOut := ""
+	maxCER := ""
+	precision := ""
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
 		case "--prof":
 			prof = true
+		case "--no-golden":
+			noGolden = true
 		case "--pages":
 			if i+1 < len(args) {
 				pages, _ = strconv.Atoi(args[i+1])
@@ -373,6 +466,16 @@ func cmdBench(args []string) int {
 				traceOut = args[i+1]
 				i++
 			}
+		case "--max-cer":
+			if i+1 < len(args) {
+				maxCER = args[i+1]
+				i++
+			}
+		case "--precision":
+			if i+1 < len(args) {
+				precision = args[i+1]
+				i++
+			}
 		}
 	}
 	if pages <= 0 {
@@ -382,8 +485,19 @@ func cmdBench(args []string) int {
 			pages = 20
 		}
 	}
+	if golden == "" && !noGolden {
+		if info, err := os.Stat(defaultBookGoldenDir); err == nil && info.IsDir() {
+			golden = defaultBookGoldenDir
+		}
+	}
+
 	env := []string{
 		fmt.Sprintf("FTCN_OCR_BENCH_PAGES=%d", pages),
+	}
+	if precision != "" {
+		env = append(env, "FTCN_OCR_PRECISION="+precision)
+	} else {
+		precision = resolvePrecisionEnv()
 	}
 	if golden != "" {
 		abs, err := filepath.Abs(golden)
@@ -391,6 +505,9 @@ func cmdBench(args []string) int {
 			golden = abs
 		}
 		env = append(env, "FTCN_OCR_GOLDEN_DIR="+golden)
+	}
+	if maxCER != "" {
+		env = append(env, "FTCN_OCR_MAX_CER="+maxCER)
 	}
 	if traceOut != "" {
 		abs, err := filepath.Abs(traceOut)
@@ -406,8 +523,8 @@ func cmdBench(args []string) int {
 		mode = "bench-prof"
 		env = append(env, "FTCN_OCR_GPUPROF=1")
 		steps = []stepSpec{
-			{name: "pipe_stats", args: []string{"go", "test", "-v", "-count=1", "-run", "TestPipelineStaticStats", "./internal/engine/..."}},
-			{name: "model_prof", args: []string{"go", "test", "-v", "-count=1", "-run", "TestProfileModelsGPU", "./internal/engine/..."}},
+			{name: "pipe_stats", args: []string{"go", "test", "-v", "-count=1", "-run", "TestPipelineStaticStats", "./internal/engine/..."}, env: env},
+			{name: "model_prof", args: []string{"go", "test", "-v", "-count=1", "-run", "TestProfileModelsGPU", "./internal/engine/..."}, env: env},
 			{name: "book_prof", args: []string{"go", "test", "-v", "-count=1", "-run", "TestBenchBookDataset", "./internal/ocr/..."}, env: env},
 		}
 	} else {
@@ -416,7 +533,7 @@ func cmdBench(args []string) int {
 			{name: "book_bench", args: []string{"go", "test", "-v", "-count=1", "-run", "TestBenchBookDataset", "./internal/ocr/..."}, env: env},
 		}
 	}
-	return runSteps(mode, prof, steps)
+	return runSteps(mode, prof, precision, steps)
 }
 
 func cmdReport(args []string) int {
@@ -438,6 +555,9 @@ func cmdReport(args []string) int {
 		if bMeta.GPUProf != cMeta.GPUProf {
 			fmt.Fprintf(os.Stderr, "WARNING: GPUProf mismatch: base=%v vs cur=%v\n", bMeta.GPUProf, cMeta.GPUProf)
 		}
+		if bm.PrecisionMode != cm.PrecisionMode {
+			fmt.Fprintf(os.Stderr, "WARNING: precision_mode changed: base=%q vs cur=%q\n", bm.PrecisionMode, cm.PrecisionMode)
+		}
 		if bm.Overflow || cm.Overflow {
 			fmt.Fprintf(os.Stderr, "WARNING: Overflow detected (base=%v cur=%v); do not trust diff\n", bm.Overflow, cm.Overflow)
 		}
@@ -446,6 +566,10 @@ func cmdReport(args []string) int {
 			pct := 100.0 * (cm.PagesPerMin - bm.PagesPerMin) / bm.PagesPerMin
 			fmt.Printf("  pages/min: %.2f -> %.2f (%+.1f%%)\n", bm.PagesPerMin, cm.PagesPerMin, pct)
 			fmt.Printf("  ms/page:   %.2f -> %.2f (%.2fx)\n", bm.MSPerPage, cm.MSPerPage, bm.MSPerPage/cm.MSPerPage)
+		}
+		if cm.Golden != nil {
+			fmt.Printf("  golden:    %d/%d matched, CER=%.6f (edits=%d, max_allowed=%.6f)\n",
+				cm.Golden.Matched, cm.Golden.Checked, cm.Golden.CER, cm.Golden.TotalEdits, cm.Golden.MaxAllowed)
 		}
 		for _, k := range []string{"TextDetector.onnx", "TransformerEncoder.onnx", "TransformerDecoder.onnx"} {
 			bv, bok := bm.ModelMS[k]
@@ -467,7 +591,7 @@ func cmdReport(args []string) int {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: go run ./tools/verify <gate [--fast] | bench [--prof] [--pages N] [--golden DIR] [--trace FILE] | report [--diff BASE CUR]>")
+	fmt.Fprintln(os.Stderr, "usage: go run ./tools/verify <gate [--fast] [--precision MODE] | bench [--prof] [--pages N] [--golden DIR] [--no-golden] [--max-cer F] [--precision MODE] [--trace FILE] | report [--diff BASE CUR]>")
 }
 
 func main() {

@@ -153,10 +153,11 @@ type Session struct {
 	outputs     map[string]ioBinding
 	outOrder    []string
 
-	WeightBytes  uint64
-	ActBytes     uint64
-	ScratchBytes uint64
-	NodeCount    int
+	WeightBytes   uint64
+	ActBytes      uint64
+	ScratchBytes  uint64
+	NodeCount     int
+	PrecisionMode string
 }
 
 type tensorLoc struct {
@@ -194,13 +195,19 @@ func LoadSession(ctx *vk.Context, pipes *Pipelines, modelPath string) (*Session,
 		return nil, fmt.Errorf("infer shapes %s: %w", modelPath, err)
 	}
 
+	precMode, err := ResolvePrecisionMode(ctx)
+	if err != nil {
+		return nil, err
+	}
+
 	g := &m.Graph
 	s := &Session{
-		ctx:       ctx,
-		pipes:     pipes,
-		inputs:    make(map[string]ioBinding, len(g.Inputs)),
-		outputs:   make(map[string]ioBinding, len(g.Outputs)),
-		NodeCount: len(g.Nodes),
+		ctx:           ctx,
+		pipes:         pipes,
+		inputs:        make(map[string]ioBinding, len(g.Inputs)),
+		outputs:       make(map[string]ioBinding, len(g.Outputs)),
+		NodeCount:     len(g.Nodes),
+		PrecisionMode: precMode,
 	}
 
 	// 1. Collect all constant/weight data into one packed host slice.

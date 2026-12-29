@@ -19,10 +19,10 @@
 - `internal/spirv`: 純 Go SPIR-V 1.6 ビルダー・IR・ONNX コンピュートカーネル群（`sinference` `27ca231~1` 由来）
 - `internal/textline`: `bunkoOCR-windows/textline_detect` の C++20 ソースを CGo 静的リンク（`std::mutex` 排他）。将来純 Go へ置換可能な独立境界として維持
 - `internal/onnx`: 純 Go Protobuf / ONNX パーサ・静的シェイプ推論・BN 折り込み・定数折り込み（28 オペレータ対応）
-- `internal/engine`: Vulkan 静的メモリアリーナ・重みパッキング・事前記録コマンドバッファによる ONNX グラフ実行器、10 ns `GPUProfiler` と RADV 静的統計 (`gpu_profiler.go`)
+- `internal/engine`: Vulkan 静的メモリアリーナ・重みパッキング・事前記録コマンドバッファによる ONNX グラフ実行器、精度モード解決 (`precision.go`)、10 ns `GPUProfiler` と RADV 静的統計 (`gpu_profiler.go`)
 - `internal/imgutil`: Go 標準ライブラリによる JPEG / PNG / GIF デコードと自前 EXIF Orientation 回転、リサイズ
 - `internal/config`: `param.config` / `ruby.config` / `path.config` 互換ローダ・ルビ整形・出力パス解決
-- `internal/ocr`: タイル分割検出・NMS・`textline` 連携・Transformer 反復デコード・JSON/TXT 出力、軽量ステージ別プロファイラ (`profile.go`)
+- `internal/ocr`: タイル分割検出・NMS・`textline` 連携・Transformer 反復デコード・JSON/TXT 出力、軽量ステージ別プロファイラ (`profile.go`)、ルーン単位 CER 計測 (`cer.go`)
 - `tools/oracle`: CPU オラクル（PEP 723 `uv run`、推論バイナリ本体からは非依存）
 - `tools/verify`: 排他ロック付き品質ゲート・ベンチマーク・差分集計ランナー（ログ保存先: `verifylogs/`）
 - `docs/hardware-roofline.md`: ターゲット環境のハードウェア上限性能・3 モデル計算量・帯域下限定義
@@ -58,7 +58,11 @@ uv run tools/oracle/oracle.py --help
 - `power1_cap`（基準計測 `275 W`）を明示指示なく変更しない。
 - 性能比較は同一 `power1_cap`・クリーン条件（`FTCN_OCR_GPUPROF=0`）同士で行い、`GPUProfiler` で `Overflow=true` が出た計測は比較に使わない。
 - GPU または実モデルを必要とするテストの冒頭には `if testing.Short() { t.Skip(...) }` を入れる。
-- 数値精度ゲート：初回 FP32 実装は CPU オラクル（`onnxruntime`）との出力差 `max_abs_diff < 1e-3`（`-inf` 位置は完全一致）、および `testdata` 3 件の `.txt` 完全一致と `.json` 構造・座標一致。
+- 数値精度・品質ゲート（`go run ./tools/verify gate` 全 9 ステップ）:
+  - 二段オラクル: 純 FP32 経路（`TestRealModelsMatchCPUOracleFP32`、`max_abs_diff < 1e-3`, `rmse < 1e-4`, `cos >= 0.999999`, `-inf` 位置完全一致）と既定精度経路（`TestRealModelsMatchCPUOracleDefault`）
+  - 公式 `testdata` 3 件の `.txt` 完全一致・`.json` 構造/フラグ一致・座標差 `<= 3.0 px`
+  - ルビ付き 12 タイル実ページ PNG 2 枚の CPU オラクル基準テキスト完全一致（`verifylogs/golden/real_png/`）
+  - `verify bench` は `verifylogs/golden/9784480093523/` 存在時に自動 CER 照合を行い、`FTCN_OCR_MAX_CER`（既定 `0.0`）超過で即 FAIL する
 - 第三者由来のコード・定数・仕様準拠実装を変更した場合は `THIRD_PARTY_NOTICES.md` を更新する。
 - `README.md` には開発状況・マイルストーン番号・歴史的経緯を書かない。
 - `push`・PR 作成・マージは明示指示があるときにのみ実施する。
