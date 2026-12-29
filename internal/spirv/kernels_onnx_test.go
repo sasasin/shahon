@@ -451,3 +451,279 @@ func TestONNXKernelsGPU(t *testing.T) {
 		assertClose(t, "transpose4d", tOutS, []float32{1, 2, 10, 20, 3, 4, 30, 40}, 1e-6)
 	})
 }
+
+func runKernelTestSubgroup(t *testing.T, ctx *vk.Context, spv []uint32, pc unsafe.Pointer, pcSize uint32, reqSG, gx, gy, gz uint32) {
+	t.Helper()
+	pipe, err := ctx.CreateComputePipeline(spv, pcSize, reqSG)
+	if err != nil {
+		t.Fatalf("CreateComputePipeline(sg=%d): %v", reqSG, err)
+	}
+	defer ctx.DestroyComputePipeline(pipe)
+
+	pool, err := ctx.CreateCommandPool()
+	if err != nil {
+		t.Fatalf("CreateCommandPool: %v", err)
+	}
+	defer ctx.DestroyCommandPool(pool)
+	cb, err := ctx.AllocCommandBuffer(pool)
+	if err != nil {
+		t.Fatalf("AllocCommandBuffer: %v", err)
+	}
+	if err := ctx.BeginCmd(cb, vk.CmdUsageOneTime); err != nil {
+		t.Fatalf("BeginCmd: %v", err)
+	}
+	ctx.CmdBindDispatch(cb, pipe, pc, pcSize, gx, gy, gz)
+	if err := ctx.EndCmd(cb); err != nil {
+		t.Fatalf("EndCmd: %v", err)
+	}
+	if err := ctx.SubmitAndWait(0, cb); err != nil {
+		t.Fatalf("SubmitAndWait: %v", err)
+	}
+}
+
+func refAct(x float64, mode uint32) float64 {
+	switch mode {
+	case 1:
+		return x / (1.0 + math.Exp(-x))
+	case 2:
+		return 0.5 * x * (1.0 + math.Erf(x*0.7071067811865475))
+	default:
+		return x
+	}
+}
+
+func TestCoopGEMMAndGEMVGPU(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping GPU CoopMat GEMM/GEMV test in -short mode")
+	}
+	ctx, err := vk.NewContext()
+	if err != nil {
+		t.Fatalf("vk.NewContext: %v", err)
+	}
+	defer ctx.Close()
+
+	hasCoopF16 := false
+	if ctx.Info.HasCoopMatrix {
+		props, err := ctx.QueryCoopMatrixProps()
+		if err == nil {
+			for _, pr := range props {
+				if pr.M == 16 && pr.N == 16 && pr.K == 16 &&
+					pr.AType == vk.CompFloat16 && pr.BType == vk.CompFloat16 &&
+					pr.CType == vk.CompFloat32 && pr.ResultType == vk.CompFloat32 &&
+					pr.Scope == vk.ScopeSubgroup {
+					hasCoopF16 = true
+					break
+				}
+			}
+		}
+	}
+
+	if hasCoopF16 {
+		spv64 := BuildCoopGEMMF16xF16_64x64()
+		spv128 := BuildCoopGEMMF16xF16_128x128()
+		castSPV := BuildCastF32ToF16Pad()
+		im2colSPV := BuildIm2Col3x3F16()
+		rowSPV := BuildRowGEMVF16()
+
+		cases := []struct {
+			name       string
+			B, M, N, K uint32
+			biasMode   uint32
+			actMode    uint32
+			use128     bool
+			tol        float64
+		}{
+			{"64_1x37x64_biasM", 1, 1, 37, 64, 1, 0, false, 1e-2},
+			{"64_17x33x45_biasN_silu", 1, 17, 33, 45, 2, 1, false, 1e-2},
+			{"64_100x128x106_biasN_gelu", 1, 100, 128, 106, 2, 2, false, 1e-2},
+			{"64_B4_35x29x31_nobias", 4, 35, 29, 31, 0, 0, false, 1e-2},
+			{"128_192x256x128_biasM_silu", 1, 192, 256, 128, 1, 1, true, 2e-2},
+			{"128_133x193x77_biasN_gelu", 1, 133, 193, 77, 2, 2, true, 2e-2},
+		}
+		for _, tc := range cases {
+			t.Run("CoopF16/"+tc.name, func(t *testing.T) {
+				kPad := (tc.K + 31) &^ 31
+				nPad := (tc.N + 7) &^ 7
+				szA := tc.B * tc.M * tc.K
+				szB := tc.B * tc.K * tc.N
+				szC := tc.B * tc.M * tc.N
+				a := make([]float32, szA)
+				b := make([]float32, szB)
+				bias := make([]float32, max(int(tc.M), int(tc.N)))
+				for i := range a {
+					a[i] = float32(((i*17+3)%41)-20) * 0.04
+				}
+				for i := range b {
+					b[i] = float32(((i*13+7)%37)-18) * 0.04
+				}
+				for i := range bias {
+					bias[i] = float32((i%19)-9) * 0.05
+				}
+				want := make([]float32, szC)
+				for bi := uint32(0); bi < tc.B; bi++ {
+					for m := uint32(0); m < tc.M; m++ {
+						for n := uint32(0); n < tc.N; n++ {
+							acc := 0.0
+							for k := uint32(0); k < tc.K; k++ {
+								acc += float64(a[bi*tc.M*tc.K+m*tc.K+k]) * float64(b[bi*tc.K*tc.N+k*tc.N+n])
+							}
+							if tc.biasMode == 1 {
+								acc += float64(bias[m])
+							} else if tc.biasMode == 2 {
+								acc += float64(bias[n])
+							}
+							want[bi*tc.M*tc.N+m*tc.N+n] = float32(refAct(acc, tc.actMode))
+						}
+					}
+				}
+				aBuf, _ := allocHostF32(t, ctx, a)
+				defer ctx.DestroyBuffer(aBuf)
+				bBuf, _ := allocHostF32(t, ctx, b)
+				defer ctx.DestroyBuffer(bBuf)
+				a16Buf, _ := allocHostU32(t, ctx, make([]uint32, tc.B*tc.M*(kPad/2)))
+				defer ctx.DestroyBuffer(a16Buf)
+				b16Buf, _ := allocHostU32(t, ctx, make([]uint32, tc.B*kPad*(nPad/2)))
+				defer ctx.DestroyBuffer(b16Buf)
+				biBuf, _ := allocHostF32(t, ctx, bias)
+				defer ctx.DestroyBuffer(biBuf)
+				cBuf, cSl := allocHostF32(t, ctx, make([]float32, szC))
+				defer ctx.DestroyBuffer(cBuf)
+
+				caPC := CastF16PadPC{AddrSrc: aBuf.BDA, AddrDst: a16Buf.BDA, Rows: tc.M, Cols: tc.K, RowsPad: tc.M, ColsPad: kPad, Batch: tc.B}
+				runKernelTest(t, ctx, castSPV, unsafe.Pointer(&caPC), uint32(unsafe.Sizeof(caPC)), (tc.M*(kPad/2)+255)/256, tc.B, 1)
+				cbPC := CastF16PadPC{AddrSrc: bBuf.BDA, AddrDst: b16Buf.BDA, Rows: tc.K, Cols: tc.N, RowsPad: kPad, ColsPad: nPad, Batch: tc.B}
+				runKernelTest(t, ctx, castSPV, unsafe.Pointer(&cbPC), uint32(unsafe.Sizeof(cbPC)), (kPad*(nPad/2)+255)/256, tc.B, 1)
+
+				pc := CoopGEMMF16PC{
+					AddrA: a16Buf.BDA, AddrB: b16Buf.BDA, AddrBias: biBuf.BDA, AddrC: cBuf.BDA,
+					M: tc.M, N: tc.N, KPad: kPad, NPad: nPad,
+					StrideA: tc.M * kPad, StrideB: kPad * nPad, StrideC: tc.M * tc.N,
+					BiasMode: tc.biasMode, ActMode: tc.actMode,
+				}
+				if tc.use128 {
+					runKernelTestSubgroup(t, ctx, spv128, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), 32,
+						(tc.N+127)/128, (tc.M+127)/128, tc.B)
+				} else {
+					runKernelTestSubgroup(t, ctx, spv64, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), 32,
+						(tc.N+63)/64, (tc.M+63)/64, tc.B)
+				}
+				assertClose(t, tc.name, cSl, want, tc.tol)
+			})
+		}
+
+		// Test Im2Col3x3F16 + RowGEMVF16 end-to-end against CPU 3x3 conv reference.
+		t.Run("Im2Col3x3F16_RowGEMVF16", func(t *testing.T) {
+			const cin, ih, iw, oh, ow, pad, stride = 4, 5, 5, 5, 5, 1, 1
+			kReal := uint32(cin * 9)
+			kPad := (kReal + 31) &^ 31
+			nReal := uint32(oh * ow)
+			nPad := (nReal + 7) &^ 7
+			x := make([]float32, cin*ih*iw)
+			w := make([]float32, kReal)
+			bias := []float32{0.25}
+			for i := range x {
+				x[i] = float32((i%17)-8) * 0.05
+			}
+			for i := range w {
+				w[i] = float32((i%13)-6) * 0.04
+			}
+			want := make([]float32, nReal)
+			for y := 0; y < oh; y++ {
+				for x0 := 0; x0 < ow; x0++ {
+					acc := float64(bias[0])
+					for c := 0; c < cin; c++ {
+						for kh := 0; kh < 3; kh++ {
+							for kw := 0; kw < 3; kw++ {
+								iy, ix := y*stride+kh-pad, x0*stride+kw-pad
+								if iy >= 0 && iy < ih && ix >= 0 && ix < iw {
+									acc += float64(w[c*9+kh*3+kw]) * float64(x[(c*ih+iy)*iw+ix])
+								}
+							}
+						}
+					}
+					want[y*ow+x0] = float32(refAct(acc, 1))
+				}
+			}
+			xB, _ := allocHostF32(t, ctx, x)
+			defer ctx.DestroyBuffer(xB)
+			wB, _ := allocHostF32(t, ctx, w)
+			defer ctx.DestroyBuffer(wB)
+			w16B, _ := allocHostU32(t, ctx, make([]uint32, kPad/2))
+			defer ctx.DestroyBuffer(w16B)
+			col16B, _ := allocHostU32(t, ctx, make([]uint32, kPad*(nPad/2)))
+			defer ctx.DestroyBuffer(col16B)
+			biB, _ := allocHostF32(t, ctx, bias)
+			defer ctx.DestroyBuffer(biB)
+			cB, cSl := allocHostF32(t, ctx, make([]float32, nReal))
+			defer ctx.DestroyBuffer(cB)
+
+			cwPC := CastF16PadPC{AddrSrc: wB.BDA, AddrDst: w16B.BDA, Rows: 1, Cols: kReal, RowsPad: 1, ColsPad: kPad, Batch: 1}
+			runKernelTest(t, ctx, castSPV, unsafe.Pointer(&cwPC), uint32(unsafe.Sizeof(cwPC)), (kPad/2+255)/256, 1, 1)
+			iPC := Im2Col3x3F16PC{
+				AddrX: xB.BDA, AddrCol: col16B.BDA,
+				Cin: cin, IH: ih, IW: iw, OH: oh, OW: ow, Stride: stride, Pad: pad, KPad: kPad, NPad: nPad,
+			}
+			runKernelTest(t, ctx, im2colSPV, unsafe.Pointer(&iPC), uint32(unsafe.Sizeof(iPC)), (kPad*(nPad/2)+255)/256, 1, 1)
+			rPC := RowGEMVF16PC{
+				AddrA: w16B.BDA, AddrB: col16B.BDA, AddrBias: biB.BDA, AddrC: cB.BDA,
+				N: nReal, KPad: kPad, NPad: nPad, HasBias: 1, ActMode: 1,
+			}
+			runKernelTest(t, ctx, rowSPV, unsafe.Pointer(&rPC), uint32(unsafe.Sizeof(rPC)), (nReal+255)/256, 1, 1)
+			assertClose(t, "im2col_rowgemv_f16", cSl, want, 1e-2)
+		})
+	} else {
+		t.Log("skipping CoopF16 tests (16x16x16 F16->F32 Subgroup unavailable)")
+	}
+
+	gemvSPV := BuildGEMV()
+	for _, tc := range []struct {
+		name    string
+		M, K    uint32
+		hasBias uint32
+		actMode uint32
+	}{
+		{"128x3072_bias_silu", 128, 3072, 1, 1},
+		{"3072x128_bias_none", 3072, 128, 1, 0},
+	} {
+		t.Run("GEMV/"+tc.name, func(t *testing.T) {
+			a := make([]float32, tc.M*tc.K)
+			x := make([]float32, tc.K)
+			bias := make([]float32, tc.M)
+			for i := range a {
+				a[i] = float32(((i*7+1)%29)-14) * 0.02
+			}
+			for i := range x {
+				x[i] = float32(((i*11+5)%23)-11) * 0.03
+			}
+			for i := range bias {
+				bias[i] = float32((i%13)-6) * 0.05
+			}
+			want := make([]float32, tc.M)
+			for m := uint32(0); m < tc.M; m++ {
+				acc := 0.0
+				for k := uint32(0); k < tc.K; k++ {
+					acc += float64(a[m*tc.K+k]) * float64(x[k])
+				}
+				if tc.hasBias != 0 {
+					acc += float64(bias[m])
+				}
+				want[m] = float32(refAct(acc, tc.actMode))
+			}
+			aBuf, _ := allocHostF32(t, ctx, a)
+			defer ctx.DestroyBuffer(aBuf)
+			xBuf, _ := allocHostF32(t, ctx, x)
+			defer ctx.DestroyBuffer(xBuf)
+			biBuf, _ := allocHostF32(t, ctx, bias)
+			defer ctx.DestroyBuffer(biBuf)
+			yBuf, ySl := allocHostF32(t, ctx, make([]float32, tc.M))
+			defer ctx.DestroyBuffer(yBuf)
+
+			pc := GEMVPC{
+				AddrA: aBuf.BDA, AddrX: xBuf.BDA, AddrBias: biBuf.BDA, AddrY: yBuf.BDA,
+				M: tc.M, K: tc.K, HasBias: tc.hasBias, ActMode: tc.actMode,
+			}
+			runKernelTestSubgroup(t, ctx, gemvSPV, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), 32, tc.M, 1, 1)
+			assertClose(t, tc.name, ySl, want, 1e-4)
+		})
+	}
+}

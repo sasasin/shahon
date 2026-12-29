@@ -1,0 +1,614 @@
+package spirv
+
+// CastF16PadPC is the push-constant layout for BuildCastF32ToF16Pad (40 bytes).
+// Converts [Batch, Rows, Cols] FP32 -> [Batch, RowsPad, ColsPad] FP16 (ColsPad must be even).
+type CastF16PadPC struct {
+	AddrSrc uint64
+	AddrDst uint64
+	Rows    uint32
+	Cols    uint32
+	RowsPad uint32
+	ColsPad uint32
+	Batch   uint32
+	Pad0    uint32
+}
+
+// Im2Col3x3F16PC is the push-constant layout for BuildIm2Col3x3F16 (52 bytes).
+// Outputs [KPad, NPad] FP16 (KPad % 32 == 0, NPad % 8 == 0).
+type Im2Col3x3F16PC struct {
+	AddrX   uint64
+	AddrCol uint64
+	Cin     uint32
+	IH      uint32
+	IW      uint32
+	OH      uint32
+	OW      uint32
+	Stride  uint32
+	Pad     uint32
+	KPad    uint32
+	NPad    uint32
+}
+
+// CoopGEMMF16PC is the push-constant layout for BuildCoopGEMMF16xF16_{64x64,128x128} (72 bytes).
+// A: [B, M, KPad] FP16 (KPad % 32 == 0)
+// B: [B, KPad, NPad] FP16 (NPad % 8 == 0)
+// C: [B, M, N] FP32
+// StrideA/StrideB are in FP16 elements (multiples of 8); StrideC is in FP32 elements.
+type CoopGEMMF16PC struct {
+	AddrA    uint64
+	AddrB    uint64
+	AddrBias uint64
+	AddrC    uint64
+	M        uint32
+	N        uint32
+	KPad     uint32
+	NPad     uint32
+	StrideA  uint32
+	StrideB  uint32
+	StrideC  uint32
+	BiasMode uint32
+	ActMode  uint32
+	Pad0     uint32
+}
+
+// RowGEMVF16PC is the push-constant layout for BuildRowGEMVF16 (48 bytes).
+// Computes C[0, n] = sum_k A[0, k] * B[k, n] (+ bias[0]) with FP16 A/B and FP32 C.
+type RowGEMVF16PC struct {
+	AddrA    uint64
+	AddrB    uint64
+	AddrBias uint64
+	AddrC    uint64
+	N        uint32
+	KPad     uint32
+	NPad     uint32
+	HasBias  uint32
+	ActMode  uint32
+	Pad0     uint32
+}
+
+// GEMVPC is the push-constant layout for BuildGEMV (48 bytes).
+type GEMVPC struct {
+	AddrA    uint64
+	AddrX    uint64
+	AddrBias uint64
+	AddrY    uint64
+	M        uint32
+	K        uint32
+	HasBias  uint32
+	ActMode  uint32
+}
+
+func (kb *KernelBuilder) unpackHalf2(u32Bits uint32) (uint32, uint32) {
+	v2 := kb.M.NewID()
+	kb.M.Op(OpExtInst, kb.TVec2F32, v2, kb.GLSL, GLSLUnpackHalf2x16, u32Bits)
+	return kb.Extract(kb.TF32, v2, 0), kb.Extract(kb.TF32, v2, 1)
+}
+
+func (kb *KernelBuilder) applyActivation(val, actMode uint32) uint32 {
+	out := kb.DeclareLocal(kb.TF32)
+	kb.StoreLocal(out, val)
+	kb.If(kb.IEq(actMode, kb.C1), func() {
+		lo := kb.M.ConstantF32(kb.TF32, -80.0)
+		hi := kb.M.ConstantF32(kb.TF32, 80.0)
+		xc := kb.FClamp(val, lo, hi)
+		kb.StoreLocal(out, kb.FDiv(val, kb.FAdd(kb.CF1, kb.Exp(kb.FNeg(xc)))))
+	})
+	kb.If(kb.IEq(actMode, kb.C2), func() {
+		invSqrt2 := kb.M.ConstantF32(kb.TF32, 0.7071067811865475)
+		half := kb.M.ConstantF32(kb.TF32, 0.5)
+		p := kb.M.ConstantF32(kb.TF32, 0.3275911)
+		a1 := kb.M.ConstantF32(kb.TF32, 0.254829592)
+		a2 := kb.M.ConstantF32(kb.TF32, -0.284496736)
+		a3 := kb.M.ConstantF32(kb.TF32, 1.421413741)
+		a4 := kb.M.ConstantF32(kb.TF32, -1.453152027)
+		a5 := kb.M.ConstantF32(kb.TF32, 1.061405429)
+		z := kb.FMul(val, invSqrt2)
+		az := kb.FAbs(z)
+		t := kb.FDiv(kb.CF1, kb.FAdd(kb.CF1, kb.FMul(p, az)))
+		poly := kb.FMA(a5, t, a4)
+		poly = kb.FMA(poly, t, a3)
+		poly = kb.FMA(poly, t, a2)
+		poly = kb.FMA(poly, t, a1)
+		poly = kb.FMul(poly, t)
+		mag := kb.FSub(kb.CF1, kb.FMul(poly, kb.Exp(kb.FNeg(kb.FMul(az, az)))))
+		erfv := kb.Select(kb.TF32, kb.FLt(z, kb.CF0), kb.FNeg(mag), mag)
+		kb.StoreLocal(out, kb.FMul(half, kb.FMul(val, kb.FAdd(kb.CF1, erfv))))
+	})
+	return kb.LoadLocal(kb.TF32, out)
+}
+
+func (kb *KernelBuilder) storeV4U32ToLDS(arr, ptrT, smBase, uv4 uint32) {
+	for wi := uint32(0); wi < 4; wi++ {
+		kb.StoreSharedU32(arr, ptrT, kb.IAdd(smBase, kb.M.ConstantU32(kb.TU32, wi)), kb.Extract(kb.TU32, uv4, wi))
+	}
+}
+
+// BuildCastF32ToF16Pad converts [Batch, Rows, Cols] FP32 -> [Batch, RowsPad, ColsPad] FP16.
+// Dispatch: gx = (RowsPad*(ColsPad/2) + 255) / 256, gy = Batch, gz = 1.
+func BuildCastF32ToF16Pad() []uint32 {
+	types := []uint32{PCTypeU64, PCTypeU64, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32}
+	offsets := []uint32{0, 8, 16, 20, 24, 28, 32, 36}
+	kb := NewKernelBuilder(256, types, offsets, false)
+	kb.BeginMain(256)
+
+	srcBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(0, kb.TU64))
+	dstBuf := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(1, kb.TU64))
+	rows := kb.LoadPC(2, kb.TU32)
+	cols := kb.LoadPC(3, kb.TU32)
+	rowsPad := kb.LoadPC(4, kb.TU32)
+	colsPad := kb.LoadPC(5, kb.TU32)
+	b := kb.WGIdY()
+
+	colsPadHalf := kb.Shr(colsPad, kb.C1)
+	totalPairs := kb.IMul(rowsPad, colsPadHalf)
+	gid := kb.GIdX()
+
+	kb.If(kb.ULt(gid, totalPairs), func() {
+		r := kb.UDiv(gid, colsPadHalf)
+		cPair := kb.UMod(gid, colsPadHalf)
+		c0 := kb.Shl(cPair, kb.C1)
+		c1 := kb.IAdd(c0, kb.C1)
+
+		v0 := kb.DeclareLocal(kb.TF32)
+		v1 := kb.DeclareLocal(kb.TF32)
+		kb.StoreLocal(v0, kb.CF0)
+		kb.StoreLocal(v1, kb.CF0)
+		kb.If(kb.ULt(r, rows), func() {
+			rowBase := kb.IAdd(kb.IMul(b, kb.IMul(rows, cols)), kb.IMul(r, cols))
+			kb.If(kb.ULt(c0, cols), func() {
+				kb.StoreLocal(v0, kb.LoadF32(srcBuf, kb.IAdd(rowBase, c0)))
+			})
+			kb.If(kb.ULt(c1, cols), func() {
+				kb.StoreLocal(v1, kb.LoadF32(srcBuf, kb.IAdd(rowBase, c1)))
+			})
+		})
+		dstIdx := kb.IAdd(kb.IMul(b, totalPairs), gid)
+		kb.StoreU32(dstBuf, dstIdx, kb.PackHalf2x16(kb.LoadLocal(kb.TF32, v0), kb.LoadLocal(kb.TF32, v1)))
+	})
+	return kb.EndMain()
+}
+
+// BuildIm2Col3x3F16 generates an NCHW 3x3 im2col kernel outputting [KPad, NPad] FP16 (u32 packed).
+// Dispatch: gx = (KPad*(NPad/2) + 255) / 256, gy = 1, gz = 1.
+func BuildIm2Col3x3F16() []uint32 {
+	types := []uint32{
+		PCTypeU64, PCTypeU64,
+		PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32,
+	}
+	offsets := []uint32{0, 8, 16, 20, 24, 28, 32, 36, 40, 44, 48}
+	kb := NewKernelBuilder(256, types, offsets, false)
+	kb.BeginMain(256)
+
+	xBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(0, kb.TU64))
+	colBuf := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(1, kb.TU64))
+	Cin := kb.LoadPC(2, kb.TU32)
+	iH := kb.LoadPC(3, kb.TU32)
+	iW := kb.LoadPC(4, kb.TU32)
+	oH := kb.LoadPC(5, kb.TU32)
+	oW := kb.LoadPC(6, kb.TU32)
+	stride := kb.LoadPC(7, kb.TU32)
+	pad := kb.LoadPC(8, kb.TU32)
+	kPad := kb.LoadPC(9, kb.TU32)
+	nPad := kb.LoadPC(10, kb.TU32)
+
+	oHW := kb.IMul(oH, oW)
+	kReal := kb.IMul(Cin, kb.M.ConstantU32(kb.TU32, 9))
+	nPadHalf := kb.Shr(nPad, kb.C1)
+	totalPairs := kb.IMul(kPad, nPadHalf)
+	gid := kb.GIdX()
+
+	kb.If(kb.ULt(gid, totalPairs), func() {
+		rowIdx := kb.UDiv(gid, nPadHalf)
+		cPair := kb.UMod(gid, nPadHalf)
+		n0 := kb.Shl(cPair, kb.C1)
+
+		v0 := kb.DeclareLocal(kb.TF32)
+		v1 := kb.DeclareLocal(kb.TF32)
+		kb.StoreLocal(v0, kb.CF0)
+		kb.StoreLocal(v1, kb.CF0)
+
+		kb.If(kb.ULt(rowIdx, kReal), func() {
+			c9 := kb.M.ConstantU32(kb.TU32, 9)
+			kIdx := kb.UMod(rowIdx, c9)
+			ic := kb.UDiv(rowIdx, c9)
+			kh := kb.UDiv(kIdx, kb.C3)
+			kw := kb.UMod(kIdx, kb.C3)
+			iHS := kb.S32ToS32(iH)
+			iWS := kb.S32ToS32(iW)
+			padS := kb.S32ToS32(pad)
+			c0s := kb.M.ConstantS32(kb.TS32, 0)
+			xChanBase := kb.IMul(ic, kb.IMul(iH, iW))
+
+			loadOne := func(nIdx, dstVar uint32) {
+				kb.If(kb.ULt(nIdx, oHW), func() {
+					oh := kb.UDiv(nIdx, oW)
+					ow := kb.UMod(nIdx, oW)
+					ihS := kb.SSub(kb.S32ToS32(kb.IAdd(kb.IMul(oh, stride), kh)), padS)
+					iwS := kb.SSub(kb.S32ToS32(kb.IAdd(kb.IMul(ow, stride), kw)), padS)
+					inB := kb.LogAnd(
+						kb.LogAnd(kb.SGe(ihS, c0s), kb.SLt(ihS, iHS)),
+						kb.LogAnd(kb.SGe(iwS, c0s), kb.SLt(iwS, iWS)),
+					)
+					kb.If(inB, func() {
+						ih := kb.S32ToU32(ihS)
+						iw := kb.S32ToU32(iwS)
+						kb.StoreLocal(dstVar, kb.LoadF32(xBuf, kb.IAdd(xChanBase, kb.IAdd(kb.IMul(ih, iW), iw))))
+					})
+				})
+			}
+			loadOne(n0, v0)
+			loadOne(kb.IAdd(n0, kb.C1), v1)
+		})
+		kb.StoreU32(colBuf, gid, kb.PackHalf2x16(kb.LoadLocal(kb.TF32, v0), kb.LoadLocal(kb.TF32, v1)))
+	})
+	return kb.EndMain()
+}
+
+func buildCoopGEMMF16xF16(tile128 bool) []uint32 {
+	var localX, tileMN, subCount, hmCount, hnCount, smBStride uint32
+	if tile128 {
+		localX = 256
+		tileMN = 128
+		subCount = 8
+		hmCount = 4
+		hnCount = 2
+		smBStride = 68 // 64 u32 (=128 fp16) + 4 u32 padding
+	} else {
+		localX = 128
+		tileMN = 64
+		subCount = 4
+		hmCount = 2
+		hnCount = 2
+		smBStride = 36 // 32 u32 (=64 fp16) + 4 u32 padding
+	}
+
+	types := []uint32{
+		PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64,
+		PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32,
+		PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32,
+	}
+	offsets := []uint32{0, 8, 16, 24, 32, 36, 40, 44, 48, 52, 56, 60, 64, 68}
+	kb := NewKernelBuilder(localX, types, offsets, true)
+	kb.M.Capability(CapCooperativeMatrixKHR)
+	kb.M.Capability(CapFloat16)
+	kb.M.Extension("SPV_KHR_cooperative_matrix")
+
+	tF16 := kb.M.TypeFloat(16)
+	c15 := kb.M.ConstantU32(kb.TU32, 15)
+	c16 := kb.C16
+	c20 := kb.M.ConstantU32(kb.TU32, 20) // A stride in u32 (32 fp16 + 8 fp16 pad)
+	c32 := kb.C32
+	cTile := kb.M.ConstantU32(kb.TU32, tileMN)
+	cSmBStride := kb.M.ConstantU32(kb.TU32, smBStride)
+	c256 := kb.M.ConstantU32(kb.TU32, 256)
+	c16U64 := kb.M.ConstantU64(kb.TU64, 16)
+
+	cUseA := kb.M.ConstantU32(kb.TU32, CoopUseMatrixA)
+	cUseB := kb.M.ConstantU32(kb.TU32, CoopUseMatrixB)
+	cUseC := kb.M.ConstantU32(kb.TU32, CoopUseAccumulator)
+	cRowMajor := kb.M.ConstantU32(kb.TU32, CoopLayoutRowMajor)
+
+	tMatA := kb.M.TypeCoopMatrix(tF16, kb.CScopeSub, c16, c16, cUseA)
+	tMatB := kb.M.TypeCoopMatrix(tF16, kb.CScopeSub, c16, c16, cUseB)
+	tMatC := kb.M.TypeCoopMatrix(kb.TF32, kb.CScopeSub, c16, c16, cUseC)
+	cNullC := kb.M.ConstantNull(tMatC)
+
+	smemA, ptrSA := kb.DeclareWorkgroupU32(tileMN * 20)
+	smemB, ptrSB := kb.DeclareWorkgroupU32(32 * smBStride)
+	smemC, ptrSC := kb.DeclareWorkgroupF32(subCount * 256)
+
+	kb.BeginMain(localX)
+
+	numAcc := hmCount * hnCount
+	tPtrFnMatC := kb.M.TypePointer(StorageFunction, tMatC)
+	vC := make([]uint32, numAcc)
+	for i := range vC {
+		vC[i] = kb.M.NewID()
+		kb.M.Op(OpVariable, tPtrFnMatC, vC[i], StorageFunction)
+		kb.M.Op(OpStore, vC[i], cNullC)
+	}
+
+	aAddr := kb.LoadPC(0, kb.TU64)
+	bAddr := kb.LoadPC(1, kb.TU64)
+	biasBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(2, kb.TU64))
+	cBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(3, kb.TU64))
+	M := kb.LoadPC(4, kb.TU32)
+	N := kb.LoadPC(5, kb.TU32)
+	KPad := kb.LoadPC(6, kb.TU32)
+	NPad := kb.LoadPC(7, kb.TU32)
+	strideA := kb.LoadPC(8, kb.TU32)
+	strideB := kb.LoadPC(9, kb.TU32)
+	strideC := kb.LoadPC(10, kb.TU32)
+	biasMode := kb.LoadPC(11, kb.TU32)
+	actMode := kb.LoadPC(12, kb.TU32)
+
+	lid := kb.LocalIdx()
+	lane := kb.SubLane()
+	subID := kb.Shr(lid, kb.C5)
+	var subM, subN, subMInWG, subNInWG uint32
+	if tile128 {
+		subM = kb.Shr(subID, kb.C2)    // 0..1 (64 rows each)
+		subN = kb.BitAnd(subID, kb.C3) // 0..3 (32 cols each)
+		subMInWG = kb.Shl(subM, kb.C6)
+		subNInWG = kb.Shl(subN, kb.C5)
+	} else {
+		subM = kb.Shr(subID, kb.C1)    // 0..1 (32 rows each)
+		subN = kb.BitAnd(subID, kb.C1) // 0..1 (32 cols each)
+		subMInWG = kb.Shl(subM, kb.C5)
+		subNInWG = kb.Shl(subN, kb.C5)
+	}
+
+	tileM := kb.IMul(kb.WGIdY(), cTile)
+	tileN := kb.IMul(kb.WGIdX(), cTile)
+	batch := kb.WGIdZ()
+	baseAV4 := kb.IMul(batch, kb.Shr(strideA, kb.C3))
+	baseBV4 := kb.IMul(batch, kb.Shr(strideB, kb.C3))
+	baseC := kb.IMul(batch, strideC)
+
+	kPadDiv8 := kb.Shr(KPad, kb.C3)
+	nPadDiv8 := kb.Shr(NPad, kb.C3)
+	mMax := kb.ISub(M, kb.C1)
+	nV4Max := kb.ISub(nPadDiv8, kb.C1)
+	tileNV4 := kb.Shr(tileN, kb.C3)
+
+	// Precompute branchless 128-bit LoadVec4U32 pointers outside K-loop.
+	// A tile: tileMN x 32 FP16 = tileMN*4 uvec4 -> localX threads x 2 loads!
+	ldARow0 := kb.Shr(lid, kb.C2)           // 0..31 (64) or 0..63 (128)
+	ldAColV4 := kb.BitAnd(lid, kb.C3)       // 0..3
+	ldAColU32 := kb.Shl(ldAColV4, kb.C2)    // 0, 4, 8, 12 u32
+	var aRowBuf [2]uint32
+	var smABase [2]uint32
+	aStepRows := tileMN / 2
+	for r := uint32(0); r < 2; r++ {
+		rLoc := kb.IAdd(ldARow0, kb.M.ConstantU32(kb.TU32, r*aStepRows))
+		smABase[r] = kb.IAdd(kb.IMul(rLoc, c20), ldAColU32)
+		safeM := kb.UMin(kb.IAdd(tileM, rLoc), mMax)
+		offV4 := kb.IAdd(baseAV4, kb.IAdd(kb.IMul(safeM, kPadDiv8), ldAColV4))
+		aRowBuf[r] = kb.U64ToBuf(kb.PtrBufVec4U32, kb.IAddU64(aAddr, kb.IMulU64(kb.U32ToU64(offV4), c16U64)))
+	}
+
+	// B tile: 32 x tileMN FP16 = 32*(tileMN/8) uvec4 -> localX threads x 2 loads!
+	var bShift, bMask uint32
+	if tile128 {
+		bShift, bMask = kb.C4, 15 // 16 uvec4/row -> 256/16 = 16 rows/step
+	} else {
+		bShift, bMask = kb.C3, 7 // 8 uvec4/row -> 128/8 = 16 rows/step
+	}
+	ldBRow0 := kb.Shr(lid, bShift) // 0..15
+	ldBColV4 := kb.BitAnd(lid, kb.M.ConstantU32(kb.TU32, bMask))
+	ldBColU32 := kb.Shl(ldBColV4, kb.C2)
+	safeBNV4 := kb.UMin(kb.IAdd(tileNV4, ldBColV4), nV4Max)
+	bBaseAddr := kb.IAddU64(bAddr, kb.IMulU64(kb.U32ToU64(kb.IAdd(baseBV4, safeBNV4)), c16U64))
+	bColBuf := kb.U64ToBuf(kb.PtrBufVec4U32, bBaseAddr)
+	var smBBase [2]uint32
+	for r := uint32(0); r < 2; r++ {
+		rLoc := kb.IAdd(ldBRow0, kb.M.ConstantU32(kb.TU32, r*16))
+		smBBase[r] = kb.IAdd(kb.IMul(rLoc, cSmBStride), ldBColU32)
+	}
+	bRow0OffV4 := kb.IMul(ldBRow0, nPadDiv8)
+	bStep16V4 := kb.Shl(nPadDiv8, kb.C4)
+
+	// Shared memory base pointers for CoopMat loads.
+	ptrA := make([][2]uint32, hmCount)
+	for hm := uint32(0); hm < hmCount; hm++ {
+		mOff := kb.IMul(kb.IAdd(subMInWG, kb.M.ConstantU32(kb.TU32, hm*16)), c20)
+		for ks := uint32(0); ks < 2; ks++ {
+			ptrA[hm][ks] = kb.M.NewID()
+			kb.M.Op(OpAccessChain, ptrSA, ptrA[hm][ks], smemA, kb.IAdd(mOff, kb.M.ConstantU32(kb.TU32, ks*8)))
+		}
+	}
+	ptrB := make([][2]uint32, hnCount)
+	for hn := uint32(0); hn < hnCount; hn++ {
+		nColU32 := kb.IAdd(kb.Shr(subNInWG, kb.C1), kb.M.ConstantU32(kb.TU32, hn*8))
+		for ks := uint32(0); ks < 2; ks++ {
+			ptrB[hn][ks] = kb.M.NewID()
+			kb.M.Op(OpAccessChain, ptrSB, ptrB[hn][ks], smemB, kb.IAdd(kb.IMul(kb.M.ConstantU32(kb.TU32, ks*16), cSmBStride), nColU32))
+		}
+	}
+
+	emitWMMA := func() {
+		cReg := make([]uint32, numAcc)
+		for i := range cReg {
+			cReg[i] = kb.M.NewID()
+			kb.M.Op(OpLoad, tMatC, cReg[i], vC[i])
+		}
+		for ks := uint32(0); ks < 2; ks++ {
+			a := make([]uint32, hmCount)
+			for hm := uint32(0); hm < hmCount; hm++ {
+				a[hm] = kb.M.NewID()
+				kb.M.Op(OpCooperativeMatrixLoadKHR, tMatA, a[hm], ptrA[hm][ks], cRowMajor, c20)
+			}
+			b0 := kb.M.NewID()
+			kb.M.Op(OpCooperativeMatrixLoadKHR, tMatB, b0, ptrB[0][ks], cRowMajor, cSmBStride)
+			b1 := kb.M.NewID()
+			kb.M.Op(OpCooperativeMatrixLoadKHR, tMatB, b1, ptrB[1][ks], cRowMajor, cSmBStride)
+			for hm := uint32(0); hm < hmCount; hm++ {
+				n0 := kb.M.NewID()
+				kb.M.Op(OpCooperativeMatrixMulAddKHR, tMatC, n0, a[hm], b0, cReg[hm*2])
+				n1 := kb.M.NewID()
+				kb.M.Op(OpCooperativeMatrixMulAddKHR, tMatC, n1, a[hm], b1, cReg[hm*2+1])
+				cReg[hm*2], cReg[hm*2+1] = n0, n1
+			}
+		}
+		for i := range cReg {
+			kb.M.Op(OpStore, vC[i], cReg[i])
+		}
+	}
+
+	// Prologue: load first K=32 tile into LDS.
+	for r := 0; r < 2; r++ {
+		kb.storeV4U32ToLDS(smemA, ptrSA, smABase[r], kb.LoadVec4U32(aRowBuf[r], kb.C0))
+	}
+	kb.storeV4U32ToLDS(smemB, ptrSB, smBBase[0], kb.LoadVec4U32(bColBuf, bRow0OffV4))
+	kb.storeV4U32ToLDS(smemB, ptrSB, smBBase[1], kb.LoadVec4U32(bColBuf, kb.IAdd(bRow0OffV4, bStep16V4)))
+	kb.WorkgroupBarrier()
+
+	// VGPR double-buffered K-loop: prefetch next tile overlapped with current WMMAs.
+	kb.ForU32(c32, KPad, c32, func(kNext uint32) {
+		kNextV4 := kb.Shr(kNext, kb.C3)
+		bBaseNext := kb.IAdd(kb.IMul(kNext, nPadDiv8), bRow0OffV4)
+		pA0 := kb.LoadVec4U32(aRowBuf[0], kNextV4)
+		pA1 := kb.LoadVec4U32(aRowBuf[1], kNextV4)
+		pB0 := kb.LoadVec4U32(bColBuf, bBaseNext)
+		pB1 := kb.LoadVec4U32(bColBuf, kb.IAdd(bBaseNext, bStep16V4))
+		emitWMMA()
+		kb.WorkgroupBarrier()
+		kb.storeV4U32ToLDS(smemA, ptrSA, smABase[0], pA0)
+		kb.storeV4U32ToLDS(smemA, ptrSA, smABase[1], pA1)
+		kb.storeV4U32ToLDS(smemB, ptrSB, smBBase[0], pB0)
+		kb.storeV4U32ToLDS(smemB, ptrSB, smBBase[1], pB1)
+		kb.WorkgroupBarrier()
+	})
+	emitWMMA()
+
+	// Epilogue via per-subgroup smemC slice.
+	subCBase := kb.IMul(subID, c256)
+	ptrSubC := kb.M.NewID()
+	kb.M.Op(OpAccessChain, ptrSC, ptrSubC, smemC, subCBase)
+
+	for hm := uint32(0); hm < hmCount; hm++ {
+		for hn := uint32(0); hn < hnCount; hn++ {
+			ci := hm*hnCount + hn
+			mat := kb.M.NewID()
+			kb.M.Op(OpLoad, tMatC, mat, vC[ci])
+			kb.M.Op(OpCooperativeMatrixStoreKHR, ptrSubC, mat, cRowMajor, c16)
+			kb.WorkgroupBarrier()
+
+			for e := uint32(0); e < 8; e++ {
+				idx256 := kb.IAdd(kb.M.ConstantU32(kb.TU32, e*32), lane)
+				lr := kb.Shr(idx256, kb.C4)
+				lc := kb.BitAnd(idx256, c15)
+				mGlob := kb.IAdd(tileM, kb.IAdd(subMInWG, kb.IAdd(kb.M.ConstantU32(kb.TU32, hm*16), lr)))
+				nGlob := kb.IAdd(tileN, kb.IAdd(subNInWG, kb.IAdd(kb.M.ConstantU32(kb.TU32, hn*16), lc)))
+				kb.If(kb.LogAnd(kb.ULt(mGlob, M), kb.ULt(nGlob, N)), func() {
+					v := kb.LoadSharedF32(smemC, ptrSC, kb.IAdd(subCBase, idx256))
+					acc := kb.DeclareLocal(kb.TF32)
+					kb.StoreLocal(acc, v)
+					kb.If(kb.IEq(biasMode, kb.C1), func() {
+						kb.StoreLocal(acc, kb.FAdd(kb.LoadLocal(kb.TF32, acc), kb.LoadF32(biasBuf, mGlob)))
+					})
+					kb.If(kb.IEq(biasMode, kb.C2), func() {
+						kb.StoreLocal(acc, kb.FAdd(kb.LoadLocal(kb.TF32, acc), kb.LoadF32(biasBuf, nGlob)))
+					})
+					outV := kb.applyActivation(kb.LoadLocal(kb.TF32, acc), actMode)
+					kb.StoreF32(cBuf, kb.IAdd(baseC, kb.IAdd(kb.IMul(mGlob, N), nGlob)), outV)
+				})
+			}
+			if ci < numAcc-1 {
+				kb.WorkgroupBarrier()
+			}
+		}
+	}
+	return kb.EndMain()
+}
+
+// BuildCoopGEMMF16xF16_64x64 generates a 64x64x32 Wave32 FP16 CoopMat GEMM with 128-bit loads.
+func BuildCoopGEMMF16xF16_64x64() []uint32 {
+	return buildCoopGEMMF16xF16(false)
+}
+
+// BuildCoopGEMMF16xF16_128x128 generates a 128x128x32 Wave32 FP16 CoopMat GEMM with 128-bit loads.
+func BuildCoopGEMMF16xF16_128x128() []uint32 {
+	return buildCoopGEMMF16xF16(true)
+}
+
+// BuildRowGEMVF16 generates a coalesced M == 1 row-vector-matrix product over FP16 A/B -> FP32 C.
+// Dispatch: gx = (N+255)/256, gy = 1, gz = 1, local_size_x = 256.
+func BuildRowGEMVF16() []uint32 {
+	types := []uint32{
+		PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64,
+		PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32,
+	}
+	offsets := []uint32{0, 8, 16, 24, 32, 36, 40, 44, 48, 52}
+	kb := NewKernelBuilder(256, types, offsets, false)
+	kb.BeginMain(256)
+
+	aBuf := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(0, kb.TU64))
+	bBuf := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(1, kb.TU64))
+	biasBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(2, kb.TU64))
+	cBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(3, kb.TU64))
+	N := kb.LoadPC(4, kb.TU32)
+	KPad := kb.LoadPC(5, kb.TU32)
+	NPad := kb.LoadPC(6, kb.TU32)
+	hasBias := kb.LoadPC(7, kb.TU32)
+	actMode := kb.LoadPC(8, kb.TU32)
+
+	n := kb.GIdX()
+	kb.If(kb.ULt(n, N), func() {
+		nPair := kb.Shr(n, kb.C1)
+		isHi := kb.INe(kb.BitAnd(n, kb.C1), kb.C0)
+		nPadHalf := kb.Shr(NPad, kb.C1)
+		kPadHalf := kb.Shr(KPad, kb.C1)
+
+		sum := kb.ForU32Accum(kb.C0, kPadHalf, kb.C1, kb.CF0, func(kp, acc uint32) uint32 {
+			a0, a1 := kb.unpackHalf2(kb.LoadU32(aBuf, kp))
+			k0 := kb.Shl(kp, kb.C1)
+			r0 := kb.IAdd(kb.IMul(k0, nPadHalf), nPair)
+			r1 := kb.IAdd(r0, nPadHalf)
+			b0l, b0h := kb.unpackHalf2(kb.LoadU32(bBuf, r0))
+			b1l, b1h := kb.unpackHalf2(kb.LoadU32(bBuf, r1))
+			b0 := kb.Select(kb.TF32, isHi, b0h, b0l)
+			b1 := kb.Select(kb.TF32, isHi, b1h, b1l)
+			return kb.FMA(a1, b1, kb.FMA(a0, b0, acc))
+		})
+		accV := kb.DeclareLocal(kb.TF32)
+		kb.StoreLocal(accV, sum)
+		kb.If(kb.INe(hasBias, kb.C0), func() {
+			kb.StoreLocal(accV, kb.FAdd(kb.LoadLocal(kb.TF32, accV), kb.LoadF32(biasBuf, kb.C0)))
+		})
+		kb.StoreF32(cBuf, n, kb.applyActivation(kb.LoadLocal(kb.TF32, accV), actMode))
+	})
+	return kb.EndMain()
+}
+
+// BuildGEMV generates a Wave32 subgroup-reduction FP32 GEMV kernel for N == 1 (e.g. SE blocks).
+// Dispatch: gx = M, gy = 1, gz = 1, local_size_x = 64 (reqSubgroupSize = 32).
+func BuildGEMV() []uint32 {
+	const localX = 64
+	types := []uint32{
+		PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64,
+		PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32,
+	}
+	offsets := []uint32{0, 8, 16, 24, 32, 36, 40, 44}
+	kb := NewKernelBuilder(localX, types, offsets, true)
+	smem, ptrS := kb.DeclareWorkgroupF32(2)
+	kb.BeginMain(localX)
+
+	aBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(0, kb.TU64))
+	xBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(1, kb.TU64))
+	biasBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(2, kb.TU64))
+	yBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(3, kb.TU64))
+	M := kb.LoadPC(4, kb.TU32)
+	K := kb.LoadPC(5, kb.TU32)
+	hasBias := kb.LoadPC(6, kb.TU32)
+	actMode := kb.LoadPC(7, kb.TU32)
+
+	m := kb.WGIdX()
+	lid := kb.LocalIdx()
+	lane := kb.SubLane()
+	subID := kb.Shr(lid, kb.C5)
+	c64 := kb.M.ConstantU32(kb.TU32, 64)
+
+	kb.If(kb.ULt(m, M), func() {
+		rowBase := kb.IMul(m, K)
+		part := kb.ForU32Accum(lid, K, c64, kb.CF0, func(k, acc uint32) uint32 {
+			return kb.FMA(kb.LoadF32(aBuf, kb.IAdd(rowBase, k)), kb.LoadF32(xBuf, k), acc)
+		})
+		sSum := kb.SubgroupFAdd(part)
+		kb.If(kb.IEq(lane, kb.C0), func() {
+			kb.StoreSharedF32(smem, ptrS, subID, sSum)
+		})
+	})
+	kb.WorkgroupBarrier()
+	kb.If(kb.LogAnd(kb.ULt(m, M), kb.IEq(lid, kb.C0)), func() {
+		total := kb.FAdd(kb.LoadSharedF32(smem, ptrS, kb.C0), kb.LoadSharedF32(smem, ptrS, kb.C1))
+		acc := kb.DeclareLocal(kb.TF32)
+		kb.StoreLocal(acc, total)
+		kb.If(kb.INe(hasBias, kb.C0), func() {
+			kb.StoreLocal(acc, kb.FAdd(kb.LoadLocal(kb.TF32, acc), kb.LoadF32(biasBuf, m)))
+		})
+		outV := kb.applyActivation(kb.LoadLocal(kb.TF32, acc), actMode)
+		kb.StoreF32(yBuf, m, outV)
+	})
+	return kb.EndMain()
+}

@@ -71,18 +71,30 @@ func compareOracleOutput(t *testing.T, mode, model, name string, actual, want []
 	normB := 0.0
 	finiteCount := 0
 	infCount := 0
+	nmsFlips := 0
+	allowNMSFlips := mode != PrecisionFP32
 
 	for i := range want {
 		w := float64(want[i])
 		a := float64(actual[i])
 		if math.IsInf(w, 0) {
-			infCount++
-			if actual[i] != want[i] {
-				t.Fatalf("output %s[%d]: inf mismatch got %g want %g", name, i, actual[i], want[i])
+			if actual[i] == want[i] {
+				infCount++
+				continue
 			}
-			continue
+			// In non-FP32 modes, 3x3 MaxPool NMS checks on low-score noise pixels can flip
+			// between -Inf and a small negative logit due to rounding.
+			if allowNMSFlips && math.IsInf(w, -1) && !math.IsNaN(a) && !math.IsInf(a, 0) && a < -3.0 {
+				nmsFlips++
+				continue
+			}
+			t.Fatalf("output %s[%d]: inf mismatch got %g want %g", name, i, actual[i], want[i])
 		}
 		if math.IsNaN(a) || math.IsInf(a, 0) {
+			if allowNMSFlips && math.IsInf(a, -1) && w < -3.0 {
+				nmsFlips++
+				continue
+			}
 			t.Fatalf("output %s[%d]: unexpected non-finite got %g want %g", name, i, actual[i], want[i])
 		}
 		d := math.Abs(a - w)
@@ -105,8 +117,18 @@ func compareOracleOutput(t *testing.T, mode, model, name string, actual, want []
 		cos = dot / (math.Sqrt(normA) * math.Sqrt(normB))
 	}
 
-	t.Logf("[ORACLE_CHECK] mode=%s model=%s out=%s max_abs_diff=%.6g rmse=%.6g cos=%.8f inf_match=%d",
-		mode, model, name, maxDiff, rmse, cos, infCount)
+	t.Logf("[ORACLE_CHECK] mode=%s model=%s out=%s max_abs_diff=%.6g rmse=%.6g cos=%.8f inf_match=%d nms_flips=%d",
+		mode, model, name, maxDiff, rmse, cos, infCount, nmsFlips)
+
+	if allowNMSFlips {
+		maxFlips := len(want) / 1000
+		if maxFlips < 4 {
+			maxFlips = 4
+		}
+		if nmsFlips > maxFlips {
+			t.Fatalf("mode=%s output %s nms_flips=%d > %d", mode, name, nmsFlips, maxFlips)
+		}
+	}
 
 	if maxAbsTol > 0 && maxDiff >= maxAbsTol {
 		t.Fatalf("mode=%s output %s max_abs_diff=%g >= %g", mode, name, maxDiff, maxAbsTol)
@@ -234,6 +256,8 @@ func TestRealModelsMatchCPUOracleDefault(t *testing.T) {
 	switch mode {
 	case PrecisionFP32:
 		runOracleSuite(t, 1e-3, 1e-4, 0.999999)
+	case PrecisionFP16Coop:
+		runOracleSuite(t, 1.5, 0.15, 0.9999)
 	default:
 		t.Fatalf("no oracle thresholds configured for precision mode %q", mode)
 	}
