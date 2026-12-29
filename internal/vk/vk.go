@@ -9,6 +9,7 @@ import "C"
 
 import (
 	"fmt"
+	"sync"
 	"unsafe"
 )
 
@@ -199,6 +200,7 @@ type Context struct {
 	c                 *C.sinf_vk_ctx
 	Info              DeviceInfo
 	Hook              DispatchHook
+	queueMu           []sync.Mutex
 	indirectGateBuf   *Buffer
 	indirectGateAlloc func(gx, gy, gz uint32) uint64
 }
@@ -269,7 +271,11 @@ func NewContext() (*Context, error) {
 			Flags: uint32(mh.flags),
 		})
 	}
-	return &Context{c: c, Info: info}, nil
+	nq := int(info.QueueCount)
+	if nq < 1 {
+		nq = 1
+	}
+	return &Context{c: c, Info: info, queueMu: make([]sync.Mutex, nq)}, nil
 }
 
 func (ctx *Context) Close() {
@@ -876,7 +882,16 @@ func (ctx *Context) WaitTimeline(s *TimelineSemaphore, value uint64, timeoutNS u
 	return nil
 }
 
+func (ctx *Context) queueLock(queueIdx uint32) *sync.Mutex {
+	q := int(queueIdx) % len(ctx.queueMu)
+	mu := &ctx.queueMu[q]
+	mu.Lock()
+	return mu
+}
+
 func (ctx *Context) SubmitAndWait(queueIdx uint32, cb *CommandBuffer) error {
+	mu := ctx.queueLock(queueIdx)
+	defer mu.Unlock()
 	r := C.sinf_vk_submit_and_wait(ctx.c, C.uint32_t(queueIdx), cb.Handle)
 	if r != C.VK_SUCCESS {
 		return fmt.Errorf("vkQueueSubmit2 failed: %d", int32(r))
@@ -885,6 +900,8 @@ func (ctx *Context) SubmitAndWait(queueIdx uint32, cb *CommandBuffer) error {
 }
 
 func (ctx *Context) SubmitPairAndWait(queueIdx uint32, cb1, cb2 *CommandBuffer) error {
+	mu := ctx.queueLock(queueIdx)
+	defer mu.Unlock()
 	r := C.sinf_vk_submit_pair_and_wait(ctx.c, C.uint32_t(queueIdx), cb1.Handle, cb2.Handle)
 	if r != C.VK_SUCCESS {
 		return fmt.Errorf("vkQueueSubmit2(pair) failed: %d", int32(r))
@@ -902,6 +919,8 @@ func (ctx *Context) SubmitTimeline(queueIdx uint32, cb *CommandBuffer,
 	if sigSem != nil {
 		ss = C.VkSemaphore(sigSem.Handle)
 	}
+	mu := ctx.queueLock(queueIdx)
+	defer mu.Unlock()
 	r := C.sinf_vk_submit_timeline(ctx.c, C.uint32_t(queueIdx), cb.Handle,
 		ws, C.uint64_t(waitVal), C.VkFlags64(waitStage),
 		ss, C.uint64_t(sigVal), C.VkFlags64(sigStage))
@@ -912,6 +931,8 @@ func (ctx *Context) SubmitTimeline(queueIdx uint32, cb *CommandBuffer,
 }
 
 func (ctx *Context) QueueWaitIdle(queueIdx uint32) error {
+	mu := ctx.queueLock(queueIdx)
+	defer mu.Unlock()
 	r := C.sinf_vk_queue_wait_idle(ctx.c, C.uint32_t(queueIdx))
 	if r != C.VK_SUCCESS {
 		return fmt.Errorf("vkQueueWaitIdle failed: %d", int32(r))

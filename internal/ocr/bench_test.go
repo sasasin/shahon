@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -76,7 +77,16 @@ func TestBenchBookDataset(t *testing.T) {
 			pages = n
 		}
 	}
+	workers := 1
+	if v := strings.TrimSpace(os.Getenv("FTCN_OCR_WORKERS")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			workers = n
+		}
+	}
 	useGPUProf := envTrue("FTCN_OCR_GPUPROF")
+	if useGPUProf {
+		workers = 1
+	}
 	goldenDir := strings.TrimSpace(os.Getenv("FTCN_OCR_GOLDEN_DIR"))
 	maxAllowedCER := envFloat(t, "FTCN_OCR_MAX_CER", 0.0)
 	traceOut := strings.TrimSpace(os.Getenv("FTCN_OCR_TRACE_OUT"))
@@ -132,12 +142,72 @@ func TestBenchBookDataset(t *testing.T) {
 	var totalEdits, totalRefRunes int
 	var maxPageCER float64
 
+	type pageOut struct {
+		res *Result
+		tm  Timing
+		err error
+	}
+	results := make([]pageOut, len(targets))
+
 	tWall0 := time.Now()
-	for _, imgPath := range targets {
-		res, tm, err := pipe.ProcessImage(imgPath, params, rubyCfg, false)
-		if err != nil {
-			t.Fatalf("ProcessImage(%s): %v", imgPath, err)
+	if workers > 1 && len(targets) > 1 {
+		nw := min(workers, len(targets))
+		pipes := make([]*Pipeline, nw)
+		profs := make([]*OCRProfile, nw)
+		pipes[0] = pipe
+		profs[0] = stageProf
+		for w := 1; w < nw; w++ {
+			// Bind all workers to queue 0 so GPU submits serialize via queueMu[0] while CPU stages overlap.
+			// Concurrent submissions across separate compute queues trigger non-deterministic corruption on Mesa RADV 26.2.4 (gfx1201).
+			cl, err := pipe.Clone(0)
+			if err != nil {
+				for k := 1; k < w; k++ {
+					pipes[k].Close()
+				}
+				t.Fatalf("Clone worker %d: %v", w, err)
+			}
+			wp := &OCRProfile{}
+			cl.SetStageProfiler(wp)
+			pipes[w] = cl
+			profs[w] = wp
 		}
+		// Re-anchor wall start after clone setup so we measure steady-state OCR throughput.
+		tWall0 = time.Now()
+		jobs := make(chan int, len(targets))
+		for i := range targets {
+			jobs <- i
+		}
+		close(jobs)
+		var wg sync.WaitGroup
+		for w := 0; w < nw; w++ {
+			wg.Add(1)
+			go func(wp *Pipeline) {
+				defer wg.Done()
+				for i := range jobs {
+					r, tm, err := wp.ProcessImage(targets[i], params, rubyCfg, false)
+					results[i] = pageOut{res: r, tm: tm, err: err}
+				}
+			}(pipes[w])
+		}
+		wg.Wait()
+		for w := 1; w < nw; w++ {
+			stageProf.Merge(profs[w])
+			pipes[w].Close()
+		}
+	} else {
+		for i, imgPath := range targets {
+			r, tm, err := pipe.ProcessImage(imgPath, params, rubyCfg, false)
+			results[i] = pageOut{res: r, tm: tm, err: err}
+		}
+	}
+	wall := time.Since(tWall0)
+	stageProf.TotalWallMS = float64(wall.Microseconds()) / 1000.0
+
+	for i, imgPath := range targets {
+		if results[i].err != nil {
+			t.Fatalf("ProcessImage(%s): %v", imgPath, results[i].err)
+		}
+		res, tm := results[i].res, results[i].tm
 		sumLoad += tm.Load
 		sumDet += tm.Detect
 		sumLine += tm.LineDetect
@@ -171,14 +241,13 @@ func TestBenchBookDataset(t *testing.T) {
 			}
 		}
 	}
-	wall := time.Since(tWall0)
 	n := len(targets)
 	wallMS := float64(wall.Microseconds()) / 1000.0
 	msPerPage := wallMS / float64(n)
 	pagesPerMin := float64(n) * 60000.0 / wallMS
 
-	t.Logf("[BENCH_RESULT] pages=%d wall_ms=%.2f pages_per_min=%.2f ms_per_page=%.2f det_ms=%.2f tr_ms=%.2f line_ms=%.2f load_ms=%.2f tiles=%d boxes=%d chars=%d prof=%v",
-		n, wallMS, pagesPerMin, msPerPage,
+	t.Logf("[BENCH_RESULT] pages=%d workers=%d wall_ms=%.2f pages_per_min=%.2f ms_per_page=%.2f det_ms=%.2f tr_ms=%.2f line_ms=%.2f load_ms=%.2f tiles=%d boxes=%d chars=%d prof=%v",
+		n, workers, wallMS, pagesPerMin, msPerPage,
 		float64(sumDet.Microseconds())/1000.0,
 		float64(sumTr.Microseconds())/1000.0,
 		float64(sumLine.Microseconds())/1000.0,
@@ -268,6 +337,94 @@ func TestRealPagesExactMatch(t *testing.T) {
 			base, edits, refRunes, cer, tm.Tiles, tm.BoxesLine, float64(tm.Total.Microseconds())/1000.0)
 		if cer > maxCER || (maxCER == 0 && edits > 0) {
 			t.Fatalf("%s CER gate failed: edits=%d ref=%d cer=%.6f > %.6f", base, edits, refRunes, cer, maxCER)
+		}
+	}
+}
+
+// TestMultiQueueConcurrentDeterminism verifies concurrent execution of shared-weight workers
+// (serialized on queue 0 via queueMu[0] while overlapping CPU stages, avoiding Mesa RADV 26.2.4
+// gfx1201 concurrent multi-queue corruption) produces byte-for-byte identical OCR text compared to
+// single-worker sequential execution.
+func TestMultiQueueConcurrentDeterminism(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping multi-queue concurrency test in -short mode")
+	}
+	paths := []string{
+		filepath.Join(defaultModelsDir, "貼り付けられた画像.png"),
+		filepath.Join(defaultModelsDir, "貼り付けられた画像 (2).png"),
+	}
+	for _, p := range paths {
+		if _, err := os.Stat(p); err != nil {
+			t.Skipf("real page PNG missing: %s", p)
+		}
+	}
+	pipe, err := NewPipeline(modelDir())
+	if err != nil {
+		t.Fatalf("NewPipeline: %v", err)
+	}
+	defer pipe.Close()
+	cl, err := pipe.Clone(0)
+	if err != nil {
+		t.Fatalf("Clone(0): %v", err)
+	}
+	defer cl.Close()
+
+	params := config.DefaultParamConfig()
+	rubyCfg := config.DefaultRubyConfig()
+
+	seq := make([]string, len(paths))
+	seqBoxes := make([]int, len(paths))
+	for i, p := range paths {
+		res, tm, err := pipe.ProcessImage(p, params, rubyCfg, false)
+		if err != nil {
+			t.Fatalf("seq ProcessImage(%s): %v", p, err)
+		}
+		seq[i] = res.Text
+		seqBoxes[i] = tm.BoxesLine
+		t.Logf("seq[%d] %s boxes=%d->%d runes=%d", i, filepath.Base(p), tm.BoxesRaw, tm.BoxesLine, utf8.RuneCountInString(res.Text))
+	}
+
+	// Check Clone(1) sequentially first.
+	for i, p := range paths {
+		res, tm, err := cl.ProcessImage(p, params, rubyCfg, false)
+		if err != nil {
+			t.Fatalf("cl seq ProcessImage(%s): %v", p, err)
+		}
+		if res.Text != seq[i] {
+			edits, ref, cer := ComputeCER(res.Text, seq[i])
+			t.Fatalf("cl sequential mismatch on %s: boxes=%d vs %d edits=%d ref=%d cer=%.6f",
+				filepath.Base(p), tm.BoxesLine, seqBoxes[i], edits, ref, cer)
+		}
+	}
+	t.Log("cl sequential: EXACT MATCH on both pages")
+
+	par := make([]string, len(paths))
+	parBoxes := make([]int, len(paths))
+	errs := make([]error, len(paths))
+	var wg sync.WaitGroup
+	workers := []*Pipeline{pipe, cl}
+	for i, p := range paths {
+		wg.Add(1)
+		go func(idx int, wp *Pipeline, path string) {
+			defer wg.Done()
+			res, tm, err := wp.ProcessImage(path, params, rubyCfg, false)
+			if err != nil {
+				errs[idx] = err
+				return
+			}
+			par[idx] = res.Text
+			parBoxes[idx] = tm.BoxesLine
+		}(i, workers[i], p)
+	}
+	wg.Wait()
+	for i := range paths {
+		if errs[i] != nil {
+			t.Fatalf("par ProcessImage(%s): %v", paths[i], errs[i])
+		}
+		if par[i] != seq[i] {
+			edits, ref, cer := ComputeCER(par[i], seq[i])
+			t.Errorf("concurrent mismatch on %s: boxes=%d vs %d edits=%d ref=%d cer=%.6f\nGOT:\n%.400s\nWANT:\n%.400s",
+				filepath.Base(paths[i]), parBoxes[i], seqBoxes[i], edits, ref, cer, par[i], seq[i])
 		}
 	}
 }

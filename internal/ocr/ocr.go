@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"sync"
 	"time"
 
 	"github.com/sasasin/ftcn-ocr/internal/config"
@@ -144,6 +143,7 @@ type Pipeline struct {
 	det       *engine.Session
 	enc       *engine.Session
 	dec       *engine.Session
+	ownsCtx   bool
 	prof      *engine.GPUProfiler
 	stageProf *OCRProfile
 }
@@ -168,7 +168,7 @@ func NewPipelineWithOptions(modelDir string, capturePipeStats bool) (*Pipeline, 
 		ctx.Close()
 		return nil, err
 	}
-	p := &Pipeline{ctx: ctx, pipes: pipes}
+	p := &Pipeline{ctx: ctx, pipes: pipes, ownsCtx: true}
 	if p.det, err = engine.LoadSession(ctx, pipes, filepath.Join(modelDir, "TextDetector.onnx")); err != nil {
 		p.Close()
 		return nil, err
@@ -181,7 +181,43 @@ func NewPipelineWithOptions(modelDir string, capturePipeStats bool) (*Pipeline, 
 		p.Close()
 		return nil, err
 	}
+	if err := p.dec.EnableTopK5([]string{"modulo_1091", "modulo_1093", "modulo_1097"}); err != nil {
+		p.Close()
+		return nil, err
+	}
 	return p, nil
+}
+
+// Clone creates an independent worker pipeline bound to queueIdx sharing read-only model weights,
+// compiled pipelines, and the Vulkan context with p.
+func (p *Pipeline) Clone(queueIdx uint32) (*Pipeline, error) {
+	cl := &Pipeline{
+		ctx:     p.ctx,
+		pipes:   p.pipes,
+		ownsCtx: false,
+	}
+	var err error
+	if cl.det, err = p.det.Clone(queueIdx); err != nil {
+		cl.Close()
+		return nil, err
+	}
+	if cl.enc, err = p.enc.Clone(queueIdx); err != nil {
+		cl.Close()
+		return nil, err
+	}
+	if cl.dec, err = p.dec.Clone(queueIdx); err != nil {
+		cl.Close()
+		return nil, err
+	}
+	return cl, nil
+}
+
+// QueueCount reports the number of hardware queues on the underlying Vulkan context.
+func (p *Pipeline) QueueCount() int {
+	if p == nil || p.ctx == nil || p.ctx.Info.QueueCount == 0 {
+		return 1
+	}
+	return int(p.ctx.Info.QueueCount)
 }
 
 // SetProfiler attaches (or detaches when nil) a 10 ns GPUProfiler to this pipeline.
@@ -229,12 +265,17 @@ func (p *Pipeline) Close() {
 		p.det.Close()
 		p.det = nil
 	}
-	if p.pipes != nil {
-		p.pipes.Close()
+	if p.ownsCtx {
+		if p.pipes != nil {
+			p.pipes.Close()
+			p.pipes = nil
+		}
+		if p.ctx != nil {
+			p.ctx.Close()
+			p.ctx = nil
+		}
+	} else {
 		p.pipes = nil
-	}
-	if p.ctx != nil {
-		p.ctx.Close()
 		p.ctx = nil
 	}
 }
@@ -976,9 +1017,6 @@ func (p *Pipeline) runTransformer(features []float32, detBoxes []detBox, featIdx
 	keyMask := make([]float32, maxEncoderLen)
 	decIn := make([]int64, maxDecoderLen)
 	predOut := make([]int, maxDecoderLen)
-	t1 := make([]idxProb, maxDecoderLen*5)
-	t2 := make([]idxProb, maxDecoderLen*5)
-	t3 := make([]idxProb, maxDecoderLen*5)
 
 	curI, curJ, prevJ, keepBack := 0, 0, 0, 0
 	for curI < maxFeatures {
@@ -1085,15 +1123,15 @@ func (p *Pipeline) runTransformer(features []float32, detBoxes []detBox, featIdx
 			if p.stageProf != nil {
 				tDec = time.Now()
 			}
-			var decOuts map[string][]float32
+			var decTopK map[string]engine.TopK5Result
 			if p.prof != nil {
-				decOuts, err = p.dec.RunViewProfiled(p.prof, "TransformerDecoder", map[string]any{
+				decTopK, err = p.dec.RunTopK5ViewProfiled(p.prof, "TransformerDecoder", map[string]any{
 					"encoder_output": encOut,
 					"decoder_input":  decIn,
 					"key_mask":       keyMask,
 				})
 			} else {
-				decOuts, err = p.dec.RunView(map[string]any{
+				decTopK, err = p.dec.RunTopK5View(map[string]any{
 					"encoder_output": encOut,
 					"decoder_input":  decIn,
 					"key_mask":       keyMask,
@@ -1110,36 +1148,25 @@ func (p *Pipeline) runTransformer(features []float32, detBoxes []detBox, featIdx
 			if p.prof != nil || p.stageProf != nil {
 				tSM = time.Now()
 			}
-			var smWG sync.WaitGroup
-			smWG.Add(2)
-			m2 := decOuts["modulo_1093"]
-			m3 := decOuts["modulo_1097"]
-			go func() {
-				defer smWG.Done()
-				softmaxTopK5(m2, 1093, t2)
-			}()
-			go func() {
-				defer smWG.Done()
-				softmaxTopK5(m3, 1097, t3)
-			}()
-			softmaxTopK5(decOuts["modulo_1091"], 1091, t1)
-			smWG.Wait()
+			tk1 := decTopK["modulo_1091"]
+			tk2 := decTopK["modulo_1093"]
+			tk3 := decTopK["modulo_1097"]
 
 			var candsBuf [125]cand
 			for i := 0; i < maxDecoderLen; i++ {
 				cands := candsBuf[:0]
 				for j1 := 0; j1 < 5; j1++ {
-					x1 := t1[i*5+j1]
+					x1 := idxProb{idx: int(tk1.Idx[i*5+j1]), p: tk1.Prob[i*5+j1]}
 					if len(cands) > 0 && x1.p < 0.1 {
 						break
 					}
 					for j2 := 0; j2 < 5; j2++ {
-						x2 := t2[i*5+j2]
+						x2 := idxProb{idx: int(tk2.Idx[i*5+j2]), p: tk2.Prob[i*5+j2]}
 						if len(cands) > 0 && x2.p < 0.1 {
 							break
 						}
 						for j3 := 0; j3 < 5; j3++ {
-							x3 := t3[i*5+j3]
+							x3 := idxProb{idx: int(tk3.Idx[i*5+j3]), p: tk3.Prob[i*5+j3]}
 							if len(cands) > 0 && x3.p < 0.1 {
 								break
 							}

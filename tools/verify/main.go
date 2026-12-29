@@ -441,6 +441,7 @@ func cmdBench(args []string) int {
 	prof := false
 	noGolden := false
 	pages := 0
+	workers := 0
 	golden := ""
 	traceOut := ""
 	maxCER := ""
@@ -454,6 +455,11 @@ func cmdBench(args []string) int {
 		case "--pages":
 			if i+1 < len(args) {
 				pages, _ = strconv.Atoi(args[i+1])
+				i++
+			}
+		case "--workers", "-j":
+			if i+1 < len(args) {
+				workers, _ = strconv.Atoi(args[i+1])
 				i++
 			}
 		case "--golden":
@@ -493,6 +499,9 @@ func cmdBench(args []string) int {
 
 	env := []string{
 		fmt.Sprintf("FTCN_OCR_BENCH_PAGES=%d", pages),
+	}
+	if workers > 0 {
+		env = append(env, fmt.Sprintf("FTCN_OCR_WORKERS=%d", workers))
 	}
 	if precision != "" {
 		env = append(env, "FTCN_OCR_PRECISION="+precision)

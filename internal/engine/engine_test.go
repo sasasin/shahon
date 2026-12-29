@@ -262,3 +262,140 @@ func TestRealModelsMatchCPUOracleDefault(t *testing.T) {
 		t.Fatalf("no oracle thresholds configured for precision mode %q", mode)
 	}
 }
+
+func TestSessionCloneAndTopK5GPU(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping GPU Clone/TopK5 test in -short mode")
+	}
+	ctx, err := vk.NewContext()
+	if err != nil {
+		t.Fatalf("vk.NewContext: %v", err)
+	}
+	defer ctx.Close()
+
+	pipes, err := NewPipelines(ctx)
+	if err != nil {
+		t.Fatalf("NewPipelines: %v", err)
+	}
+	defer pipes.Close()
+
+	dir := modelDir()
+
+	// 1. Verify Session.Clone(1) matches parent on TransformerEncoder.onnx.
+	enc, err := LoadSession(ctx, pipes, filepath.Join(dir, "TransformerEncoder.onnx"))
+	if err != nil {
+		t.Fatalf("LoadSession enc: %v", err)
+	}
+	defer enc.Close()
+	encClone, err := enc.Clone(1)
+	if err != nil {
+		t.Fatalf("Clone enc: %v", err)
+	}
+	defer encClone.Close()
+
+	encIn := make([]float32, 100*106)
+	for i := range encIn {
+		encIn[i] = float32((i%29)-14) * 0.05
+	}
+	keyMask := make([]float32, 100)
+	for i := 50; i < 100; i++ {
+		keyMask[i] = float32(math.Inf(-1))
+	}
+	feeds := map[string]any{"encoder_input": encIn, "key_mask": keyMask}
+	wantEnc, err := enc.Run(feeds)
+	if err != nil {
+		t.Fatalf("enc.Run: %v", err)
+	}
+	gotEnc, err := encClone.Run(feeds)
+	if err != nil {
+		t.Fatalf("encClone.Run: %v", err)
+	}
+	a, b := wantEnc["encoder_output"], gotEnc["encoder_output"]
+	if len(a) != len(b) {
+		t.Fatalf("clone len mismatch: %d vs %d", len(a), len(b))
+	}
+	for i := range a {
+		if math.Float32bits(a[i]) != math.Float32bits(b[i]) {
+			t.Fatalf("clone bit mismatch at %d: got %g want %g", i, b[i], a[i])
+		}
+	}
+
+	// 2. Verify EnableTopK5 / RunTopK5View matches CPU reference on TransformerDecoder.onnx.
+	dec, err := LoadSession(ctx, pipes, filepath.Join(dir, "TransformerDecoder.onnx"))
+	if err != nil {
+		t.Fatalf("LoadSession dec: %v", err)
+	}
+	defer dec.Close()
+	names := []string{"modulo_1091", "modulo_1093", "modulo_1097"}
+	if err := dec.EnableTopK5(names); err != nil {
+		t.Fatalf("EnableTopK5: %v", err)
+	}
+	decIn := make([]int64, 100)
+	for i := range decIn {
+		decIn[i] = 3
+	}
+	decIn[0] = 1
+	dFeeds := map[string]any{
+		"encoder_output": a,
+		"decoder_input":  decIn,
+		"key_mask":       keyMask,
+	}
+	rawOut, err := dec.Run(dFeeds)
+	if err != nil {
+		t.Fatalf("dec.Run: %v", err)
+	}
+	tkOut, err := dec.RunTopK5View(dFeeds)
+	if err != nil {
+		t.Fatalf("dec.RunTopK5View: %v", err)
+	}
+	dims := map[string]int{"modulo_1091": 1091, "modulo_1093": 1093, "modulo_1097": 1097}
+	for _, nm := range names {
+		logits := rawOut[nm]
+		D := dims[nm]
+		tk := tkOut[nm]
+		for r := 0; r < 100; r++ {
+			row := logits[r*D : (r+1)*D]
+			mx := float32(math.Inf(-1))
+			for _, v := range row {
+				if v > mx {
+					mx = v
+				}
+			}
+			cut := mx - 25.0
+			sum := 0.0
+			for _, v := range row {
+				if v > cut {
+					sum += math.Exp(float64(v - mx))
+				}
+			}
+			inv := 1.0 / sum
+			var used [5]int
+			for k := 0; k < 5; k++ {
+				bv := float32(math.Inf(-1))
+				bj := 0
+				for j, v := range row {
+					skip := false
+					for p := 0; p < k; p++ {
+						if used[p] == j {
+							skip = true
+							break
+						}
+					}
+					if !skip && v > bv {
+						bv = v
+						bj = j
+					}
+				}
+				used[k] = bj
+				wp := float32(math.Exp(float64(bv-mx)) * inv)
+				gp := tk.Prob[r*5+k]
+				if math.Abs(float64(gp-wp)) > 1e-6 {
+					t.Fatalf("TopK5 %s row=%d k=%d prob: got %g want %g", nm, r, k, gp, wp)
+				}
+				if wp > 1e-7 && int(tk.Idx[r*5+k]) != bj {
+					t.Fatalf("TopK5 %s row=%d k=%d idx: got %d want %d (wp=%g)", nm, r, k, tk.Idx[r*5+k], bj, wp)
+				}
+			}
+		}
+	}
+}

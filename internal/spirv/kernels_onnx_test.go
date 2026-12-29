@@ -1183,3 +1183,111 @@ func TestConv3x3OptimizedGPU(t *testing.T) {
 		})
 	}
 }
+
+func TestSoftmaxTopK5GPU(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping GPU SoftmaxTopK5 test in -short mode")
+	}
+	ctx, err := vk.NewContext()
+	if err != nil {
+		t.Fatalf("vk.NewContext: %v", err)
+	}
+	defer ctx.Close()
+
+	spv := BuildSoftmaxTopK5()
+	for _, D := range []int{1091, 1097} {
+		const rows = 100
+		logits := make([]float32, rows*D)
+		for r := 0; r < rows; r++ {
+			for j := 0; j < D; j++ {
+				logits[r*D+j] = float32(((r*37+j*13)%97)-48) * 0.25
+			}
+		}
+		// Row 1: exact ties at indices 5, 19, 100, 500, 1000, 1050.
+		for j := 0; j < D; j++ {
+			logits[1*D+j] = -50.0
+		}
+		for _, idx := range []int{5, 19, 100, 500, 1000, 1050} {
+			logits[1*D+idx] = 7.5
+		}
+		// Row 2: large negative logits.
+		for j := 0; j < D; j++ {
+			logits[2*D+j] = -1000.0
+		}
+		logits[2*D+42] = -120.0
+		logits[2*D+7] = -121.0
+		// Row 3: all -Inf.
+		for j := 0; j < D; j++ {
+			logits[3*D+j] = float32(math.Inf(-1))
+		}
+
+		inB, _ := allocHostF32(t, ctx, logits)
+		defer ctx.DestroyBuffer(inB)
+		idxB, idxS := allocHostU32(t, ctx, make([]uint32, rows*5))
+		defer ctx.DestroyBuffer(idxB)
+		probB, probS := allocHostF32(t, ctx, make([]float32, rows*5))
+		defer ctx.DestroyBuffer(probB)
+
+		pc := SoftmaxTopK5PC{
+			AddrIn: inB.BDA, AddrOutIdx: idxB.BDA, AddrOutProb: probB.BDA,
+			Rows: rows, D: uint32(D),
+		}
+		runKernelTestSubgroup(t, ctx, spv, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), 32, rows, 1, 1)
+
+		for r := 0; r < rows; r++ {
+			row := logits[r*D : (r+1)*D]
+			mx := float32(math.Inf(-1))
+			for _, v := range row {
+				if v > mx {
+					mx = v
+				}
+			}
+			var wantIdx [5]int
+			var wantProb [5]float32
+			if !math.IsInf(float64(mx), -1) {
+				cut := mx - 25.0
+				sum := 0.0
+				for _, v := range row {
+					if v > cut {
+						sum += math.Exp(float64(v - mx))
+					}
+				}
+				inv := 1.0 / sum
+				var used [5]int
+				for k := 0; k < 5; k++ {
+					bestV := float32(math.Inf(-1))
+					bestJ := -1
+					for j, v := range row {
+						skip := false
+						for p := 0; p < k; p++ {
+							if used[p] == j {
+								skip = true
+								break
+							}
+						}
+						if !skip && v > bestV {
+							bestV = v
+							bestJ = j
+						}
+					}
+					used[k] = bestJ
+					wantIdx[k] = bestJ
+					wantProb[k] = float32(math.Exp(float64(bestV-mx)) * inv)
+				}
+			}
+			for k := 0; k < 5; k++ {
+				gp := probS[r*5+k]
+				wp := wantProb[k]
+				if math.Abs(float64(gp-wp)) > 1e-6 {
+					t.Fatalf("D=%d row=%d k=%d prob: got=%g want=%g", D, r, k, gp, wp)
+				}
+				if wp > 1e-7 && int(idxS[r*5+k]) != wantIdx[k] {
+					t.Fatalf("D=%d row=%d k=%d idx: got=%d want=%d (wp=%g)", D, r, k, idxS[r*5+k], wantIdx[k], wp)
+				}
+				if r == 3 && (idxS[r*5+k] != 0 || gp != 0) {
+					t.Fatalf("D=%d all-neg-inf row k=%d: got idx=%d prob=%g", D, k, idxS[r*5+k], gp)
+				}
+			}
+		}
+	}
+}

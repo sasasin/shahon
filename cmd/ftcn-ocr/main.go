@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/sasasin/ftcn-ocr/internal/config"
@@ -66,7 +67,7 @@ func printUsage() {
   --output-dir PATH        出力ディレクトリ（path.config の設定より優先）
   --override               既存の出力ファイルを上書きする（path.config より優先）
   -v, --verbose            詳細ログを stderr に表示する
-  -j N, --workers N        互換オプション（現在は単一 GPU キューで逐次実行）
+  -j N, --workers N        並列ワーカー数（既定: 1、重み共有ワーカーで CPU 前後処理と GPU 推論を重ねて並列実行）
   --restart-after N        互換オプション（無視）
   --doctor                 Vulkan デバイスおよび必須モデルの存在を確認する
 
@@ -288,8 +289,8 @@ func run(args []string) int {
 		return 2
 	}
 
-	if opts.workers > 1 {
-		fmt.Fprintf(os.Stderr, "INFO: -j %d が指定されましたが、単一 GPU キューで逐次実行します。\n", opts.workers)
+	if opts.workers < 1 {
+		opts.workers = 1
 	}
 	if opts.verbose && opts.restartAfter != 0 {
 		fmt.Fprintf(os.Stderr, "[config] --restart-after=%d は無視されます\n", opts.restartAfter)
@@ -359,25 +360,43 @@ func run(args []string) int {
 
 	okCount, errCount := 0, 0
 	total := len(validImages)
-	for i, imgPath := range validImages {
+	processOne := func(p *ocr.Pipeline, i int, imgPath string, mu *sync.Mutex) bool {
 		outJSON, err := config.ResolveOutputPath(imgPath, outputDir, override)
 		if err != nil {
+			if mu != nil {
+				mu.Lock()
+				defer mu.Unlock()
+			}
 			fmt.Fprintf(os.Stderr, "[%d/%d] ERROR: 出力先作成に失敗 (%s): %v\n", i+1, total, imgPath, err)
-			errCount++
-			continue
+			return false
 		}
 
-		res, tm, err := pipe.ProcessImage(imgPath, params, rubyCfg, opts.verbose)
+		res, tm, err := p.ProcessImage(imgPath, params, rubyCfg, opts.verbose)
 		if err != nil {
+			if mu != nil {
+				mu.Lock()
+				defer mu.Unlock()
+			}
 			fmt.Fprintf(os.Stderr, "[%d/%d] ERROR: %s: %v\n", i+1, total, imgPath, err)
-			errCount++
-			continue
+			return false
 		}
 
 		if err := ocr.WriteJSON(outJSON, res); err != nil {
+			if mu != nil {
+				mu.Lock()
+				defer mu.Unlock()
+			}
 			fmt.Fprintf(os.Stderr, "[%d/%d] ERROR: JSON 書き込み失敗 (%s): %v\n", i+1, total, outJSON, err)
-			errCount++
-			continue
+			return false
+		}
+		var txtErr error
+		outTXT := ""
+		if rubyCfg.OutputText {
+			outTXT = strings.TrimSuffix(outJSON, ".json") + ".txt"
+			txtErr = os.WriteFile(outTXT, []byte(res.Text), 0o644)
+		}
+		if mu != nil {
+			mu.Lock()
 		}
 		fmt.Fprintf(os.Stderr, "[%d/%d] 完了: %s\n", i+1, total, imgPath)
 		if opts.verbose {
@@ -390,18 +409,74 @@ func run(args []string) int {
 				tm.BoxesRaw, tm.BoxesLine)
 		}
 		if rubyCfg.OutputText {
-			outTXT := strings.TrimSuffix(outJSON, ".json") + ".txt"
-			if err := os.WriteFile(outTXT, []byte(res.Text), 0o644); err != nil {
-				fmt.Fprintf(os.Stderr, "WARNING: TXT 書き込み失敗 (%s): %v\n", outTXT, err)
+			if txtErr != nil {
+				fmt.Fprintf(os.Stderr, "WARNING: TXT 書き込み失敗 (%s): %v\n", outTXT, txtErr)
 			} else {
 				fmt.Fprintf(os.Stderr, "  → %s\n", outTXT)
 			}
 		}
 		fmt.Fprintf(os.Stderr, "  → %s\n", outJSON)
-		okCount++
-
+		if mu != nil {
+			mu.Unlock()
+		}
 		if params.SleepWait > 0 && i < total-1 {
 			time.Sleep(time.Duration(params.SleepWait * float64(time.Second)))
+		}
+		return true
+	}
+
+	if opts.workers > 1 && total > 1 {
+		nw := min(opts.workers, total)
+		workers := make([]*ocr.Pipeline, nw)
+		workers[0] = pipe
+		for w := 1; w < nw; w++ {
+			// Bind all workers to queue 0 so GPU submits serialize via queueMu[0] while CPU stages overlap.
+			// Concurrent submissions across separate compute queues trigger non-deterministic corruption on Mesa RADV 26.2.4 (gfx1201).
+			cl, err := pipe.Clone(0)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "ERROR: ワーカー %d 初期化失敗: %v\n", w, err)
+				for k := 1; k < w; k++ {
+					workers[k].Close()
+				}
+				return 1
+			}
+			workers[w] = cl
+			defer cl.Close()
+		}
+		if opts.verbose {
+			fmt.Fprintf(os.Stderr, "[engine] 並列実行: workers=%d (shared-weight queue=0)\n", nw)
+		}
+		jobs := make(chan int, total)
+		for i := 0; i < total; i++ {
+			jobs <- i
+		}
+		close(jobs)
+		var outMu, cntMu sync.Mutex
+		var wg sync.WaitGroup
+		for w := 0; w < nw; w++ {
+			wg.Add(1)
+			go func(wp *ocr.Pipeline) {
+				defer wg.Done()
+				for idx := range jobs {
+					ok := processOne(wp, idx, validImages[idx], &outMu)
+					cntMu.Lock()
+					if ok {
+						okCount++
+					} else {
+						errCount++
+					}
+					cntMu.Unlock()
+				}
+			}(workers[w])
+		}
+		wg.Wait()
+	} else {
+		for i, imgPath := range validImages {
+			if processOne(pipe, i, imgPath, nil) {
+				okCount++
+			} else {
+				errCount++
+			}
 		}
 	}
 

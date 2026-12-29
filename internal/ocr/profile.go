@@ -57,6 +57,40 @@ func (op *OCRProfile) Reset() {
 	*op = OCRProfile{}
 }
 
+// Merge adds counters and timings from other into op.
+func (op *OCRProfile) Merge(other *OCRProfile) {
+	if op == nil || other == nil {
+		return
+	}
+	op.Detector.Pages += other.Detector.Pages
+	op.Detector.Tiles += other.Detector.Tiles
+	op.Detector.RawBoxes += other.Detector.RawBoxes
+	op.Detector.AfterBGBoxes += other.Detector.AfterBGBoxes
+	op.Detector.SelectedBoxes += other.Detector.SelectedBoxes
+	op.Detector.ImageLoadMS += other.Detector.ImageLoadMS
+	op.Detector.TilePrepMS += other.Detector.TilePrepMS
+	op.Detector.InferMS += other.Detector.InferMS
+	op.Detector.PeakExtractMS += other.Detector.PeakExtractMS
+	op.Detector.BGFilterMS += other.Detector.BGFilterMS
+	op.Detector.NMSFilterMS += other.Detector.NMSFilterMS
+
+	op.Textline.Calls += other.Textline.Calls
+	op.Textline.InputBoxes += other.Textline.InputBoxes
+	op.Textline.OutputBoxes += other.Textline.OutputBoxes
+	op.Textline.WallMS += other.Textline.WallMS
+
+	op.Transformer.Chunks += other.Transformer.Chunks
+	op.Transformer.EncoderCalls += other.Transformer.EncoderCalls
+	op.Transformer.DecoderCalls += other.Transformer.DecoderCalls
+	op.Transformer.EarlyStopChunks += other.Transformer.EarlyStopChunks
+	op.Transformer.FeaturePrepMS += other.Transformer.FeaturePrepMS
+	op.Transformer.EncoderMS += other.Transformer.EncoderMS
+	op.Transformer.DecoderMS += other.Transformer.DecoderMS
+	op.Transformer.SoftmaxTopKMS += other.Transformer.SoftmaxTopKMS
+	op.Transformer.ReconstructMS += other.Transformer.ReconstructMS
+	op.Transformer.RubyPostMS += other.Transformer.RubyPostMS
+}
+
 // FormatSummary renders a concise stage-level breakdown with per-page and per-tile averages.
 func (op *OCRProfile) FormatSummary() string {
 	if op == nil {

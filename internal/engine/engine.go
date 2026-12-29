@@ -75,9 +75,10 @@ type Pipelines struct {
 	resize     *vk.ComputePipeline
 	pad2d      *vk.ComputePipeline
 	maxPool3x3 *vk.ComputePipeline
-	layerNorm  *vk.ComputePipeline
-	softmax    *vk.ComputePipeline
-	transpose  *vk.ComputePipeline
+	layerNorm    *vk.ComputePipeline
+	softmax      *vk.ComputePipeline
+	softmaxTopK5 *vk.ComputePipeline
+	transpose    *vk.ComputePipeline
 	modI64     *vk.ComputePipeline
 	gatherA0   *vk.ComputePipeline
 	gatherSc   *vk.ComputePipeline
@@ -145,6 +146,15 @@ func NewPipelines(ctx *vk.Context) (*Pipelines, error) {
 	p.named = append(p.named, gemvPipe)
 	p.gemv = gemvPipe
 
+	topKPipe, err := ctx.CreateComputePipeline(spirv.BuildSoftmaxTopK5(), uint32(unsafe.Sizeof(spirv.SoftmaxTopK5PC{})), 32)
+	if err != nil {
+		p.Close()
+		return nil, fmt.Errorf("compile pipeline softmax_topk5: %w", err)
+	}
+	ctx.SetPipelineName(topKPipe, "softmax_topk5")
+	p.named = append(p.named, topKPipe)
+	p.softmaxTopK5 = topKPipe
+
 	if SupportsCoopF16(ctx) {
 		coopSpecs := []struct {
 			dst  **vk.ComputePipeline
@@ -188,7 +198,7 @@ func (p *Pipelines) Close() {
 		p.less, p.where, p.sigmoid, p.silu, p.gelu, p.exp, p.erf,
 		p.gemm, p.gemmCoopF16_64, p.gemmCoopF16_128, p.conv3x3F16_64, p.conv3x3F16_128, p.conv3x3SmallM, p.conv3x3SmallMT16, p.castF16Pad, p.im2col3x3F16, p.rowGemvF16,
 		p.gemv, p.im2col3x3, p.dwConv3x3, p.dwConv3x3Tile16, p.chanAffine, p.reduceMean,
-		p.resize, p.pad2d, p.maxPool3x3, p.layerNorm, p.softmax,
+		p.resize, p.pad2d, p.maxPool3x3, p.layerNorm, p.softmax, p.softmaxTopK5,
 		p.transpose, p.modI64, p.gatherA0, p.gatherSc,
 	} {
 		p.ctx.DestroyComputePipeline(pipe)
@@ -205,24 +215,83 @@ type ioBinding struct {
 	actOffset uint64
 }
 
+// TopK5Result holds zero-copy views of top-5 (index, probability) pairs per row.
+type TopK5Result struct {
+	Idx  []uint32
+	Prob []float32
+}
+
+type aliasInfo struct {
+	root   string
+	relOff uint64
+}
+
+type topKBinding struct {
+	name     string
+	rows     uint32
+	d        uint32
+	srcBuf   *vk.Buffer
+	srcOff   uint64
+	idxOff   uint64
+	probOff  uint64
+}
+
+type sessionPlan struct {
+	g          *onnx.Graph
+	si         *onnx.ShapeInfo
+	wtLocs     map[string]tensorLoc
+	wtF16Locs  map[string]tensorLoc
+	bnScaleLoc map[string]tensorLoc
+	bnBiasLoc  map[string]tensorLoc
+	entries    map[string]*allocEntry
+	aliases    map[string]aliasInfo
+	outOrder   []string
+	inStageSz  uint64
+	outStageSz uint64
+}
+
+func (pl *sessionPlan) resolveRoot(name string) (string, uint64) {
+	rel := uint64(0)
+	cur := name
+	for {
+		a, ok := pl.aliases[cur]
+		if !ok {
+			return cur, rel
+		}
+		rel += a.relOff
+		cur = a.root
+	}
+}
+
 // Session is a compiled, statically planned Vulkan ONNX model with a pre-recorded command buffer.
 type Session struct {
-	ctx         *vk.Context
-	pipes       *Pipelines
-	pool        *vk.CommandPool
-	cb          *vk.CommandBuffer
-	profCB      *vk.CommandBuffer
-	recordBody  func(cb *vk.CommandBuffer, prof *GPUProfiler) error
-	weightBuf   *vk.Buffer
-	actBuf      *vk.Buffer
-	scratchBuf  *vk.Buffer
-	stageInBuf  *vk.Buffer
-	stageOutBuf *vk.Buffer
-	stageInPtr  unsafe.Pointer
-	stageOutPtr unsafe.Pointer
-	inputs      map[string]ioBinding
-	outputs     map[string]ioBinding
-	outOrder    []string
+	ctx          *vk.Context
+	pipes        *Pipelines
+	plan         *sessionPlan
+	queueIdx     uint32
+	ownsWeights  bool
+	pool         *vk.CommandPool
+	cb           *vk.CommandBuffer
+	profCB       *vk.CommandBuffer
+	recordBody   func(cb *vk.CommandBuffer, prof *GPUProfiler) error
+	weightBuf    *vk.Buffer
+	actBuf       *vk.Buffer
+	scratchBuf   *vk.Buffer
+	stageInBuf   *vk.Buffer
+	stageOutBuf  *vk.Buffer
+	stageInPtr   unsafe.Pointer
+	stageOutPtr  unsafe.Pointer
+	inputs       map[string]ioBinding
+	outputs      map[string]ioBinding
+	outOrder     []string
+	topKOutNames []string
+	topKBindings map[string]topKBinding
+	topKDevBuf   *vk.Buffer
+	topKStageBuf *vk.Buffer
+	topKStagePtr unsafe.Pointer
+	topKTotalSz  uint64
+	topKCB       *vk.CommandBuffer
+	topKProfCB   *vk.CommandBuffer
 
 	WeightBytes   uint64
 	ActBytes      uint64
@@ -487,10 +556,6 @@ func LoadSession(ctx *vk.Context, pipes *Pipelines, modelPath string) (*Session,
 	s.WeightBytes = alignUp(uint64(len(wtData)), alignBytes)
 
 	// 2. Plan tensor aliases and lifetimes for activation arena.
-	type aliasInfo struct {
-		root   string
-		relOff uint64
-	}
 	aliases := make(map[string]aliasInfo, len(g.Nodes))
 	resolveRoot := func(name string) (string, uint64) {
 		rel := uint64(0)
@@ -742,18 +807,6 @@ func LoadSession(ctx *vk.Context, pipes *Pipelines, modelPath string) (*Session,
 		s.Close()
 		return nil, fmt.Errorf("create weightBuf: %w", errAlloc)
 	}
-	s.actBuf, errAlloc = ctx.CreateBuffer(s.ActBytes, vk.BufUsageTransferSrc|vk.BufUsageTransferDst|vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0)
-	if errAlloc != nil {
-		s.Close()
-		return nil, fmt.Errorf("create actBuf: %w", errAlloc)
-	}
-	if s.ScratchBytes > 0 {
-		s.scratchBuf, errAlloc = ctx.CreateBuffer(s.ScratchBytes, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0)
-		if errAlloc != nil {
-			s.Close()
-			return nil, fmt.Errorf("create scratchBuf: %w", errAlloc)
-		}
-	}
 
 	s.pool, errAlloc = ctx.CreateCommandPool()
 	if errAlloc != nil {
@@ -796,13 +849,58 @@ func LoadSession(ctx *vk.Context, pipes *Pipelines, modelPath string) (*Session,
 		}
 	}
 
-	// Create persistent host-visible staging buffers for inputs & outputs.
+	// Create persistent per-session execution resources (act/scratch/staging/pool/cb).
+	s.ownsWeights = true
+	s.plan = &sessionPlan{
+		g:          g,
+		si:         si,
+		wtLocs:     wtLocs,
+		wtF16Locs:  wtF16Locs,
+		bnScaleLoc: bnScaleLoc,
+		bnBiasLoc:  bnBiasLoc,
+		entries:    entries,
+		aliases:    aliases,
+	}
+	if err := s.initExecutionResources(0); err != nil {
+		s.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *Session) initExecutionResources(queueIdx uint32) error {
+	ctx := s.ctx
+	pl := s.plan
+	g, si := pl.g, pl.si
+	s.queueIdx = queueIdx
+	s.inputs = make(map[string]ioBinding, len(g.Inputs))
+	s.outputs = make(map[string]ioBinding, len(g.Outputs))
+	s.outOrder = s.outOrder[:0]
+
+	var err error
+	s.actBuf, err = ctx.CreateBuffer(s.ActBytes, vk.BufUsageTransferSrc|vk.BufUsageTransferDst|vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0)
+	if err != nil {
+		return fmt.Errorf("create actBuf: %w", err)
+	}
+	if s.ScratchBytes > 0 {
+		s.scratchBuf, err = ctx.CreateBuffer(s.ScratchBytes, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0)
+		if err != nil {
+			return fmt.Errorf("create scratchBuf: %w", err)
+		}
+	}
+	if s.pool == nil {
+		s.pool, err = ctx.CreateCommandPool()
+		if err != nil {
+			return err
+		}
+	}
+
 	inStageSize := uint64(0)
 	for _, inp := range g.Inputs {
 		vi := si.Values[inp.Name]
 		sz := uint64(numElems(vi.Shape) * dtypeBytes(vi.DataType))
 		off := alignUp(inStageSize, alignBytes)
-		root, rel := resolveRoot(inp.Name)
+		root, rel := pl.resolveRoot(inp.Name)
 		s.inputs[inp.Name] = ioBinding{
 			name:      inp.Name,
 			dtype:     vi.DataType,
@@ -810,7 +908,7 @@ func LoadSession(ctx *vk.Context, pipes *Pipelines, modelPath string) (*Session,
 			byteSize:  sz,
 			stageOff:  off,
 			actBuf:    s.actBuf,
-			actOffset: entries[root].offset + rel,
+			actOffset: pl.entries[root].offset + rel,
 		}
 		inStageSize = off + sz
 	}
@@ -819,13 +917,11 @@ func LoadSession(ctx *vk.Context, pipes *Pipelines, modelPath string) (*Session,
 	}
 	s.stageInBuf, err = ctx.CreateBuffer(alignUp(inStageSize, alignBytes), vk.BufUsageTransferSrc, vk.MemPropHostVisible|vk.MemPropHostCoherent, 0)
 	if err != nil {
-		s.Close()
-		return nil, err
+		return err
 	}
 	s.stageInPtr, err = ctx.MapBuffer(s.stageInBuf)
 	if err != nil {
-		s.Close()
-		return nil, err
+		return err
 	}
 
 	outStageSize := uint64(0)
@@ -833,13 +929,13 @@ func LoadSession(ctx *vk.Context, pipes *Pipelines, modelPath string) (*Session,
 		vi := si.Values[out.Name]
 		sz := uint64(numElems(vi.Shape) * dtypeBytes(vi.DataType))
 		off := alignUp(outStageSize, alignBytes)
-		root, rel := resolveRoot(out.Name)
+		root, rel := pl.resolveRoot(out.Name)
 		actB, actOff := s.actBuf, uint64(0)
-		if wl, isW := wtLocs[root]; isW {
+		if wl, isW := pl.wtLocs[root]; isW {
 			actB = s.weightBuf
 			actOff = wl.offset + rel
 		} else {
-			actOff = entries[root].offset + rel
+			actOff = pl.entries[root].offset + rel
 		}
 		s.outputs[out.Name] = ioBinding{
 			name:      out.Name,
@@ -856,51 +952,38 @@ func LoadSession(ctx *vk.Context, pipes *Pipelines, modelPath string) (*Session,
 	if outStageSize == 0 {
 		outStageSize = alignBytes
 	}
-	// Prefer SysRAM HOST_CACHED memory so CPU readbacks run at DDR speed instead of uncached WC BAR.
-	outStageAlloc := alignUp(outStageSize, alignBytes)
-	s.stageOutBuf, err = ctx.CreateBuffer(outStageAlloc, vk.BufUsageTransferDst,
-		vk.MemPropHostVisible|vk.MemPropHostCoherent|vk.MemPropHostCached, vk.MemPropDeviceLocal)
+	pl.inStageSz = inStageSize
+	pl.outStageSz = outStageSize
+	pl.outOrder = slices.Clone(s.outOrder)
+
+	s.stageOutBuf, err = allocHostCachedStage(ctx, alignUp(outStageSize, alignBytes))
 	if err != nil {
-		s.stageOutBuf, err = ctx.CreateBuffer(outStageAlloc, vk.BufUsageTransferDst,
-			vk.MemPropHostVisible|vk.MemPropHostCoherent|vk.MemPropHostCached, 0)
-	}
-	if err != nil {
-		s.stageOutBuf, err = ctx.CreateBuffer(outStageAlloc, vk.BufUsageTransferDst,
-			vk.MemPropHostVisible|vk.MemPropHostCoherent, 0)
-	}
-	if err != nil {
-		s.Close()
-		return nil, err
+		return err
 	}
 	s.stageOutPtr, err = ctx.MapBuffer(s.stageOutBuf)
 	if err != nil {
-		s.Close()
-		return nil, err
+		return err
 	}
 
 	locOf := func(name string) tensorLoc {
-		if wl, ok := wtLocs[name]; ok {
+		if wl, ok := pl.wtLocs[name]; ok {
 			return tensorLoc{buf: s.weightBuf, offset: wl.offset, bda: s.weightBuf.BDA + wl.offset, size: wl.size, isWt: true}
 		}
-		root, rel := resolveRoot(name)
-		if wl, ok := wtLocs[root]; ok {
+		root, rel := pl.resolveRoot(name)
+		if wl, ok := pl.wtLocs[root]; ok {
 			return tensorLoc{buf: s.weightBuf, offset: wl.offset + rel, bda: s.weightBuf.BDA + wl.offset + rel, size: wl.size - rel, isWt: true}
 		}
-		e := entries[root]
+		e := pl.entries[root]
 		return tensorLoc{buf: s.actBuf, offset: e.offset + rel, bda: s.actBuf.BDA + e.offset + rel, size: e.size - rel}
 	}
 
-	// 4. Pre-record all operations into a single reusable command buffer.
 	s.cb, err = ctx.AllocCommandBuffer(s.pool)
 	if err != nil {
-		s.Close()
-		return nil, err
+		return err
 	}
 	if err := ctx.BeginCmd(s.cb, vk.CmdUsageSimultaneous); err != nil {
-		s.Close()
-		return nil, err
+		return err
 	}
-
 	for _, inp := range g.Inputs {
 		b := s.inputs[inp.Name]
 		ctx.CmdCopyBuffer(s.cb, s.stageInBuf, b.stageOff, b.actBuf, b.actOffset, b.byteSize)
@@ -908,11 +991,10 @@ func LoadSession(ctx *vk.Context, pipes *Pipelines, modelPath string) (*Session,
 	ctx.CmdBarrierAll(s.cb)
 
 	s.recordBody = func(cb *vk.CommandBuffer, prof *GPUProfiler) error {
-		return s.recordNodes(cb, prof, g, si, locOf, wtF16Locs, bnScaleLoc, bnBiasLoc)
+		return s.recordNodes(cb, prof, g, si, locOf, pl.wtF16Locs, pl.bnScaleLoc, pl.bnBiasLoc)
 	}
 	if err := s.recordBody(s.cb, nil); err != nil {
-		s.Close()
-		return nil, err
+		return err
 	}
 
 	ctx.CmdBarrierAll(s.cb)
@@ -922,11 +1004,53 @@ func LoadSession(ctx *vk.Context, pipes *Pipelines, modelPath string) (*Session,
 	}
 	ctx.CmdBarrierAll(s.cb)
 	if err := ctx.EndCmd(s.cb); err != nil {
-		s.Close()
+		return err
+	}
+	return nil
+}
+
+func allocHostCachedStage(ctx *vk.Context, size uint64) (*vk.Buffer, error) {
+	// Prefer SysRAM HOST_CACHED memory so CPU readbacks run at DDR speed instead of uncached WC BAR.
+	buf, err := ctx.CreateBuffer(size, vk.BufUsageTransferDst,
+		vk.MemPropHostVisible|vk.MemPropHostCoherent|vk.MemPropHostCached, vk.MemPropDeviceLocal)
+	if err == nil {
+		return buf, nil
+	}
+	buf, err = ctx.CreateBuffer(size, vk.BufUsageTransferDst,
+		vk.MemPropHostVisible|vk.MemPropHostCoherent|vk.MemPropHostCached, 0)
+	if err == nil {
+		return buf, nil
+	}
+	return ctx.CreateBuffer(size, vk.BufUsageTransferDst,
+		vk.MemPropHostVisible|vk.MemPropHostCoherent, 0)
+}
+
+// Clone creates an independent execution session sharing the parent's read-only weights,
+// compiled pipelines, and graph plan, bound to queueIdx.
+func (s *Session) Clone(queueIdx uint32) (*Session, error) {
+	cl := &Session{
+		ctx:           s.ctx,
+		pipes:         s.pipes,
+		plan:          s.plan,
+		ownsWeights:   false,
+		weightBuf:     s.weightBuf,
+		WeightBytes:   s.WeightBytes,
+		ActBytes:      s.ActBytes,
+		ScratchBytes:  s.ScratchBytes,
+		NodeCount:     s.NodeCount,
+		PrecisionMode: s.PrecisionMode,
+	}
+	if err := cl.initExecutionResources(queueIdx); err != nil {
+		cl.Close()
 		return nil, err
 	}
-
-	return s, nil
+	if len(s.topKOutNames) > 0 {
+		if err := cl.EnableTopK5(s.topKOutNames); err != nil {
+			cl.Close()
+			return nil, err
+		}
+	}
+	return cl, nil
 }
 
 func pad4DAndStrides(in, out []int64) (d [4]uint32, s [4]uint32) {
@@ -1714,7 +1838,7 @@ func (s *Session) Run(inputs map[string]any) (map[string][]float32, error) {
 		}
 	}
 
-	if err := s.ctx.SubmitAndWait(0, s.cb); err != nil {
+	if err := s.ctx.SubmitAndWait(s.queueIdx, s.cb); err != nil {
 		return nil, err
 	}
 
@@ -1736,7 +1860,7 @@ func (s *Session) RunView(inputs map[string]any) (map[string][]float32, error) {
 	if err := s.copyInputs(inputs); err != nil {
 		return nil, err
 	}
-	if err := s.ctx.SubmitAndWait(0, s.cb); err != nil {
+	if err := s.ctx.SubmitAndWait(s.queueIdx, s.cb); err != nil {
 		return nil, err
 	}
 	out := make(map[string][]float32, len(s.outOrder))
@@ -1841,7 +1965,7 @@ func (s *Session) runProfiled(prof *GPUProfiler, scope string, inputs map[string
 	prof.RecordCPU(scope, "RecordCB", float64(time.Since(tRec).Nanoseconds())/1000.0)
 
 	tSub := time.Now()
-	if err := s.ctx.SubmitAndWait(0, s.profCB); err != nil {
+	if err := s.ctx.SubmitAndWait(s.queueIdx, s.profCB); err != nil {
 		return nil, err
 	}
 	prof.RecordCPU(scope, "SubmitWait", float64(time.Since(tSub).Nanoseconds())/1000.0)
@@ -1868,20 +1992,218 @@ func (s *Session) runProfiled(prof *GPUProfiler, scope string, inputs map[string
 	return out, nil
 }
 
+// EnableTopK5 pre-records a fused command buffer that runs the graph followed by GPU
+// SoftmaxTopK5 on the specified output tensors, reading back only the compact top-5 buffers.
+// Standard Run/RunView command buffers remain untouched.
+func (s *Session) EnableTopK5(outNames []string) error {
+	if len(outNames) == 0 {
+		return fmt.Errorf("EnableTopK5: empty outNames")
+	}
+	s.topKBindings = make(map[string]topKBinding, len(outNames))
+	total := uint64(0)
+	for _, name := range outNames {
+		b, ok := s.outputs[name]
+		if !ok {
+			return fmt.Errorf("EnableTopK5: unknown output %q", name)
+		}
+		if len(b.shape) < 1 || b.dtype != onnx.DTypeFloat {
+			return fmt.Errorf("EnableTopK5: unsupported output %q (dtype=%s shape=%v)", name, b.dtype, b.shape)
+		}
+		d := uint32(b.shape[len(b.shape)-1])
+		rows := uint32(b.byteSize/4) / d
+		idxOff := alignUp(total, alignBytes)
+		total = idxOff + uint64(rows*5*4)
+		probOff := alignUp(total, alignBytes)
+		total = probOff + uint64(rows*5*4)
+		s.topKBindings[name] = topKBinding{
+			name:    name,
+			rows:    rows,
+			d:       d,
+			srcBuf:  b.actBuf,
+			srcOff:  b.actOffset,
+			idxOff:  idxOff,
+			probOff: probOff,
+		}
+	}
+	allocSz := alignUp(total, alignBytes)
+	var err error
+	s.topKDevBuf, err = s.ctx.CreateBuffer(allocSz, vk.BufUsageTransferSrc|vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0)
+	if err != nil {
+		return fmt.Errorf("EnableTopK5 create dev buf: %w", err)
+	}
+	s.topKStageBuf, err = allocHostCachedStage(s.ctx, allocSz)
+	if err != nil {
+		return fmt.Errorf("EnableTopK5 create stage buf: %w", err)
+	}
+	s.topKStagePtr, err = s.ctx.MapBuffer(s.topKStageBuf)
+	if err != nil {
+		return err
+	}
+	s.topKTotalSz = total
+	s.topKOutNames = slices.Clone(outNames)
+
+	s.topKCB, err = s.ctx.AllocCommandBuffer(s.pool)
+	if err != nil {
+		return err
+	}
+	if err := s.ctx.BeginCmd(s.topKCB, vk.CmdUsageSimultaneous); err != nil {
+		return err
+	}
+	for _, inp := range s.plan.g.Inputs {
+		b := s.inputs[inp.Name]
+		s.ctx.CmdCopyBuffer(s.topKCB, s.stageInBuf, b.stageOff, b.actBuf, b.actOffset, b.byteSize)
+	}
+	s.ctx.CmdBarrierAll(s.topKCB)
+	if err := s.recordBody(s.topKCB, nil); err != nil {
+		return err
+	}
+	s.ctx.CmdBarrierCompute(s.topKCB)
+	for _, name := range s.topKOutNames {
+		kb := s.topKBindings[name]
+		pc := spirv.SoftmaxTopK5PC{
+			AddrIn:      kb.srcBuf.BDA + kb.srcOff,
+			AddrOutIdx:  s.topKDevBuf.BDA + kb.idxOff,
+			AddrOutProb: s.topKDevBuf.BDA + kb.probOff,
+			Rows:        kb.rows,
+			D:           kb.d,
+		}
+		s.ctx.CmdBindDispatch(s.topKCB, s.pipes.softmaxTopK5, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), kb.rows, 1, 1)
+	}
+	s.ctx.CmdBarrierAll(s.topKCB)
+	s.ctx.CmdCopyBuffer(s.topKCB, s.topKDevBuf, 0, s.topKStageBuf, 0, total)
+	s.ctx.CmdBarrierAll(s.topKCB)
+	return s.ctx.EndCmd(s.topKCB)
+}
+
+func (s *Session) topKViews() map[string]TopK5Result {
+	out := make(map[string]TopK5Result, len(s.topKOutNames))
+	for _, name := range s.topKOutNames {
+		kb := s.topKBindings[name]
+		n := int(kb.rows * 5)
+		out[name] = TopK5Result{
+			Idx:  unsafe.Slice((*uint32)(unsafe.Add(s.topKStagePtr, kb.idxOff)), n),
+			Prob: unsafe.Slice((*float32)(unsafe.Add(s.topKStagePtr, kb.probOff)), n),
+		}
+	}
+	return out
+}
+
+// RunTopK5View executes the pre-recorded graph + GPU SoftmaxTopK5 command buffer
+// and returns zero-copy slices backed by topKStageBuf.
+func (s *Session) RunTopK5View(inputs map[string]any) (map[string]TopK5Result, error) {
+	if s.topKCB == nil {
+		return nil, fmt.Errorf("EnableTopK5 has not been called on this session")
+	}
+	if err := s.copyInputs(inputs); err != nil {
+		return nil, err
+	}
+	if err := s.ctx.SubmitAndWait(s.queueIdx, s.topKCB); err != nil {
+		return nil, err
+	}
+	return s.topKViews(), nil
+}
+
+// RunTopK5ViewProfiled is the GPU-profiled variant of RunTopK5View.
+func (s *Session) RunTopK5ViewProfiled(prof *GPUProfiler, scope string, inputs map[string]any) (map[string]TopK5Result, error) {
+	if prof == nil {
+		return s.RunTopK5View(inputs)
+	}
+	if s.topKCB == nil {
+		return nil, fmt.Errorf("EnableTopK5 has not been called on this session")
+	}
+	if s.topKProfCB == nil {
+		var err error
+		s.topKProfCB, err = s.ctx.AllocCommandBuffer(s.pool)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	tCopyIn := time.Now()
+	if err := s.copyInputs(inputs); err != nil {
+		return nil, err
+	}
+	prof.RecordCPU(scope, "CopyIn", float64(time.Since(tCopyIn).Nanoseconds())/1000.0)
+
+	prevHook := s.ctx.Hook
+	s.ctx.Hook = prof
+	defer func() { s.ctx.Hook = prevHook }()
+
+	tRec := time.Now()
+	if err := s.ctx.BeginCmd(s.topKProfCB, vk.CmdUsageOneTime); err != nil {
+		return nil, err
+	}
+	prof.BeginCB(s.topKProfCB, scope)
+
+	for _, b := range s.inputs {
+		prof.SetDetail(fmt.Sprintf("copyIn[%s]", b.name), 0, b.byteSize*2)
+		s.ctx.CmdCopyBuffer(s.topKProfCB, s.stageInBuf, b.stageOff, b.actBuf, b.actOffset, b.byteSize)
+	}
+	s.ctx.CmdBarrierAll(s.topKProfCB)
+	if err := s.recordBody(s.topKProfCB, prof); err != nil {
+		prof.EndCB(s.topKProfCB)
+		_ = s.ctx.EndCmd(s.topKProfCB)
+		return nil, err
+	}
+	s.ctx.CmdBarrierCompute(s.topKProfCB)
+	for _, name := range s.topKOutNames {
+		kb := s.topKBindings[name]
+		prof.SetDetail(fmt.Sprintf("topk5[R=%d,D=%d]", kb.rows, kb.d), 0, uint64(kb.rows*kb.d*4+kb.rows*5*8))
+		pc := spirv.SoftmaxTopK5PC{
+			AddrIn:      kb.srcBuf.BDA + kb.srcOff,
+			AddrOutIdx:  s.topKDevBuf.BDA + kb.idxOff,
+			AddrOutProb: s.topKDevBuf.BDA + kb.probOff,
+			Rows:        kb.rows,
+			D:           kb.d,
+		}
+		s.ctx.CmdBindDispatch(s.topKProfCB, s.pipes.softmaxTopK5, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), kb.rows, 1, 1)
+	}
+	s.ctx.CmdBarrierAll(s.topKProfCB)
+	prof.SetDetail("copyOut[topk5]", 0, s.topKTotalSz*2)
+	s.ctx.CmdCopyBuffer(s.topKProfCB, s.topKDevBuf, 0, s.topKStageBuf, 0, s.topKTotalSz)
+	s.ctx.CmdBarrierAll(s.topKProfCB)
+	prof.EndCB(s.topKProfCB)
+	if err := s.ctx.EndCmd(s.topKProfCB); err != nil {
+		return nil, err
+	}
+	prof.RecordCPU(scope, "RecordCB", float64(time.Since(tRec).Nanoseconds())/1000.0)
+
+	tSub := time.Now()
+	if err := s.ctx.SubmitAndWait(s.queueIdx, s.topKProfCB); err != nil {
+		return nil, err
+	}
+	prof.RecordCPU(scope, "SubmitWait", float64(time.Since(tSub).Nanoseconds())/1000.0)
+
+	if err := prof.Flush(); err != nil {
+		return nil, err
+	}
+	return s.topKViews(), nil
+}
+
 // Close releases all Vulkan buffers and command pools owned by the session.
 func (s *Session) Close() {
 	if s == nil {
 		return
 	}
 	if s.ctx != nil {
-		_ = s.ctx.DeviceWaitIdle()
+		if s.ownsWeights {
+			_ = s.ctx.DeviceWaitIdle()
+		} else {
+			_ = s.ctx.QueueWaitIdle(s.queueIdx)
+		}
+		s.ctx.DestroyBuffer(s.topKStageBuf)
+		s.ctx.DestroyBuffer(s.topKDevBuf)
 		s.ctx.DestroyBuffer(s.stageOutBuf)
 		s.ctx.DestroyBuffer(s.stageInBuf)
 		s.ctx.DestroyBuffer(s.scratchBuf)
 		s.ctx.DestroyBuffer(s.actBuf)
-		s.ctx.DestroyBuffer(s.weightBuf)
+		if s.ownsWeights {
+			s.ctx.DestroyBuffer(s.weightBuf)
+		}
 		s.ctx.DestroyCommandPool(s.pool)
 	}
+	s.topKStageBuf = nil
+	s.topKDevBuf = nil
 	s.stageOutBuf = nil
 	s.stageInBuf = nil
 	s.scratchBuf = nil
