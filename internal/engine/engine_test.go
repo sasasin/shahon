@@ -553,3 +553,128 @@ func TestBatchedTransformerMatchesB1GPU(t *testing.T) {
 		t.Fatalf("batched decoder mismatch: top1_agree=%.4f%% max_top1_prob_diff=%.6g", agree*100, maxProbDiff)
 	}
 }
+
+func TestDetectorCompactMatchesRunViewGPU(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping GPU detector compact test in -short mode")
+	}
+	ctx, err := vk.NewContext()
+	if err != nil {
+		t.Fatalf("vk.NewContext: %v", err)
+	}
+	defer ctx.Close()
+	pipes, err := NewPipelines(ctx)
+	if err != nil {
+		t.Fatalf("NewPipelines: %v", err)
+	}
+	defer pipes.Close()
+
+	det, err := LoadSession(ctx, pipes, filepath.Join(modelDir(), "TextDetector.onnx"))
+	if err != nil {
+		t.Fatalf("LoadSession det: %v", err)
+	}
+	defer det.Close()
+	if err := det.EnableDetectorCompact(1024); err != nil {
+		t.Fatalf("EnableDetectorCompact: %v", err)
+	}
+
+	const tile = 768
+	const plane = tile * tile
+	const mapPlane = 192 * 192
+	bgr := make([]byte, plane*3)
+	imgF32 := make([]float32, plane*3)
+	for y := 0; y < tile; y++ {
+		for x := 0; x < tile; x++ {
+			pix := y*tile + x
+			// White background with dark synthetic grid strokes so detector produces peaks.
+			b, g, r := byte(250), byte(248), byte(245)
+			if (x%48 >= 8 && x%48 < 18) && (y%48 >= 8 && y%48 < 26) {
+				b, g, r = 20, 20, 25
+			}
+			bgr[pix*3] = b
+			bgr[pix*3+1] = g
+			bgr[pix*3+2] = r
+			imgF32[pix] = float32(b) / 255.0
+			imgF32[plane+pix] = float32(g) / 255.0
+			imgF32[2*plane+pix] = float32(r) / 255.0
+		}
+	}
+
+	raw, err := det.RunView(map[string]any{"image": imgF32})
+	if err != nil {
+		t.Fatalf("RunView: %v", err)
+	}
+	rawHM := make([]float32, len(raw["heatmap"]))
+	copy(rawHM, raw["heatmap"])
+	rawFeat := make([]float32, len(raw["feature"]))
+	copy(rawFeat, raw["feature"])
+
+	// Choose cutOff = 0.35 when the synthetic grid triggers enough peaks, otherwise pick a threshold
+	// from finite NMS local-max logits so the GPU peak gather path is always verified on real features.
+	cutOff := float32(0.35)
+	above35 := 0
+	var maxFinite float64 = -1e9
+	for j := 0; j < mapPlane; j++ {
+		lg := float64(rawHM[mapPlane+j])
+		if math.IsInf(lg, 0) || math.IsNaN(lg) {
+			continue
+		}
+		if lg > maxFinite {
+			maxFinite = lg
+		}
+		if 1.0/(1.0+math.Exp(-lg)) > 0.35 {
+			above35++
+		}
+	}
+	if above35 == 0 {
+		cutOff = float32(1.0 / (1.0 + math.Exp(-maxFinite))) * 0.5
+		if cutOff < 1e-4 {
+			cutOff = 1e-4
+		}
+	}
+	comp, err := det.RunDetectorCompactView(bgr, cutOff)
+	if err != nil {
+		t.Fatalf("RunDetectorCompactView: %v", err)
+	}
+	if len(comp.Heatmap) != len(rawHM) {
+		t.Fatalf("heatmap len=%d want=%d", len(comp.Heatmap), len(rawHM))
+	}
+	for i := range rawHM {
+		if math.Float32bits(comp.Heatmap[i]) != math.Float32bits(rawHM[i]) {
+			t.Fatalf("heatmap bit mismatch at %d: got=%g want=%g", i, comp.Heatmap[i], rawHM[i])
+		}
+	}
+	if comp.TotalPeaks == 0 {
+		t.Fatalf("expected synthetic image to produce >0 peaks")
+	}
+	if comp.TotalPeaks > uint32(len(comp.PeakIdx)) {
+		t.Fatalf("unexpected overflow in synthetic test: total=%d stored=%d", comp.TotalPeaks, len(comp.PeakIdx))
+	}
+	// Verify every pixel with sigmoid(logit) > cutOff is present and features match bit-for-bit.
+	slotByIdx := make(map[int]int, len(comp.PeakIdx))
+	for s, j := range comp.PeakIdx {
+		if s > 0 && j <= comp.PeakIdx[s-1] {
+			t.Fatalf("PeakIdx not strictly ascending at %d: %d <= %d", s, j, comp.PeakIdx[s-1])
+		}
+		slotByIdx[int(j)] = s
+	}
+	checked := 0
+	for j := 0; j < mapPlane; j++ {
+		pk := float32(1.0 / (1.0 + math.Exp(-float64(rawHM[mapPlane+j]))))
+		if pk > cutOff {
+			s, ok := slotByIdx[j]
+			if !ok {
+				t.Fatalf("missing peak pixel j=%d (score=%g > %g)", j, pk, cutOff)
+			}
+			for c := 0; c < 100; c++ {
+				got := comp.PeakFeat[s*100+c]
+				want := rawFeat[c*mapPlane+j]
+				if math.Float32bits(got) != math.Float32bits(want) {
+					t.Fatalf("feat mismatch j=%d c=%d: got=%g want=%g", j, c, got, want)
+				}
+			}
+			checked++
+		}
+	}
+	t.Logf("[DET_COMPACT] heatmap=BIT_EXACT total_peaks=%d checked_above_cutoff=%d", comp.TotalPeaks, checked)
+}

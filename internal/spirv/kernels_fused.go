@@ -211,3 +211,162 @@ func BuildSoftmaxTopK5() []uint32 {
 	}
 	return kb.EndMain()
 }
+
+// UnpackBGRU8PC is the push-constant layout for BuildUnpackBGRU8ToCHWF32 (32 bytes).
+type UnpackBGRU8PC struct {
+	AddrSrcU8  uint64 // packed uint8 HWC BGR bytes (size >= NumPix*3, padded to 4B)
+	AddrDstF32 uint64 // [3, NumPix] float32 CHW
+	AddrLUT    uint64 // [256] float32 exact b/255.0 lookup table
+	NumPix     uint32
+	Pad0       uint32
+}
+
+// BuildUnpackBGRU8ToCHWF32 unpacks HWC uint8 BGR pixels into normalized CHW float32 planes
+// using an LDS-cached 256-entry IEEE-754 LUT so outputs match CPU u8NormLUT bit-for-bit
+// (Vulkan allows 2.5 ULP error on OpFDiv).
+// Dispatch: gx = (NumPix+255)/256, gy = 1, gz = 1, local_size_x = 256.
+func BuildUnpackBGRU8ToCHWF32() []uint32 {
+	types := []uint32{PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU32, PCTypeU32}
+	offsets := []uint32{0, 8, 16, 24, 28}
+	kb := NewKernelBuilder(256, types, offsets, false)
+	smemLUT, ptrLUT := kb.DeclareWorkgroupF32(256)
+	kb.BeginMain(256)
+
+	srcBuf := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(0, kb.TU64))
+	dstBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(1, kb.TU64))
+	lutBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(2, kb.TU64))
+	numPix := kb.LoadPC(3, kb.TU32)
+	c255u := kb.M.ConstantU32(kb.TU32, 255)
+
+	lid := kb.LocalIdx()
+	kb.StoreSharedF32(smemLUT, ptrLUT, lid, kb.LoadF32(lutBuf, lid))
+	kb.WorkgroupBarrier()
+
+	loadByte := func(byteOff uint32) uint32 {
+		w := kb.LoadU32(srcBuf, kb.Shr(byteOff, kb.C2))
+		shift := kb.Shl(kb.BitAnd(byteOff, kb.C3), kb.C3)
+		return kb.BitAnd(kb.Shr(w, shift), c255u)
+	}
+
+	pix := kb.GIdX()
+	kb.If(kb.ULt(pix, numPix), func() {
+		b0 := kb.IMul(pix, kb.C3)
+		vb := kb.LoadSharedF32(smemLUT, ptrLUT, loadByte(b0))
+		vg := kb.LoadSharedF32(smemLUT, ptrLUT, loadByte(kb.IAdd(b0, kb.C1)))
+		vr := kb.LoadSharedF32(smemLUT, ptrLUT, loadByte(kb.IAdd(b0, kb.C2)))
+		kb.StoreF32(dstBuf, pix, vb)
+		kb.StoreF32(dstBuf, kb.IAdd(numPix, pix), vg)
+		kb.StoreF32(dstBuf, kb.IAdd(kb.Shl(numPix, kb.C1), pix), vr)
+	})
+	return kb.EndMain()
+}
+
+// PackDetPeaksPC is the push-constant layout for BuildPackDetectorPeaks (64 bytes).
+type PackDetPeaksPC struct {
+	AddrHeatmap uint64 // [10, MapPlane] float32 (peak channel is ch=1)
+	AddrFeature uint64 // [FeatDim, MapPlane] float32
+	AddrCutOff  uint64 // [1] float32 threshold
+	AddrOutMeta uint64 // [2] uint32: [0]=totalCount, [1]=storedCount
+	AddrOutIdx  uint64 // [MaxPeaks] uint32 ascending pixel indices j
+	AddrOutFeat uint64 // [MaxPeaks, FeatDim] float32 contiguous per peak
+	MapPlane    uint32
+	FeatDim     uint32
+	MaxPeaks    uint32 // <= 1024
+	Pad0        uint32
+}
+
+// BuildPackDetectorPeaks compacts TextDetector peak pixel indices (with a conservative 1e-4
+// margin below cutOff so CPU performs exact float64 thresholding) in ascending index order
+// and gathers their feature vectors contiguously on the GPU.
+// Dispatch: gx = 1, gy = 1, gz = 1, local_size_x = 256, reqSubgroupSize = 32.
+func BuildPackDetectorPeaks() []uint32 {
+	types := []uint32{
+		PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64,
+		PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32,
+	}
+	offsets := []uint32{0, 8, 16, 24, 32, 40, 48, 52, 56, 60}
+	kb := NewKernelBuilder(256, types, offsets, true)
+	smemSub, ptrSub := kb.DeclareWorkgroupU32(8)
+	smemIdx, ptrIdx := kb.DeclareWorkgroupU32(1024)
+	kb.BeginMain(256)
+
+	hmBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(0, kb.TU64))
+	featBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(1, kb.TU64))
+	cutBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(2, kb.TU64))
+	metaBuf := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(3, kb.TU64))
+	outIdxBuf := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(4, kb.TU64))
+	outFeatBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(5, kb.TU64))
+	mapPlane := kb.LoadPC(6, kb.TU32)
+	featDim := kb.LoadPC(7, kb.TU32)
+	maxPeaksRaw := kb.LoadPC(8, kb.TU32)
+
+	c256 := kb.M.ConstantU32(kb.TU32, 256)
+	c1024 := kb.M.ConstantU32(kb.TU32, 1024)
+	cLo := kb.M.ConstantF32(kb.TF32, -80.0)
+	cHi := kb.M.ConstantF32(kb.TF32, 80.0)
+	cMargin := kb.M.ConstantF32(kb.TF32, 1e-4)
+
+	maxPeaks := kb.UMin(maxPeaksRaw, c1024)
+	cutOff := kb.FSub(kb.LoadF32(cutBuf, kb.C0), cMargin)
+
+	lid := kb.LocalIdx()
+	lane := kb.SubLane()
+	subID := kb.Shr(lid, kb.C5)
+
+	totalCount := kb.DeclareLocal(kb.TU32)
+	kb.StoreLocal(totalCount, kb.C0)
+
+	// Pass 1: scan peak channel in ascending order with subgroup+workgroup prefix sum.
+	kb.ForU32(kb.C0, mapPlane, c256, func(base uint32) {
+		j := kb.IAdd(base, lid)
+		inRange := kb.ULt(j, mapPlane)
+		isPeakV := kb.DeclareLocal(kb.TU32)
+		kb.StoreLocal(isPeakV, kb.C0)
+		kb.If(inRange, func() {
+			logit := kb.LoadF32(hmBuf, kb.IAdd(mapPlane, j))
+			xc := kb.FClamp(logit, cLo, cHi)
+			pk := kb.FDiv(kb.CF1, kb.FAdd(kb.CF1, kb.Exp(kb.FNeg(xc))))
+			kb.StoreLocal(isPeakV, kb.Select(kb.TU32, kb.FGt(pk, cutOff), kb.C1, kb.C0))
+		})
+		flag := kb.LoadLocal(kb.TU32, isPeakV)
+		subExcl := kb.SubgroupExclusiveAddU32(flag)
+		subSum := kb.SubgroupUAdd(flag)
+		kb.If(kb.IEq(lane, kb.C0), func() {
+			kb.StoreSharedU32(smemSub, ptrSub, subID, subSum)
+		})
+		kb.WorkgroupBarrier()
+
+		chunkTotal := kb.C0
+		chunkPrefix := kb.C0
+		for k := uint32(0); k < 8; k++ {
+			ck := kb.M.ConstantU32(kb.TU32, k)
+			v := kb.LoadSharedU32(smemSub, ptrSub, ck)
+			chunkTotal = kb.IAdd(chunkTotal, v)
+			chunkPrefix = kb.IAdd(chunkPrefix, kb.Select(kb.TU32, kb.ULt(ck, subID), v, kb.C0))
+		}
+		curTotal := kb.LoadLocal(kb.TU32, totalCount)
+		slot := kb.IAdd(curTotal, kb.IAdd(chunkPrefix, subExcl))
+		kb.If(kb.LogAnd(kb.INe(flag, kb.C0), kb.ULt(slot, maxPeaks)), func() {
+			kb.StoreSharedU32(smemIdx, ptrIdx, slot, j)
+			kb.StoreU32(outIdxBuf, slot, j)
+		})
+		kb.StoreLocal(totalCount, kb.IAdd(curTotal, chunkTotal))
+		kb.WorkgroupBarrier()
+	})
+
+	// Pass 2: gather feature vectors contiguously into [stored, FeatDim].
+	finalTotal := kb.LoadLocal(kb.TU32, totalCount)
+	stored := kb.UMin(finalTotal, maxPeaks)
+	totalFeat := kb.IMul(stored, featDim)
+	kb.ForU32(lid, totalFeat, c256, func(t uint32) {
+		p := kb.UDiv(t, featDim)
+		c := kb.UMod(t, featDim)
+		j := kb.LoadSharedU32(smemIdx, ptrIdx, p)
+		kb.StoreF32(outFeatBuf, t, kb.LoadF32(featBuf, kb.IAdd(kb.IMul(c, mapPlane), j)))
+	})
+	kb.If(kb.IEq(lid, kb.C0), func() {
+		kb.StoreU32(metaBuf, kb.C0, finalTotal)
+		kb.StoreU32(metaBuf, kb.C1, stored)
+	})
+	return kb.EndMain()
+}

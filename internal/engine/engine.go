@@ -78,6 +78,8 @@ type Pipelines struct {
 	layerNorm    *vk.ComputePipeline
 	softmax      *vk.ComputePipeline
 	softmaxTopK5 *vk.ComputePipeline
+	unpackBGRU8  *vk.ComputePipeline
+	packDetPeaks *vk.ComputePipeline
 	transpose    *vk.ComputePipeline
 	modI64     *vk.ComputePipeline
 	gatherA0   *vk.ComputePipeline
@@ -155,6 +157,24 @@ func NewPipelines(ctx *vk.Context) (*Pipelines, error) {
 	p.named = append(p.named, topKPipe)
 	p.softmaxTopK5 = topKPipe
 
+	unpackPipe, err := ctx.CreateComputePipeline(spirv.BuildUnpackBGRU8ToCHWF32(), uint32(unsafe.Sizeof(spirv.UnpackBGRU8PC{})), 0)
+	if err != nil {
+		p.Close()
+		return nil, fmt.Errorf("compile pipeline unpack_bgr_u8: %w", err)
+	}
+	ctx.SetPipelineName(unpackPipe, "unpack_bgr_u8")
+	p.named = append(p.named, unpackPipe)
+	p.unpackBGRU8 = unpackPipe
+
+	packPeaksPipe, err := ctx.CreateComputePipeline(spirv.BuildPackDetectorPeaks(), uint32(unsafe.Sizeof(spirv.PackDetPeaksPC{})), 32)
+	if err != nil {
+		p.Close()
+		return nil, fmt.Errorf("compile pipeline pack_det_peaks: %w", err)
+	}
+	ctx.SetPipelineName(packPeaksPipe, "pack_det_peaks")
+	p.named = append(p.named, packPeaksPipe)
+	p.packDetPeaks = packPeaksPipe
+
 	if SupportsCoopF16(ctx) {
 		coopSpecs := []struct {
 			dst  **vk.ComputePipeline
@@ -199,6 +219,7 @@ func (p *Pipelines) Close() {
 		p.gemm, p.gemmCoopF16_64, p.gemmCoopF16_128, p.conv3x3F16_64, p.conv3x3F16_128, p.conv3x3SmallM, p.conv3x3SmallMT16, p.castF16Pad, p.im2col3x3F16, p.rowGemvF16,
 		p.gemv, p.im2col3x3, p.dwConv3x3, p.dwConv3x3Tile16, p.chanAffine, p.reduceMean,
 		p.resize, p.pad2d, p.maxPool3x3, p.layerNorm, p.softmax, p.softmaxTopK5,
+		p.unpackBGRU8, p.packDetPeaks,
 		p.transpose, p.modI64, p.gatherA0, p.gatherSc,
 	} {
 		p.ctx.DestroyComputePipeline(pipe)
@@ -219,6 +240,14 @@ type ioBinding struct {
 type TopK5Result struct {
 	Idx  []uint32
 	Prob []float32
+}
+
+// DetectorCompactResult holds zero-copy views from compact GPU TextDetector execution.
+type DetectorCompactResult struct {
+	Heatmap    []float32 // [10 * 192 * 192]
+	TotalPeaks uint32
+	PeakIdx    []uint32  // ascending pixel indices [0..StoredPeaks-1]
+	PeakFeat   []float32 // [StoredPeaks * 100] contiguous per peak
 }
 
 type aliasInfo struct {
@@ -292,6 +321,30 @@ type Session struct {
 	topKTotalSz  uint64
 	topKCB       *vk.CommandBuffer
 	topKProfCB   *vk.CommandBuffer
+
+	detCompactMaxPeaks uint32
+	detNumPix          uint32
+	detMapPlane        uint32
+	detFeatDim         uint32
+	detRawBGRBytes     uint64
+	detCutOffOff       uint64
+	detLUTOff          uint64
+	detInCopySz        uint64
+	detHMBytes         uint64
+	detHMStageOff      uint64
+	detPeakStageOff    uint64
+	detMetaOff         uint64
+	detIdxOff          uint64
+	detFeatOff         uint64
+	detPeakTotalSz     uint64
+	detInDevBuf        *vk.Buffer
+	detInStageBuf      *vk.Buffer
+	detInStagePtr      unsafe.Pointer
+	detPeakDevBuf      *vk.Buffer
+	detOutStageBuf     *vk.Buffer
+	detOutStagePtr     unsafe.Pointer
+	detCompactCB       *vk.CommandBuffer
+	detCompactProfCB   *vk.CommandBuffer
 
 	WeightBytes   uint64
 	ActBytes      uint64
@@ -1064,6 +1117,12 @@ func (s *Session) Clone(queueIdx uint32) (*Session, error) {
 	}
 	if len(s.topKOutNames) > 0 {
 		if err := cl.EnableTopK5(s.topKOutNames); err != nil {
+			cl.Close()
+			return nil, err
+		}
+	}
+	if s.detCompactMaxPeaks > 0 {
+		if err := cl.EnableDetectorCompact(s.detCompactMaxPeaks); err != nil {
 			cl.Close()
 			return nil, err
 		}
@@ -2206,6 +2265,297 @@ func (s *Session) RunTopK5ViewProfiled(prof *GPUProfiler, scope string, inputs m
 	return s.topKViews(), nil
 }
 
+// EnableDetectorCompact pre-records a compact TextDetector command buffer that uploads
+// raw uint8 BGR pixels (1.77 MB instead of 7.08 MB FP32), unpacks them on the GPU, runs
+// TextDetector, compacts peak indices and feature vectors on the GPU, and reads back only
+// heatmap + compact peaks (~1.89 MB instead of 16.22 MB).
+func (s *Session) EnableDetectorCompact(maxPeaks uint32) error {
+	if maxPeaks == 0 || maxPeaks > 1024 {
+		return fmt.Errorf("EnableDetectorCompact: maxPeaks=%d out of range [1, 1024]", maxPeaks)
+	}
+	imgB, ok := s.inputs["image"]
+	if !ok {
+		return fmt.Errorf("EnableDetectorCompact: missing input %q", "image")
+	}
+	hmB, ok := s.outputs["heatmap"]
+	if !ok {
+		return fmt.Errorf("EnableDetectorCompact: missing output %q", "heatmap")
+	}
+	featB, ok := s.outputs["feature"]
+	if !ok {
+		return fmt.Errorf("EnableDetectorCompact: missing output %q", "feature")
+	}
+	if len(imgB.shape) != 4 || imgB.shape[0] != 1 || imgB.shape[1] != 3 {
+		return fmt.Errorf("EnableDetectorCompact: unsupported image shape %v", imgB.shape)
+	}
+	if len(hmB.shape) != 4 || hmB.shape[0] != 1 || hmB.shape[1] != 10 {
+		return fmt.Errorf("EnableDetectorCompact: unsupported heatmap shape %v", hmB.shape)
+	}
+	if len(featB.shape) != 4 || featB.shape[0] != 1 {
+		return fmt.Errorf("EnableDetectorCompact: unsupported feature shape %v", featB.shape)
+	}
+	numPix := uint32(imgB.shape[2] * imgB.shape[3])
+	mapPlane := uint32(hmB.shape[2] * hmB.shape[3])
+	featDim := uint32(featB.shape[1])
+	if uint32(featB.shape[2]*featB.shape[3]) != mapPlane {
+		return fmt.Errorf("EnableDetectorCompact: heatmap/feature spatial mismatch")
+	}
+
+	rawBGRBytes := uint64(numPix) * 3
+	cutOffOff := alignUp(rawBGRBytes, 4)
+	inCopySz := cutOffOff + 4
+	lutOff := alignUp(inCopySz, alignBytes)
+	inAllocSz := alignUp(lutOff+256*4, alignBytes)
+
+	metaOff := uint64(0)
+	idxOff := alignUp(8, alignBytes)
+	featOff := alignUp(idxOff+uint64(maxPeaks)*4, alignBytes)
+	peakTotalSz := featOff + uint64(maxPeaks)*uint64(featDim)*4
+
+	hmStageOff := uint64(0)
+	peakStageOff := alignUp(hmB.byteSize, alignBytes)
+	outAllocSz := alignUp(peakStageOff+peakTotalSz, alignBytes)
+
+	var err error
+	s.detInDevBuf, err = s.ctx.CreateBuffer(inAllocSz, vk.BufUsageTransferDst|vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0)
+	if err != nil {
+		return fmt.Errorf("EnableDetectorCompact create in dev buf: %w", err)
+	}
+	s.detInStageBuf, err = s.ctx.CreateBuffer(inAllocSz, vk.BufUsageTransferSrc, vk.MemPropHostVisible|vk.MemPropHostCoherent, 0)
+	if err != nil {
+		return fmt.Errorf("EnableDetectorCompact create in stage buf: %w", err)
+	}
+	s.detInStagePtr, err = s.ctx.MapBuffer(s.detInStageBuf)
+	if err != nil {
+		return err
+	}
+	// Upload the 256-entry exact float32(i)/255.0 LUT once into detInDevBuf+lutOff.
+	lutSlice := unsafe.Slice((*float32)(unsafe.Add(s.detInStagePtr, lutOff)), 256)
+	for i := 0; i < 256; i++ {
+		lutSlice[i] = float32(i) / 255.0
+	}
+	{
+		upCB, err := s.ctx.AllocCommandBuffer(s.pool)
+		if err != nil {
+			return err
+		}
+		if err := s.ctx.BeginCmd(upCB, vk.CmdUsageOneTime); err != nil {
+			return err
+		}
+		s.ctx.CmdCopyBuffer(upCB, s.detInStageBuf, lutOff, s.detInDevBuf, lutOff, 256*4)
+		s.ctx.CmdBarrierAll(upCB)
+		if err := s.ctx.EndCmd(upCB); err != nil {
+			return err
+		}
+		if err := s.ctx.SubmitAndWait(s.queueIdx, upCB); err != nil {
+			return fmt.Errorf("EnableDetectorCompact upload LUT: %w", err)
+		}
+	}
+	s.detPeakDevBuf, err = s.ctx.CreateBuffer(alignUp(peakTotalSz, alignBytes), vk.BufUsageTransferSrc|vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0)
+	if err != nil {
+		return fmt.Errorf("EnableDetectorCompact create peak dev buf: %w", err)
+	}
+	s.detOutStageBuf, err = allocHostCachedStage(s.ctx, outAllocSz)
+	if err != nil {
+		return fmt.Errorf("EnableDetectorCompact create out stage buf: %w", err)
+	}
+	s.detOutStagePtr, err = s.ctx.MapBuffer(s.detOutStageBuf)
+	if err != nil {
+		return err
+	}
+
+	s.detCompactMaxPeaks = maxPeaks
+	s.detNumPix = numPix
+	s.detMapPlane = mapPlane
+	s.detFeatDim = featDim
+	s.detRawBGRBytes = rawBGRBytes
+	s.detCutOffOff = cutOffOff
+	s.detLUTOff = lutOff
+	s.detInCopySz = inCopySz
+	s.detHMBytes = hmB.byteSize
+	s.detHMStageOff = hmStageOff
+	s.detPeakStageOff = peakStageOff
+	s.detMetaOff = metaOff
+	s.detIdxOff = idxOff
+	s.detFeatOff = featOff
+	s.detPeakTotalSz = peakTotalSz
+
+	s.detCompactCB, err = s.ctx.AllocCommandBuffer(s.pool)
+	if err != nil {
+		return err
+	}
+	if err := s.ctx.BeginCmd(s.detCompactCB, vk.CmdUsageSimultaneous); err != nil {
+		return err
+	}
+	s.ctx.CmdCopyBuffer(s.detCompactCB, s.detInStageBuf, 0, s.detInDevBuf, 0, s.detInCopySz)
+	s.ctx.CmdBarrierAll(s.detCompactCB)
+
+	upc := spirv.UnpackBGRU8PC{
+		AddrSrcU8:  s.detInDevBuf.BDA,
+		AddrDstF32: imgB.actBuf.BDA + imgB.actOffset,
+		AddrLUT:    s.detInDevBuf.BDA + s.detLUTOff,
+		NumPix:     s.detNumPix,
+	}
+	s.ctx.CmdBindDispatch(s.detCompactCB, s.pipes.unpackBGRU8, unsafe.Pointer(&upc), uint32(unsafe.Sizeof(upc)), (s.detNumPix+255)/256, 1, 1)
+	s.ctx.CmdBarrierCompute(s.detCompactCB)
+
+	if err := s.recordBody(s.detCompactCB, nil); err != nil {
+		return err
+	}
+	s.ctx.CmdBarrierCompute(s.detCompactCB)
+
+	ppc := spirv.PackDetPeaksPC{
+		AddrHeatmap: hmB.actBuf.BDA + hmB.actOffset,
+		AddrFeature: featB.actBuf.BDA + featB.actOffset,
+		AddrCutOff:  s.detInDevBuf.BDA + s.detCutOffOff,
+		AddrOutMeta: s.detPeakDevBuf.BDA + s.detMetaOff,
+		AddrOutIdx:  s.detPeakDevBuf.BDA + s.detIdxOff,
+		AddrOutFeat: s.detPeakDevBuf.BDA + s.detFeatOff,
+		MapPlane:    s.detMapPlane,
+		FeatDim:     s.detFeatDim,
+		MaxPeaks:    s.detCompactMaxPeaks,
+	}
+	s.ctx.CmdBindDispatch(s.detCompactCB, s.pipes.packDetPeaks, unsafe.Pointer(&ppc), uint32(unsafe.Sizeof(ppc)), 1, 1, 1)
+	s.ctx.CmdBarrierAll(s.detCompactCB)
+	s.ctx.CmdCopyBuffer(s.detCompactCB, hmB.actBuf, hmB.actOffset, s.detOutStageBuf, s.detHMStageOff, s.detHMBytes)
+	s.ctx.CmdCopyBuffer(s.detCompactCB, s.detPeakDevBuf, 0, s.detOutStageBuf, s.detPeakStageOff, s.detPeakTotalSz)
+	s.ctx.CmdBarrierAll(s.detCompactCB)
+	return s.ctx.EndCmd(s.detCompactCB)
+}
+
+func (s *Session) detCompactViews() DetectorCompactResult {
+	hm := unsafe.Slice((*float32)(unsafe.Add(s.detOutStagePtr, s.detHMStageOff)), int(s.detHMBytes/4))
+	peakBase := unsafe.Add(s.detOutStagePtr, s.detPeakStageOff)
+	meta := unsafe.Slice((*uint32)(unsafe.Add(peakBase, s.detMetaOff)), 2)
+	total := meta[0]
+	stored := min(meta[1], s.detCompactMaxPeaks)
+	idx := unsafe.Slice((*uint32)(unsafe.Add(peakBase, s.detIdxOff)), int(stored))
+	feat := unsafe.Slice((*float32)(unsafe.Add(peakBase, s.detFeatOff)), int(stored*s.detFeatDim))
+	return DetectorCompactResult{
+		Heatmap:    hm,
+		TotalPeaks: total,
+		PeakIdx:    idx,
+		PeakFeat:   feat,
+	}
+}
+
+func (s *Session) copyDetCompactIn(bgrU8 []byte, cutOff float32) error {
+	if uint64(len(bgrU8)) != s.detRawBGRBytes {
+		return fmt.Errorf("RunDetectorCompactView: bgrU8 size=%d want=%d", len(bgrU8), s.detRawBGRBytes)
+	}
+	copy(unsafe.Slice((*byte)(s.detInStagePtr), len(bgrU8)), bgrU8)
+	*(*float32)(unsafe.Add(s.detInStagePtr, s.detCutOffOff)) = cutOff
+	return nil
+}
+
+// RunDetectorCompactView executes the pre-recorded compact TextDetector command buffer
+// and returns zero-copy views backed by detOutStageBuf.
+func (s *Session) RunDetectorCompactView(bgrU8 []byte, cutOff float32) (DetectorCompactResult, error) {
+	if s.detCompactCB == nil {
+		return DetectorCompactResult{}, fmt.Errorf("EnableDetectorCompact has not been called on this session")
+	}
+	if err := s.copyDetCompactIn(bgrU8, cutOff); err != nil {
+		return DetectorCompactResult{}, err
+	}
+	if err := s.ctx.SubmitAndWait(s.queueIdx, s.detCompactCB); err != nil {
+		return DetectorCompactResult{}, err
+	}
+	return s.detCompactViews(), nil
+}
+
+// RunDetectorCompactViewProfiled is the GPU-profiled variant of RunDetectorCompactView.
+func (s *Session) RunDetectorCompactViewProfiled(prof *GPUProfiler, scope string, bgrU8 []byte, cutOff float32) (DetectorCompactResult, error) {
+	if prof == nil {
+		return s.RunDetectorCompactView(bgrU8, cutOff)
+	}
+	if s.detCompactCB == nil {
+		return DetectorCompactResult{}, fmt.Errorf("EnableDetectorCompact has not been called on this session")
+	}
+	if s.detCompactProfCB == nil {
+		var err error
+		s.detCompactProfCB, err = s.ctx.AllocCommandBuffer(s.pool)
+		if err != nil {
+			return DetectorCompactResult{}, err
+		}
+	}
+	tCopyIn := time.Now()
+	if err := s.copyDetCompactIn(bgrU8, cutOff); err != nil {
+		return DetectorCompactResult{}, err
+	}
+	prof.RecordCPU(scope, "CopyIn", float64(time.Since(tCopyIn).Nanoseconds())/1000.0)
+
+	prevHook := s.ctx.Hook
+	s.ctx.Hook = prof
+	defer func() { s.ctx.Hook = prevHook }()
+
+	tRec := time.Now()
+	if err := s.ctx.BeginCmd(s.detCompactProfCB, vk.CmdUsageOneTime); err != nil {
+		return DetectorCompactResult{}, err
+	}
+	prof.BeginCB(s.detCompactProfCB, scope)
+
+	prof.SetDetail("copyIn[bgr_u8]", 0, s.detInCopySz*2)
+	s.ctx.CmdCopyBuffer(s.detCompactProfCB, s.detInStageBuf, 0, s.detInDevBuf, 0, s.detInCopySz)
+	s.ctx.CmdBarrierAll(s.detCompactProfCB)
+
+	imgB := s.inputs["image"]
+	hmB := s.outputs["heatmap"]
+	featB := s.outputs["feature"]
+
+	prof.SetDetail("unpack_bgr_u8", 0, s.detRawBGRBytes+imgB.byteSize)
+	upc := spirv.UnpackBGRU8PC{
+		AddrSrcU8:  s.detInDevBuf.BDA,
+		AddrDstF32: imgB.actBuf.BDA + imgB.actOffset,
+		AddrLUT:    s.detInDevBuf.BDA + s.detLUTOff,
+		NumPix:     s.detNumPix,
+	}
+	s.ctx.CmdBindDispatch(s.detCompactProfCB, s.pipes.unpackBGRU8, unsafe.Pointer(&upc), uint32(unsafe.Sizeof(upc)), (s.detNumPix+255)/256, 1, 1)
+	s.ctx.CmdBarrierCompute(s.detCompactProfCB)
+
+	if err := s.recordBody(s.detCompactProfCB, prof); err != nil {
+		prof.EndCB(s.detCompactProfCB)
+		_ = s.ctx.EndCmd(s.detCompactProfCB)
+		return DetectorCompactResult{}, err
+	}
+	s.ctx.CmdBarrierCompute(s.detCompactProfCB)
+
+	prof.SetDetail("pack_det_peaks", 0, uint64(s.detMapPlane)*4+s.detPeakTotalSz)
+	ppc := spirv.PackDetPeaksPC{
+		AddrHeatmap: hmB.actBuf.BDA + hmB.actOffset,
+		AddrFeature: featB.actBuf.BDA + featB.actOffset,
+		AddrCutOff:  s.detInDevBuf.BDA + s.detCutOffOff,
+		AddrOutMeta: s.detPeakDevBuf.BDA + s.detMetaOff,
+		AddrOutIdx:  s.detPeakDevBuf.BDA + s.detIdxOff,
+		AddrOutFeat: s.detPeakDevBuf.BDA + s.detFeatOff,
+		MapPlane:    s.detMapPlane,
+		FeatDim:     s.detFeatDim,
+		MaxPeaks:    s.detCompactMaxPeaks,
+	}
+	s.ctx.CmdBindDispatch(s.detCompactProfCB, s.pipes.packDetPeaks, unsafe.Pointer(&ppc), uint32(unsafe.Sizeof(ppc)), 1, 1, 1)
+	s.ctx.CmdBarrierAll(s.detCompactProfCB)
+	prof.SetDetail("copyOut[heatmap]", 0, s.detHMBytes*2)
+	s.ctx.CmdCopyBuffer(s.detCompactProfCB, hmB.actBuf, hmB.actOffset, s.detOutStageBuf, s.detHMStageOff, s.detHMBytes)
+	prof.SetDetail("copyOut[peaks]", 0, s.detPeakTotalSz*2)
+	s.ctx.CmdCopyBuffer(s.detCompactProfCB, s.detPeakDevBuf, 0, s.detOutStageBuf, s.detPeakStageOff, s.detPeakTotalSz)
+	s.ctx.CmdBarrierAll(s.detCompactProfCB)
+	prof.EndCB(s.detCompactProfCB)
+	if err := s.ctx.EndCmd(s.detCompactProfCB); err != nil {
+		return DetectorCompactResult{}, err
+	}
+	prof.RecordCPU(scope, "RecordCB", float64(time.Since(tRec).Nanoseconds())/1000.0)
+
+	tSub := time.Now()
+	if err := s.ctx.SubmitAndWait(s.queueIdx, s.detCompactProfCB); err != nil {
+		return DetectorCompactResult{}, err
+	}
+	prof.RecordCPU(scope, "SubmitWait", float64(time.Since(tSub).Nanoseconds())/1000.0)
+
+	if err := prof.Flush(); err != nil {
+		return DetectorCompactResult{}, err
+	}
+	return s.detCompactViews(), nil
+}
+
 // Close releases all Vulkan buffers and command pools owned by the session.
 func (s *Session) Close() {
 	if s == nil {
@@ -2217,6 +2567,10 @@ func (s *Session) Close() {
 		} else {
 			_ = s.ctx.QueueWaitIdle(s.queueIdx)
 		}
+		s.ctx.DestroyBuffer(s.detOutStageBuf)
+		s.ctx.DestroyBuffer(s.detPeakDevBuf)
+		s.ctx.DestroyBuffer(s.detInStageBuf)
+		s.ctx.DestroyBuffer(s.detInDevBuf)
 		s.ctx.DestroyBuffer(s.topKStageBuf)
 		s.ctx.DestroyBuffer(s.topKDevBuf)
 		s.ctx.DestroyBuffer(s.stageOutBuf)
@@ -2228,6 +2582,10 @@ func (s *Session) Close() {
 		}
 		s.ctx.DestroyCommandPool(s.pool)
 	}
+	s.detOutStageBuf = nil
+	s.detPeakDevBuf = nil
+	s.detInStageBuf = nil
+	s.detInDevBuf = nil
 	s.topKStageBuf = nil
 	s.topKDevBuf = nil
 	s.stageOutBuf = nil

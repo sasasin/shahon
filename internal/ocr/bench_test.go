@@ -428,3 +428,45 @@ func TestMultiQueueConcurrentDeterminism(t *testing.T) {
 		}
 	}
 }
+
+// TestDetectorRepeatDeterminism verifies 10 consecutive runs on 9784480093523-011.jpg
+// produce identical box counts and byte-for-byte identical OCR text.
+func TestDetectorRepeatDeterminism(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping repeat determinism test in -short mode")
+	}
+	imgPath := filepath.Join(defaultBenchDir, "9784480093523-011.jpg")
+	if _, err := os.Stat(imgPath); err != nil {
+		t.Skipf("target image missing: %s", imgPath)
+	}
+	pipe, err := NewPipeline(modelDir())
+	if err != nil {
+		t.Fatalf("NewPipeline: %v", err)
+	}
+	defer pipe.Close()
+
+	params := config.DefaultParamConfig()
+	rubyCfg := config.DefaultRubyConfig()
+
+	var baseText string
+	var baseRaw, baseLine int
+	for iter := 0; iter < 10; iter++ {
+		res, tm, err := pipe.ProcessImage(imgPath, params, rubyCfg, false)
+		if err != nil {
+			t.Fatalf("iter %d ProcessImage: %v", iter, err)
+		}
+		if iter == 0 {
+			baseText = res.Text
+			baseRaw = tm.BoxesRaw
+			baseLine = tm.BoxesLine
+			t.Logf("baseline iter=0 raw=%d line=%d runes=%d", baseRaw, baseLine, utf8.RuneCountInString(baseText))
+			continue
+		}
+		if tm.BoxesRaw != baseRaw || tm.BoxesLine != baseLine || res.Text != baseText {
+			edits, ref, cer := ComputeCER(res.Text, baseText)
+			t.Fatalf("iter %d drift: raw=%d (want %d) line=%d (want %d) edits=%d ref=%d cer=%.6f",
+				iter, tm.BoxesRaw, baseRaw, tm.BoxesLine, baseLine, edits, ref, cer)
+		}
+	}
+	t.Logf("10/10 runs EXACT MATCH (raw=%d line=%d)", baseRaw, baseLine)
+}

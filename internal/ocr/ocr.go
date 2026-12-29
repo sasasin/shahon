@@ -50,6 +50,7 @@ var (
 	modInv12    = modInverse(1093, 1097)
 	u8NormLUT   [256]float32
 	onesTileRow [tileSize]float32
+	ffTileRow   [tileSize * 3]byte
 )
 
 func init() {
@@ -58,6 +59,9 @@ func init() {
 	}
 	for i := 0; i < tileSize; i++ {
 		onesTileRow[i] = 1.0
+	}
+	for i := range ffTileRow {
+		ffTileRow[i] = 0xFF
 	}
 }
 
@@ -183,6 +187,10 @@ func NewPipelineWithOptions(modelDir string, capturePipeStats bool) (*Pipeline, 
 	}
 	p := &Pipeline{ctx: ctx, pipes: pipes, ownsCtx: true}
 	if p.det, err = engine.LoadSession(ctx, pipes, filepath.Join(modelDir, "TextDetector.onnx")); err != nil {
+		p.Close()
+		return nil, err
+	}
+	if err := p.det.EnableDetectorCompact(1024); err != nil {
 		p.Close()
 		return nil, err
 	}
@@ -526,7 +534,7 @@ func (p *Pipeline) runDetector(bgr []byte, width, height int, params config.Para
 	lineImg := make([]float32, imW*imH)
 	sepImg := make([]float32, imW*imH)
 
-	tile := make([]float32, 3*tileSize*tileSize)
+	tileU8 := make([]byte, 3*tileSize*tileSize)
 	const plane = tileSize * tileSize
 	const mapPlane = mapSize * mapSize
 	var rawBoxes []detBox
@@ -542,7 +550,7 @@ func (p *Pipeline) runDetector(bgr []byte, width, height int, params config.Para
 			if p.prof != nil || p.stageProf != nil {
 				tTilePrep = time.Now()
 			}
-			// Fill tile with 1.0f padding and normalized BGR pixels using LUT.
+			// Copy raw uint8 BGR rows and pad right/bottom edges with 0xFF (1.0f after GPU unpack).
 			validH := min(tileSize, height-yi)
 			if validH < 0 {
 				validH = 0
@@ -551,27 +559,19 @@ func (p *Pipeline) runDetector(bgr []byte, width, height int, params config.Para
 			if validW < 0 {
 				validW = 0
 			}
+			validRowBytes := validW * 3
+			const dstRowBytes = tileSize * 3
 			for y := 0; y < validH; y++ {
-				rowDst := y * tileSize
-				srcRow := (yi+y)*width*3 + xi*3
-				for x := 0; x < validW; x++ {
-					si := srcRow + x*3
-					tile[rowDst+x] = u8NormLUT[bgr[si]]
-					tile[plane+rowDst+x] = u8NormLUT[bgr[si+1]]
-					tile[2*plane+rowDst+x] = u8NormLUT[bgr[si+2]]
-				}
-				if validW < tileSize {
-					rem := onesTileRow[:tileSize-validW]
-					copy(tile[rowDst+validW:rowDst+tileSize], rem)
-					copy(tile[plane+rowDst+validW:plane+rowDst+tileSize], rem)
-					copy(tile[2*plane+rowDst+validW:2*plane+rowDst+tileSize], rem)
+				dstOff := y * dstRowBytes
+				srcOff := (yi+y)*width*3 + xi*3
+				copy(tileU8[dstOff:dstOff+validRowBytes], bgr[srcOff:srcOff+validRowBytes])
+				if validRowBytes < dstRowBytes {
+					copy(tileU8[dstOff+validRowBytes:dstOff+dstRowBytes], ffTileRow[:dstRowBytes-validRowBytes])
 				}
 			}
 			for y := validH; y < tileSize; y++ {
-				rowDst := y * tileSize
-				copy(tile[rowDst:rowDst+tileSize], onesTileRow[:])
-				copy(tile[plane+rowDst:plane+rowDst+tileSize], onesTileRow[:])
-				copy(tile[2*plane+rowDst:2*plane+rowDst+tileSize], onesTileRow[:])
+				dstOff := y * dstRowBytes
+				copy(tileU8[dstOff:dstOff+dstRowBytes], ffTileRow[:])
 			}
 			if p.prof != nil || p.stageProf != nil {
 				dt := time.Since(tTilePrep)
@@ -587,22 +587,45 @@ func (p *Pipeline) runDetector(bgr []byte, width, height int, params config.Para
 			if p.stageProf != nil {
 				tInfer = time.Now()
 			}
-			var outs map[string][]float32
+			var compact engine.DetectorCompactResult
 			var err error
 			if p.prof != nil {
-				outs, err = p.det.RunViewProfiled(p.prof, "TextDetector", map[string]any{"image": tile})
+				compact, err = p.det.RunDetectorCompactViewProfiled(p.prof, "TextDetector", tileU8, params.DetectCutOff)
 			} else {
-				outs, err = p.det.RunView(map[string]any{"image": tile})
+				compact, err = p.det.RunDetectorCompactView(tileU8, params.DetectCutOff)
+			}
+			if err != nil {
+				return 0, 0, nil, nil, nil, tileCount, err
+			}
+			var maps []float32
+			var fullFeat []float32
+			if compact.TotalPeaks > uint32(len(compact.PeakIdx)) {
+				// Rare >1024 peaks fallback: run standard FP32 path to guarantee zero dropped peaks.
+				tileF32 := make([]float32, 3*plane)
+				for pix := 0; pix < plane; pix++ {
+					si := pix * 3
+					tileF32[pix] = u8NormLUT[tileU8[si]]
+					tileF32[plane+pix] = u8NormLUT[tileU8[si+1]]
+					tileF32[2*plane+pix] = u8NormLUT[tileU8[si+2]]
+				}
+				var outs map[string][]float32
+				if p.prof != nil {
+					outs, err = p.det.RunViewProfiled(p.prof, "TextDetector", map[string]any{"image": tileF32})
+				} else {
+					outs, err = p.det.RunView(map[string]any{"image": tileF32})
+				}
+				if err != nil {
+					return 0, 0, nil, nil, nil, tileCount, err
+				}
+				maps = outs["heatmap"]
+				fullFeat = outs["feature"]
+			} else {
+				maps = compact.Heatmap
 			}
 			if p.stageProf != nil {
 				p.stageProf.Detector.InferMS += float64(time.Since(tInfer).Nanoseconds()) / 1e6
 				p.stageProf.Detector.Tiles++
 			}
-			if err != nil {
-				return 0, 0, nil, nil, nil, tileCount, err
-			}
-			maps := outs["heatmap"]
-			feat := outs["feature"]
 
 			var tPeak time.Time
 			if p.prof != nil || p.stageProf != nil {
@@ -675,8 +698,17 @@ func (p *Pipeline) runDetector(bgr []byte, width, height int, params config.Para
 					c4:    sigmoid32(maps[8*mapPlane+j]),
 					c8:    sigmoid32(maps[9*mapPlane+j]),
 				}
-				for k := 0; k < 100; k++ {
-					db.feat[k] = feat[k*mapPlane+j]
+				if fullFeat != nil {
+					for k := 0; k < 100; k++ {
+						db.feat[k] = fullFeat[k*mapPlane+j]
+					}
+				} else {
+					ju := uint32(j)
+					slot := sort.Search(len(compact.PeakIdx), func(i int) bool { return compact.PeakIdx[i] >= ju })
+					if slot >= len(compact.PeakIdx) || compact.PeakIdx[slot] != ju {
+						return 0, 0, nil, nil, nil, tileCount, fmt.Errorf("compact peak missing idx=%d (score=%g)", j, pk.p)
+					}
+					copy(db.feat[:], compact.PeakFeat[slot*100:(slot+1)*100])
 				}
 				rawBoxes = append(rawBoxes, db)
 			}

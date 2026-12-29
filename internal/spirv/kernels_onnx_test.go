@@ -1291,3 +1291,128 @@ func TestSoftmaxTopK5GPU(t *testing.T) {
 		}
 	}
 }
+
+func TestDetectorCompactKernelsGPU(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping GPU detector compact kernel tests in -short mode")
+	}
+	ctx, err := vk.NewContext()
+	if err != nil {
+		t.Fatalf("vk.NewContext: %v", err)
+	}
+	defer ctx.Close()
+
+	// 1. UnpackBGRU8ToCHWF32 bit-exact test.
+	t.Run("UnpackBGRU8ToCHWF32", func(t *testing.T) {
+		const numPix = 4096
+		rawBytes := make([]byte, numPix*3)
+		for i := range rawBytes {
+			rawBytes[i] = byte((i*37 + 13) & 0xFF)
+		}
+		rawU32 := make([]uint32, len(rawBytes)/4)
+		for i := range rawU32 {
+			rawU32[i] = uint32(rawBytes[4*i]) |
+				(uint32(rawBytes[4*i+1]) << 8) |
+				(uint32(rawBytes[4*i+2]) << 16) |
+				(uint32(rawBytes[4*i+3]) << 24)
+		}
+		lut := make([]float32, 256)
+		for i := range lut {
+			lut[i] = float32(i) / 255.0
+		}
+		lutB, _ := allocHostF32(t, ctx, lut)
+		defer ctx.DestroyBuffer(lutB)
+		srcB, _ := allocHostU32(t, ctx, rawU32)
+		defer ctx.DestroyBuffer(srcB)
+		dstB, dstS := allocHostF32(t, ctx, make([]float32, 3*numPix))
+		defer ctx.DestroyBuffer(dstB)
+
+		pc := UnpackBGRU8PC{
+			AddrSrcU8: srcB.BDA, AddrDstF32: dstB.BDA, AddrLUT: lutB.BDA, NumPix: numPix,
+		}
+		runKernelTest(t, ctx, BuildUnpackBGRU8ToCHWF32(), unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), (numPix+255)/256, 1, 1)
+		for pix := 0; pix < numPix; pix++ {
+			for c := 0; c < 3; c++ {
+				want := float32(rawBytes[pix*3+c]) / 255.0
+				got := dstS[c*numPix+pix]
+				if math.Float32bits(got) != math.Float32bits(want) {
+					t.Fatalf("unpack c=%d pix=%d: got=%g (0x%08x) want=%g (0x%08x)",
+						c, pix, got, math.Float32bits(got), want, math.Float32bits(want))
+				}
+			}
+		}
+	})
+
+	// 2. PackDetectorPeaks normal and overflow clamping bit-exact test.
+	spvPack := BuildPackDetectorPeaks()
+	for _, tc := range []struct {
+		name     string
+		mapPlane int
+		featDim  int
+		maxPeaks int
+		wantCnt  int
+	}{
+		{"Normal_120_Peaks", 36864, 100, 1024, 120},
+		{"Overflow_120_Clamp64", 4096, 100, 64, 120},
+	} {
+		t.Run("PackDetPeaks/"+tc.name, func(t *testing.T) {
+			hm := make([]float32, 10*tc.mapPlane)
+			for j := 0; j < tc.mapPlane; j++ {
+				hm[tc.mapPlane+j] = -10.0
+			}
+			var wantIdx []uint32
+			step := tc.mapPlane / tc.wantCnt
+			for k := 0; k < tc.wantCnt; k++ {
+				j := k*step + (k % 7)
+				if j >= tc.mapPlane {
+					j = tc.mapPlane - 1 - k
+				}
+				hm[tc.mapPlane+j] = 1.0 + float32(k%5)*0.5
+				wantIdx = append(wantIdx, uint32(j))
+			}
+			feat := make([]float32, tc.featDim*tc.mapPlane)
+			for i := range feat {
+				feat[i] = float32((i*17+3)%997) * 0.01
+			}
+			cut := []float32{0.35}
+
+			hmB, _ := allocHostF32(t, ctx, hm)
+			defer ctx.DestroyBuffer(hmB)
+			featB, _ := allocHostF32(t, ctx, feat)
+			defer ctx.DestroyBuffer(featB)
+			cutB, _ := allocHostF32(t, ctx, cut)
+			defer ctx.DestroyBuffer(cutB)
+			metaB, metaS := allocHostU32(t, ctx, make([]uint32, 2))
+			defer ctx.DestroyBuffer(metaB)
+			idxB, idxS := allocHostU32(t, ctx, make([]uint32, tc.maxPeaks))
+			defer ctx.DestroyBuffer(idxB)
+			outFeatB, outFeatS := allocHostF32(t, ctx, make([]float32, tc.maxPeaks*tc.featDim))
+			defer ctx.DestroyBuffer(outFeatB)
+
+			pc := PackDetPeaksPC{
+				AddrHeatmap: hmB.BDA, AddrFeature: featB.BDA, AddrCutOff: cutB.BDA,
+				AddrOutMeta: metaB.BDA, AddrOutIdx: idxB.BDA, AddrOutFeat: outFeatB.BDA,
+				MapPlane: uint32(tc.mapPlane), FeatDim: uint32(tc.featDim), MaxPeaks: uint32(tc.maxPeaks),
+			}
+			runKernelTestSubgroup(t, ctx, spvPack, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), 32, 1, 1, 1)
+
+			wantStored := min(len(wantIdx), tc.maxPeaks)
+			if int(metaS[0]) != len(wantIdx) || int(metaS[1]) != wantStored {
+				t.Fatalf("meta: got=(total=%d,stored=%d) want=(%d,%d)", metaS[0], metaS[1], len(wantIdx), wantStored)
+			}
+			for p := 0; p < wantStored; p++ {
+				if idxS[p] != wantIdx[p] {
+					t.Fatalf("idx[%d]: got=%d want=%d", p, idxS[p], wantIdx[p])
+				}
+				j := int(wantIdx[p])
+				for c := 0; c < tc.featDim; c++ {
+					want := feat[c*tc.mapPlane+j]
+					got := outFeatS[p*tc.featDim+c]
+					if math.Float32bits(got) != math.Float32bits(want) {
+						t.Fatalf("feat[p=%d,c=%d]: got=%g want=%g", p, c, got, want)
+					}
+				}
+			}
+		})
+	}
+}

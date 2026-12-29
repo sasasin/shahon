@@ -842,6 +842,7 @@ func BuildLayerNorm() []uint32 {
 		kb.WorkgroupBarrier()
 	}
 	mean := kb.FDiv(kb.LoadSharedF32(smem, ptrS, kb.C0), dF)
+	kb.WorkgroupBarrier()
 
 	// Variance
 	vs := kb.ForU32Accum(lid, D, c64, kb.CF0, func(i, acc uint32) uint32 {
@@ -904,6 +905,7 @@ func BuildSoftmaxLastAxis() []uint32 {
 		kb.WorkgroupBarrier()
 	}
 	rowMax := kb.LoadSharedF32(smem, ptrS, kb.C0)
+	kb.WorkgroupBarrier()
 	allNegInf := kb.FEq(rowMax, negInf)
 	safeMax := kb.Select(kb.TF32, allNegInf, kb.CF0, rowMax)
 
