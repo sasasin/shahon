@@ -1,0 +1,45 @@
+# AGENTS.md
+
+`ftcn-ocr` で作業するエージェント向けの前提・制約・検証手順です。
+
+## 1. プロジェクト前提と非目標
+
+- **対象特化**: `lithium0003/findtextCenterNet` 互換の 3 ONNX モデル（`TextDetector.onnx`, `TransformerEncoder.onnx`, `TransformerDecoder.onnx`）による日本語 OCR 単一バイナリ CLI（Ubuntu 26.04 Linux ネイティブ、AMD Radeon AI PRO R9700 + Mesa RADV Vulkan を一次ターゲット）。
+- **`CodeDecoder.onnx` 非使用**: 元の `OCRengine.cpp` で出力が未使用のため省略。
+- **元コードのタイポ修正版を採用**: `cy - h / 2`、`log(p1097)`、`float p_code`。
+- **外部 Go 依存ゼロ**: `go.mod` に外部モジュールを追加しない。
+- **ビルド時 SDK 不要**: Vulkan SDK ヘッダ・glslc・ROCm SDK・ONNX Runtime を使わず、動的ロード（`dlopen("libvulkan.so.1")`）と純 Go SPIR-V 1.6 直接生成を維持する。
+- **入力画像形式**: Go 標準ライブラリのみで読める `JPEG` / `PNG` / `GIF`（＋自前 EXIF Orientation 回転）を対象とし、`WebP` / `TIFF` は扱わない。
+- **CLI / 設定互換**: `param.config` / `ruby.config` / `path.config` の読み込み互換と主要 CLI フラグ上書きを提供。Windows 専用キー（`use_TensorRT` 等）は無視（`-v` 時のみ表示）。モデルディレクトリは `--model-dir`（環境変数 `FTCN_OCR_MODEL_DIR`、既定は実行ファイルと同ディレクトリ）。
+
+## 2. リポジトリ構成
+
+- `internal/vk`: `libvulkan.so.1` 動的ローダ（`sinference` `27ca231~1` 由来）
+- `internal/spirv`: 純 Go SPIR-V 1.6 ビルダー・IR（`sinference` `27ca231~1` 由来）
+- `internal/textline`: `bunkoOCR-windows/textline_detect` の C++20 ソースを CGo 静的リンク（`std::mutex` 排他）。将来純 Go へ置換可能な独立境界として維持
+- `internal/onnx`: 純 Go Protobuf / ONNX パーサ・静的シェイプ推論・BN 折り込み（28 オペレータ対応）
+- `tools/oracle`: CPU オラクル（PEP 723 `uv run`、推論バイナリ本体からは非依存）
+
+## 3. 検証コマンド
+
+```bash
+# 高速チェック（モデル・GPU 不要）
+go vet ./...
+go test -short -count=1 ./...
+
+# フル検証（GPU + 実モデル）
+go test -count=1 ./...
+
+# オラクル確認（uv 使用）
+uv run tools/oracle/oracle.py --help
+```
+
+モデルディレクトリは `FTCN_OCR_MODEL_DIR` 環境変数で指定可能（既定値: `/home/sasasin/src/github.com/sasasin/bunkoOCR-models/bunkoOCR_20250314/bin`）。
+
+## 4. GPU・テスト・品質ルール
+
+- **GPU テストは直列実行し、必ず `-count=1` を付ける。**
+- GPU または実モデルを必要とするテストの冒頭には `if testing.Short() { t.Skip(...) }` を入れる。
+- 数値精度ゲート：初回 FP32 実装は CPU オラクル（`onnxruntime`）との出力差 `max_abs_diff < 1e-3`（`-inf` 位置は完全一致）、および `testdata` 3 件の `.txt` 完全一致と `.json` 構造・座標一致。
+- 第三者由来のコード・定数・仕様準拠実装を変更した場合は `THIRD_PARTY_NOTICES.md` を更新する。
+- `push`・PR 作成・マージは明示指示があるときにのみ実施する。
