@@ -89,6 +89,7 @@ func TestAllKernelsPassSpirvVal(t *testing.T) {
 		{"conv3x3_f16_64x128", BuildImplicitConv3x3F16_64x128},
 		{"conv3x3_f16_96x128", BuildImplicitConv3x3F16_96x128},
 		{"conv3x3_f16_sk_64x128", BuildImplicitConv3x3F16SplitK_64x128},
+		{"coop_gemm_f16_128x64", BuildCoopGEMMF16xF16_128x64},
 		{"coop_gemm_f16_sk_64", BuildCoopGEMMF16xF16SplitK_64x64},
 		{"reduce_splitk_v4", BuildReduceSplitKVec4},
 		{"gemv_v4_w32", BuildGEMVVec4Wave32},

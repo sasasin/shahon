@@ -19,27 +19,33 @@ func TestVec4AndTiledKernelsGPU(t *testing.T) {
 	defer ctx.Close()
 
 	t.Run("CastF16PadVec4", func(t *testing.T) {
-		const batch, rows, cols, rowsPad, colsPad = 2, 13, 28, 16, 32
-		src := make([]float32, batch*rows*cols)
-		for i := range src {
-			src[i] = float32(((i*31)%201)-100) * 0.05
-		}
-		srcB, _ := allocHostF32(t, ctx, src)
-		defer ctx.DestroyBuffer(srcB)
-		dstScalarB, dstScalarU := allocHostU32(t, ctx, make([]uint32, batch*rowsPad*colsPad/2))
-		defer ctx.DestroyBuffer(dstScalarB)
-		dstV4B, dstV4U := allocHostU32(t, ctx, make([]uint32, batch*rowsPad*colsPad/2))
-		defer ctx.DestroyBuffer(dstV4B)
+		for _, tc := range []struct {
+			batch, rows, cols, rowsPad, colsPad uint32
+		}{
+			{2, 13, 28, 16, 32},
+			{1, 16, 576, 16, 576},
+		} {
+			src := make([]float32, tc.batch*tc.rows*tc.cols)
+			for i := range src {
+				src[i] = float32(((i*31)%201)-100) * 0.05
+			}
+			srcB, _ := allocHostF32(t, ctx, src)
+			defer ctx.DestroyBuffer(srcB)
+			dstScalarB, dstScalarU := allocHostU32(t, ctx, make([]uint32, tc.batch*tc.rowsPad*tc.colsPad/2))
+			defer ctx.DestroyBuffer(dstScalarB)
+			dstV4B, dstV4U := allocHostU32(t, ctx, make([]uint32, tc.batch*tc.rowsPad*tc.colsPad/2))
+			defer ctx.DestroyBuffer(dstV4B)
 
-		pcS := CastF16PadPC{AddrSrc: srcB.BDA, AddrDst: dstScalarB.BDA, Rows: rows, Cols: cols, RowsPad: rowsPad, ColsPad: colsPad, Batch: batch}
-		runKernelTest(t, ctx, BuildCastF32ToF16Pad(), unsafe.Pointer(&pcS), uint32(unsafe.Sizeof(pcS)), (rowsPad*(colsPad/2)+255)/256, batch, 1)
+			pcS := CastF16PadPC{AddrSrc: srcB.BDA, AddrDst: dstScalarB.BDA, Rows: tc.rows, Cols: tc.cols, RowsPad: tc.rowsPad, ColsPad: tc.colsPad, Batch: tc.batch}
+			runKernelTest(t, ctx, BuildCastF32ToF16Pad(), unsafe.Pointer(&pcS), uint32(unsafe.Sizeof(pcS)), (tc.rowsPad*(tc.colsPad/2)+255)/256, tc.batch, 1)
 
-		pcV := CastF16PadPC{AddrSrc: srcB.BDA, AddrDst: dstV4B.BDA, Rows: rows, Cols: cols, RowsPad: rowsPad, ColsPad: colsPad, Batch: batch}
-		runKernelTest(t, ctx, BuildCastF32ToF16PadVec4(), unsafe.Pointer(&pcV), uint32(unsafe.Sizeof(pcV)), (colsPad/4+255)/256, rowsPad, batch)
+			pcV := CastF16PadPC{AddrSrc: srcB.BDA, AddrDst: dstV4B.BDA, Rows: tc.rows, Cols: tc.cols, RowsPad: tc.rowsPad, ColsPad: tc.colsPad, Batch: tc.batch}
+			runKernelTest(t, ctx, BuildCastF32ToF16PadVec4(), unsafe.Pointer(&pcV), uint32(unsafe.Sizeof(pcV)), (tc.rowsPad*(tc.colsPad/4)+255)/256, tc.batch, 1)
 
-		for i := range dstScalarU {
-			if dstV4U[i] != dstScalarU[i] {
-				t.Fatalf("word[%d]: got=0x%08x want=0x%08x", i, dstV4U[i], dstScalarU[i])
+			for i := range dstScalarU {
+				if dstV4U[i] != dstScalarU[i] {
+					t.Fatalf("b=%d r=%d c=%d word[%d]: got=0x%08x want=0x%08x", tc.batch, tc.rows, tc.cols, i, dstV4U[i], dstScalarU[i])
+				}
 			}
 		}
 	})
@@ -380,5 +386,91 @@ func TestVec4AndTiledKernelsGPU(t *testing.T) {
 		rPC := ReduceSplitKPC{AddrPartial: partB.BDA, AddrBias: biB.BDA, AddrY: cB.BDA, Cout: M, OHW: N, SplitK: splitK, HasBias: 1, ActMode: ActSiLU}
 		runKernelTest(t, ctx, BuildReduceSplitK(), unsafe.Pointer(&rPC), uint32(unsafe.Sizeof(rPC)), (M*N+255)/256, 1, 1)
 		assertClose(t, "coop_gemm_f16_sk_64", cS, want, 2e-2)
+	})
+
+	t.Run("CoopGEMMF16_128x64", func(t *testing.T) {
+		hasCoopF16 := false
+		if ctx.Info.HasCoopMatrix {
+			if props, err := ctx.QueryCoopMatrixProps(); err == nil {
+				for _, pr := range props {
+					if pr.M == 16 && pr.N == 16 && pr.K == 16 &&
+						pr.AType == vk.CompFloat16 && pr.BType == vk.CompFloat16 &&
+						pr.CType == vk.CompFloat32 && pr.ResultType == vk.CompFloat32 &&
+						pr.Scope == vk.ScopeSubgroup {
+						hasCoopF16 = true
+						break
+					}
+				}
+			}
+		}
+		if !hasCoopF16 {
+			t.Skip("CoopF16 unavailable")
+		}
+		castSPV := BuildCastF32ToF16Pad()
+		spv := BuildCoopGEMMF16xF16_128x64()
+		for _, tc := range []struct {
+			name             string
+			M, N, K          uint32
+			biasMode, actMode uint32
+		}{
+			{"256x576x128_biasM_silu", 256, 576, 128, 1, ActSiLU},
+			{"133x193x77_biasN_gelu", 133, 193, 77, 2, ActGELU},
+		} {
+			kPad := (tc.K + 31) &^ 31
+			nPad := (tc.N + 7) &^ 7
+			a := make([]float32, tc.M*tc.K)
+			b := make([]float32, tc.K*tc.N)
+			bias := make([]float32, max(int(tc.M), int(tc.N)))
+			for i := range a {
+				a[i] = float32(((i*17+3)%41)-20) * 0.03
+			}
+			for i := range b {
+				b[i] = float32(((i*13+7)%37)-18) * 0.03
+			}
+			for i := range bias {
+				bias[i] = float32((i%19)-9) * 0.04
+			}
+			want := make([]float32, tc.M*tc.N)
+			for m := uint32(0); m < tc.M; m++ {
+				for n := uint32(0); n < tc.N; n++ {
+					acc := 0.0
+					for k := uint32(0); k < tc.K; k++ {
+						acc += float64(a[m*tc.K+k]) * float64(b[k*tc.N+n])
+					}
+					if tc.biasMode == 1 {
+						acc += float64(bias[m])
+					} else if tc.biasMode == 2 {
+						acc += float64(bias[n])
+					}
+					want[m*tc.N+n] = float32(refAct(acc, tc.actMode))
+				}
+			}
+			aB, _ := allocHostF32(t, ctx, a)
+			defer ctx.DestroyBuffer(aB)
+			bB, _ := allocHostF32(t, ctx, b)
+			defer ctx.DestroyBuffer(bB)
+			a16B, _ := allocHostU32(t, ctx, make([]uint32, tc.M*kPad/2))
+			defer ctx.DestroyBuffer(a16B)
+			b16B, _ := allocHostU32(t, ctx, make([]uint32, kPad*nPad/2))
+			defer ctx.DestroyBuffer(b16B)
+			biB, _ := allocHostF32(t, ctx, bias)
+			defer ctx.DestroyBuffer(biB)
+			cB, cS := allocHostF32(t, ctx, make([]float32, tc.M*tc.N))
+			defer ctx.DestroyBuffer(cB)
+
+			caPC := CastF16PadPC{AddrSrc: aB.BDA, AddrDst: a16B.BDA, Rows: tc.M, Cols: tc.K, RowsPad: tc.M, ColsPad: kPad, Batch: 1}
+			runKernelTest(t, ctx, castSPV, unsafe.Pointer(&caPC), uint32(unsafe.Sizeof(caPC)), (tc.M*(kPad/2)+255)/256, 1, 1)
+			cbPC := CastF16PadPC{AddrSrc: bB.BDA, AddrDst: b16B.BDA, Rows: tc.K, Cols: tc.N, RowsPad: kPad, ColsPad: nPad, Batch: 1}
+			runKernelTest(t, ctx, castSPV, unsafe.Pointer(&cbPC), uint32(unsafe.Sizeof(cbPC)), (kPad*(nPad/2)+255)/256, 1, 1)
+
+			pc := CoopGEMMF16PC{
+				AddrA: a16B.BDA, AddrB: b16B.BDA, AddrBias: biB.BDA, AddrC: cB.BDA,
+				M: tc.M, N: tc.N, KPad: kPad, NPad: nPad,
+				StrideA: tc.M * kPad, StrideB: kPad * nPad, StrideC: tc.M * tc.N,
+				BiasMode: tc.biasMode, ActMode: tc.actMode,
+			}
+			runKernelTestSubgroup(t, ctx, spv, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), 32, (tc.N+63)/64, (tc.M+127)/128, 1)
+			assertClose(t, tc.name, cS, want, 2e-2)
+		}
 	})
 }

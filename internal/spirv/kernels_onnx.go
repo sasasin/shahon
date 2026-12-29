@@ -809,14 +809,12 @@ type LayerNormPC struct {
 	Eps       float32
 }
 
-// BuildLayerNorm normalizes each row of length D with two Wave32 subgroups (64 threads/row)
-// and a 2-element LDS cross-subgroup reduction (3 barriers total instead of 14).
-// Dispatch: gx = Rows, gy = 1, gz = 1, local_size_x = 64, reqSubgroupSize = 32.
+// BuildLayerNorm normalizes each row of length D with one workgroup (64 threads) per row.
 func BuildLayerNorm() []uint32 {
 	types := []uint32{PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU32, PCTypeU32, PCTypeF32}
 	offsets := []uint32{0, 8, 16, 24, 32, 36, 40}
-	kb := NewKernelBuilder(64, types, offsets, true)
-	smem, ptrS := kb.DeclareWorkgroupF32(2)
+	kb := NewKernelBuilder(64, types, offsets, false)
+	smem, ptrS := kb.DeclareWorkgroupF32(64)
 	kb.BeginMain(64)
 
 	xBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(0, kb.TU64))
@@ -827,33 +825,41 @@ func BuildLayerNorm() []uint32 {
 	eps := kb.LoadPC(6, kb.TF32)
 	row := kb.WGIdX()
 	lid := kb.LocalIdx()
-	lane := kb.SubLane()
-	subID := kb.Shr(lid, kb.C5)
 	base := kb.IMul(row, D)
 	c64 := kb.M.ConstantU32(kb.TU32, 64)
 	dF := kb.U32ToF32(D)
 
+	// Mean
 	s := kb.ForU32Accum(lid, D, c64, kb.CF0, func(i, acc uint32) uint32 {
 		return kb.FAdd(acc, kb.LoadF32(xBuf, kb.IAdd(base, i)))
 	})
-	sSub := kb.SubgroupFAdd(s)
-	kb.If(kb.IEq(lane, kb.C0), func() {
-		kb.StoreSharedF32(smem, ptrS, subID, sSub)
-	})
+	kb.StoreSharedF32(smem, ptrS, lid, s)
 	kb.WorkgroupBarrier()
-	mean := kb.FDiv(kb.FAdd(kb.LoadSharedF32(smem, ptrS, kb.C0), kb.LoadSharedF32(smem, ptrS, kb.C1)), dF)
+	for stride := uint32(32); stride >= 1; stride >>= 1 {
+		cs := kb.M.ConstantU32(kb.TU32, stride)
+		kb.If(kb.ULt(lid, cs), func() {
+			kb.StoreSharedF32(smem, ptrS, lid, kb.FAdd(kb.LoadSharedF32(smem, ptrS, lid), kb.LoadSharedF32(smem, ptrS, kb.IAdd(lid, cs))))
+		})
+		kb.WorkgroupBarrier()
+	}
+	mean := kb.FDiv(kb.LoadSharedF32(smem, ptrS, kb.C0), dF)
 	kb.WorkgroupBarrier()
 
+	// Variance
 	vs := kb.ForU32Accum(lid, D, c64, kb.CF0, func(i, acc uint32) uint32 {
 		diff := kb.FSub(kb.LoadF32(xBuf, kb.IAdd(base, i)), mean)
 		return kb.FMA(diff, diff, acc)
 	})
-	vsSub := kb.SubgroupFAdd(vs)
-	kb.If(kb.IEq(lane, kb.C0), func() {
-		kb.StoreSharedF32(smem, ptrS, subID, vsSub)
-	})
+	kb.StoreSharedF32(smem, ptrS, lid, vs)
 	kb.WorkgroupBarrier()
-	invStd := kb.FDiv(kb.CF1, kb.Sqrt(kb.FAdd(kb.FDiv(kb.FAdd(kb.LoadSharedF32(smem, ptrS, kb.C0), kb.LoadSharedF32(smem, ptrS, kb.C1)), dF), eps)))
+	for stride := uint32(32); stride >= 1; stride >>= 1 {
+		cs := kb.M.ConstantU32(kb.TU32, stride)
+		kb.If(kb.ULt(lid, cs), func() {
+			kb.StoreSharedF32(smem, ptrS, lid, kb.FAdd(kb.LoadSharedF32(smem, ptrS, lid), kb.LoadSharedF32(smem, ptrS, kb.IAdd(lid, cs))))
+		})
+		kb.WorkgroupBarrier()
+	}
+	invStd := kb.FDiv(kb.CF1, kb.Sqrt(kb.FAdd(kb.FDiv(kb.LoadSharedF32(smem, ptrS, kb.C0), dF), eps)))
 
 	kb.ForU32(lid, D, c64, func(i uint32) {
 		idx := kb.IAdd(base, i)
@@ -872,12 +878,10 @@ type SoftmaxPC struct {
 	D     uint32
 }
 
-// BuildSoftmaxLastAxis computes numerically stable Softmax along the last axis
-// with two Wave32 subgroups (64 threads/row) and a 2-element LDS reduction (3 barriers total instead of 14).
-// Dispatch: gx = Rows, gy = 1, gz = 1, local_size_x = 64, reqSubgroupSize = 32.
+// BuildSoftmaxLastAxis computes numerically stable Softmax along the last axis (64 threads/row).
 func BuildSoftmaxLastAxis() []uint32 {
-	kb := NewKernelBuilder(64, []uint32{PCTypeU64, PCTypeU64, PCTypeU32, PCTypeU32}, []uint32{0, 8, 16, 20}, true)
-	smem, ptrS := kb.DeclareWorkgroupF32(2)
+	kb := NewKernelBuilder(64, []uint32{PCTypeU64, PCTypeU64, PCTypeU32, PCTypeU32}, []uint32{0, 8, 16, 20}, false)
+	smem, ptrS := kb.DeclareWorkgroupF32(64)
 	kb.BeginMain(64)
 
 	xBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(0, kb.TU64))
@@ -885,8 +889,6 @@ func BuildSoftmaxLastAxis() []uint32 {
 	D := kb.LoadPC(3, kb.TU32)
 	row := kb.WGIdX()
 	lid := kb.LocalIdx()
-	lane := kb.SubLane()
-	subID := kb.Shr(lid, kb.C5)
 	base := kb.IMul(row, D)
 	c64 := kb.M.ConstantU32(kb.TU32, 64)
 	negInf := kb.M.ConstantF32(kb.TF32, float32(math.Inf(-1)))
@@ -894,12 +896,16 @@ func BuildSoftmaxLastAxis() []uint32 {
 	mx := kb.ForU32Accum(lid, D, c64, negInf, func(i, acc uint32) uint32 {
 		return kb.FMax(acc, kb.LoadF32(xBuf, kb.IAdd(base, i)))
 	})
-	mxSub := kb.SubgroupFMax(mx)
-	kb.If(kb.IEq(lane, kb.C0), func() {
-		kb.StoreSharedF32(smem, ptrS, subID, mxSub)
-	})
+	kb.StoreSharedF32(smem, ptrS, lid, mx)
 	kb.WorkgroupBarrier()
-	rowMax := kb.FMax(kb.LoadSharedF32(smem, ptrS, kb.C0), kb.LoadSharedF32(smem, ptrS, kb.C1))
+	for stride := uint32(32); stride >= 1; stride >>= 1 {
+		cs := kb.M.ConstantU32(kb.TU32, stride)
+		kb.If(kb.ULt(lid, cs), func() {
+			kb.StoreSharedF32(smem, ptrS, lid, kb.FMax(kb.LoadSharedF32(smem, ptrS, lid), kb.LoadSharedF32(smem, ptrS, kb.IAdd(lid, cs))))
+		})
+		kb.WorkgroupBarrier()
+	}
+	rowMax := kb.LoadSharedF32(smem, ptrS, kb.C0)
 	kb.WorkgroupBarrier()
 	allNegInf := kb.FEq(rowMax, negInf)
 	safeMax := kb.Select(kb.TF32, allNegInf, kb.CF0, rowMax)
@@ -908,12 +914,16 @@ func BuildSoftmaxLastAxis() []uint32 {
 		v := kb.Select(kb.TF32, allNegInf, kb.CF0, kb.Exp(kb.FSub(kb.LoadF32(xBuf, kb.IAdd(base, i)), safeMax)))
 		return kb.FAdd(acc, v)
 	})
-	esSub := kb.SubgroupFAdd(es)
-	kb.If(kb.IEq(lane, kb.C0), func() {
-		kb.StoreSharedF32(smem, ptrS, subID, esSub)
-	})
+	kb.StoreSharedF32(smem, ptrS, lid, es)
 	kb.WorkgroupBarrier()
-	sumExp := kb.FAdd(kb.LoadSharedF32(smem, ptrS, kb.C0), kb.LoadSharedF32(smem, ptrS, kb.C1))
+	for stride := uint32(32); stride >= 1; stride >>= 1 {
+		cs := kb.M.ConstantU32(kb.TU32, stride)
+		kb.If(kb.ULt(lid, cs), func() {
+			kb.StoreSharedF32(smem, ptrS, lid, kb.FAdd(kb.LoadSharedF32(smem, ptrS, lid), kb.LoadSharedF32(smem, ptrS, kb.IAdd(lid, cs))))
+		})
+		kb.WorkgroupBarrier()
+	}
+	sumExp := kb.LoadSharedF32(smem, ptrS, kb.C0)
 	invSum := kb.Select(kb.TF32, kb.FGt(sumExp, kb.CF0), kb.FDiv(kb.CF1, sumExp), kb.CF0)
 
 	kb.ForU32(lid, D, c64, func(i uint32) {

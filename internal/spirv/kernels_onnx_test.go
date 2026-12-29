@@ -331,7 +331,7 @@ func TestONNXKernelsGPU(t *testing.T) {
 
 		const eps = float32(1e-5)
 		lnPC := LayerNormPC{AddrX: xB.BDA, AddrGamma: gB.BDA, AddrBeta: bB.BDA, AddrY: yB.BDA, Rows: rows, D: D, Eps: eps}
-		runKernelTestSubgroup(t, ctx, BuildLayerNorm(), unsafe.Pointer(&lnPC), uint32(unsafe.Sizeof(lnPC)), 32, rows, 1, 1)
+		runKernelTest(t, ctx, BuildLayerNorm(), unsafe.Pointer(&lnPC), uint32(unsafe.Sizeof(lnPC)), rows, 1, 1)
 		wantLN := make([]float32, rows*D)
 		for r := 0; r < rows; r++ {
 			mean := 0.0
@@ -358,7 +358,7 @@ func TestONNXKernelsGPU(t *testing.T) {
 		x2B, _ := allocHostF32(t, ctx, x)
 		defer ctx.DestroyBuffer(x2B)
 		smPC := SoftmaxPC{AddrX: x2B.BDA, AddrY: yB.BDA, Rows: rows, D: D}
-		runKernelTestSubgroup(t, ctx, BuildSoftmaxLastAxis(), unsafe.Pointer(&smPC), uint32(unsafe.Sizeof(smPC)), 32, rows, 1, 1)
+		runKernelTest(t, ctx, BuildSoftmaxLastAxis(), unsafe.Pointer(&smPC), uint32(unsafe.Sizeof(smPC)), rows, 1, 1)
 		wantSM := make([]float32, rows*D)
 		for r := 0; r < 2; r++ {
 			mx := math.Inf(-1)
