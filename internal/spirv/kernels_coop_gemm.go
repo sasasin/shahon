@@ -56,7 +56,7 @@ type CoopGEMMF16PC struct {
 	StrideC  uint32
 	BiasMode uint32
 	ActMode  uint32
-	Pad0     uint32
+	SplitK   uint32
 }
 
 // RowGEMVF16PC is the push-constant layout for BuildRowGEMVF16 (48 bytes).
@@ -298,7 +298,7 @@ func BuildIm2Col3x3F16() []uint32 {
 	return kb.EndMain()
 }
 
-func buildCoopGEMMF16xF16(tile128 bool) []uint32 {
+func buildCoopGEMMF16xF16(tile128, splitK bool) []uint32 {
 	var localX, tileMN, subCount, hmCount, hnCount, smBStride uint32
 	if tile128 {
 		localX = 256
@@ -374,6 +374,7 @@ func buildCoopGEMMF16xF16(tile128 bool) []uint32 {
 	strideC := kb.LoadPC(10, kb.TU32)
 	biasMode := kb.LoadPC(11, kb.TU32)
 	actMode := kb.LoadPC(12, kb.TU32)
+	pcSplitK := kb.LoadPC(13, kb.TU32)
 
 	lid := kb.LocalIdx()
 	lane := kb.SubLane()
@@ -393,10 +394,18 @@ func buildCoopGEMMF16xF16(tile128 bool) []uint32 {
 
 	tileM := kb.IMul(kb.WGIdY(), cTile)
 	tileN := kb.IMul(kb.WGIdX(), cTile)
-	batch := kb.WGIdZ()
-	baseAV4 := kb.IMul(batch, kb.Shr(strideA, kb.C3))
-	baseBV4 := kb.IMul(batch, kb.Shr(strideB, kb.C3))
-	baseC := kb.IMul(batch, strideC)
+	var baseAV4, baseBV4, baseC, sk uint32
+	if splitK {
+		sk = kb.WGIdZ()
+		baseAV4 = kb.C0
+		baseBV4 = kb.C0
+		baseC = kb.IMul(sk, kb.IMul(M, N))
+	} else {
+		batch := kb.WGIdZ()
+		baseAV4 = kb.IMul(batch, kb.Shr(strideA, kb.C3))
+		baseBV4 = kb.IMul(batch, kb.Shr(strideB, kb.C3))
+		baseC = kb.IMul(batch, strideC)
+	}
 
 	kPadDiv8 := kb.Shr(KPad, kb.C3)
 	nPadDiv8 := kb.Shr(NPad, kb.C3)
@@ -488,31 +497,47 @@ func buildCoopGEMMF16xF16(tile128 bool) []uint32 {
 		}
 	}
 
-	// Prologue: load first K=32 tile into LDS.
-	for r := 0; r < 2; r++ {
-		kb.storeV4U32ToLDS(smemA, ptrSA, smABase[r], kb.LoadVec4U32(aRowBuf[r], kb.C0))
+	var kStart, kEnd uint32
+	if splitK {
+		nBlocks := kb.Shr(KPad, kb.C5)
+		bStart := kb.UDiv(kb.IMul(sk, nBlocks), pcSplitK)
+		bEnd := kb.UDiv(kb.IMul(kb.IAdd(sk, kb.C1), nBlocks), pcSplitK)
+		kStart = kb.Shl(bStart, kb.C5)
+		kEnd = kb.Shl(bEnd, kb.C5)
+	} else {
+		kStart = kb.C0
+		kEnd = KPad
 	}
-	kb.storeV4U32ToLDS(smemB, ptrSB, smBBase[0], kb.LoadVec4U32(bColBuf, bRow0OffV4))
-	kb.storeV4U32ToLDS(smemB, ptrSB, smBBase[1], kb.LoadVec4U32(bColBuf, kb.IAdd(bRow0OffV4, bStep16V4)))
-	kb.WorkgroupBarrier()
 
-	// VGPR double-buffered K-loop: prefetch next tile overlapped with current WMMAs.
-	kb.ForU32(c32, KPad, c32, func(kNext uint32) {
-		kNextV4 := kb.Shr(kNext, kb.C3)
-		bBaseNext := kb.IAdd(kb.IMul(kNext, nPadDiv8), bRow0OffV4)
-		pA0 := kb.LoadVec4U32(aRowBuf[0], kNextV4)
-		pA1 := kb.LoadVec4U32(aRowBuf[1], kNextV4)
-		pB0 := kb.LoadVec4U32(bColBuf, bBaseNext)
-		pB1 := kb.LoadVec4U32(bColBuf, kb.IAdd(bBaseNext, bStep16V4))
+	kb.If(kb.ULt(kStart, kEnd), func() {
+		// Prologue: load first K=32 tile into LDS.
+		kStartV4 := kb.Shr(kStart, kb.C3)
+		bBaseStart := kb.IAdd(kb.IMul(kStart, nPadDiv8), bRow0OffV4)
+		for r := 0; r < 2; r++ {
+			kb.storeV4U32ToLDS(smemA, ptrSA, smABase[r], kb.LoadVec4U32(aRowBuf[r], kStartV4))
+		}
+		kb.storeV4U32ToLDS(smemB, ptrSB, smBBase[0], kb.LoadVec4U32(bColBuf, bBaseStart))
+		kb.storeV4U32ToLDS(smemB, ptrSB, smBBase[1], kb.LoadVec4U32(bColBuf, kb.IAdd(bBaseStart, bStep16V4)))
+		kb.WorkgroupBarrier()
+
+		// VGPR double-buffered K-loop: prefetch next tile overlapped with current WMMAs.
+		kb.ForU32(kb.IAdd(kStart, c32), kEnd, c32, func(kNext uint32) {
+			kNextV4 := kb.Shr(kNext, kb.C3)
+			bBaseNext := kb.IAdd(kb.IMul(kNext, nPadDiv8), bRow0OffV4)
+			pA0 := kb.LoadVec4U32(aRowBuf[0], kNextV4)
+			pA1 := kb.LoadVec4U32(aRowBuf[1], kNextV4)
+			pB0 := kb.LoadVec4U32(bColBuf, bBaseNext)
+			pB1 := kb.LoadVec4U32(bColBuf, kb.IAdd(bBaseNext, bStep16V4))
+			emitWMMA()
+			kb.WorkgroupBarrier()
+			kb.storeV4U32ToLDS(smemA, ptrSA, smABase[0], pA0)
+			kb.storeV4U32ToLDS(smemA, ptrSA, smABase[1], pA1)
+			kb.storeV4U32ToLDS(smemB, ptrSB, smBBase[0], pB0)
+			kb.storeV4U32ToLDS(smemB, ptrSB, smBBase[1], pB1)
+			kb.WorkgroupBarrier()
+		})
 		emitWMMA()
-		kb.WorkgroupBarrier()
-		kb.storeV4U32ToLDS(smemA, ptrSA, smABase[0], pA0)
-		kb.storeV4U32ToLDS(smemA, ptrSA, smABase[1], pA1)
-		kb.storeV4U32ToLDS(smemB, ptrSB, smBBase[0], pB0)
-		kb.storeV4U32ToLDS(smemB, ptrSB, smBBase[1], pB1)
-		kb.WorkgroupBarrier()
 	})
-	emitWMMA()
 
 	// Epilogue via per-subgroup smemC slice.
 	subCBase := kb.IMul(subID, c256)
@@ -535,16 +560,20 @@ func buildCoopGEMMF16xF16(tile128 bool) []uint32 {
 				nGlob := kb.IAdd(tileN, kb.IAdd(subNInWG, kb.IAdd(kb.M.ConstantU32(kb.TU32, hn*16), lc)))
 				kb.If(kb.LogAnd(kb.ULt(mGlob, M), kb.ULt(nGlob, N)), func() {
 					v := kb.LoadSharedF32(smemC, ptrSC, kb.IAdd(subCBase, idx256))
-					acc := kb.DeclareLocal(kb.TF32)
-					kb.StoreLocal(acc, v)
-					kb.If(kb.IEq(biasMode, kb.C1), func() {
-						kb.StoreLocal(acc, kb.FAdd(kb.LoadLocal(kb.TF32, acc), kb.LoadF32(biasBuf, mGlob)))
-					})
-					kb.If(kb.IEq(biasMode, kb.C2), func() {
-						kb.StoreLocal(acc, kb.FAdd(kb.LoadLocal(kb.TF32, acc), kb.LoadF32(biasBuf, nGlob)))
-					})
-					outV := kb.applyActivation(kb.LoadLocal(kb.TF32, acc), actMode)
-					kb.StoreF32(cBuf, kb.IAdd(baseC, kb.IAdd(kb.IMul(mGlob, N), nGlob)), outV)
+					if splitK {
+						kb.StoreF32(cBuf, kb.IAdd(baseC, kb.IAdd(kb.IMul(mGlob, N), nGlob)), v)
+					} else {
+						acc := kb.DeclareLocal(kb.TF32)
+						kb.StoreLocal(acc, v)
+						kb.If(kb.IEq(biasMode, kb.C1), func() {
+							kb.StoreLocal(acc, kb.FAdd(kb.LoadLocal(kb.TF32, acc), kb.LoadF32(biasBuf, mGlob)))
+						})
+						kb.If(kb.IEq(biasMode, kb.C2), func() {
+							kb.StoreLocal(acc, kb.FAdd(kb.LoadLocal(kb.TF32, acc), kb.LoadF32(biasBuf, nGlob)))
+						})
+						outV := kb.applyActivation(kb.LoadLocal(kb.TF32, acc), actMode)
+						kb.StoreF32(cBuf, kb.IAdd(baseC, kb.IAdd(kb.IMul(mGlob, N), nGlob)), outV)
+					}
 				})
 			})
 			if ci < numAcc-1 {
@@ -557,12 +586,18 @@ func buildCoopGEMMF16xF16(tile128 bool) []uint32 {
 
 // BuildCoopGEMMF16xF16_64x64 generates a 64x64x32 Wave32 FP16 CoopMat GEMM with 128-bit loads.
 func BuildCoopGEMMF16xF16_64x64() []uint32 {
-	return buildCoopGEMMF16xF16(false)
+	return buildCoopGEMMF16xF16(false, false)
 }
 
 // BuildCoopGEMMF16xF16_128x128 generates a 128x128x32 Wave32 FP16 CoopMat GEMM with 128-bit loads.
 func BuildCoopGEMMF16xF16_128x128() []uint32 {
-	return buildCoopGEMMF16xF16(true)
+	return buildCoopGEMMF16xF16(true, false)
+}
+
+// BuildCoopGEMMF16xF16SplitK_64x64 generates a 64x64x32 Split-K Wave32 FP16 CoopMat GEMM.
+// Writes raw FP32 partial outputs [SplitK, M, N] without bias or activation.
+func BuildCoopGEMMF16xF16SplitK_64x64() []uint32 {
+	return buildCoopGEMMF16xF16(false, true)
 }
 
 // BuildRowGEMVF16 generates a coalesced M == 1 row-vector-matrix product over FP16 A/B -> FP32 C.
@@ -723,6 +758,56 @@ func BuildGEMVVec4() []uint32 {
 			kb.StoreLocal(acc, kb.FAdd(kb.LoadLocal(kb.TF32, acc), kb.LoadF32(biasBuf, m)))
 		})
 		kb.StoreF32(yBuf, m, kb.applyActivation(kb.LoadLocal(kb.TF32, acc), actMode))
+	})
+	return kb.EndMain()
+}
+
+// BuildGEMVVec4Wave32 generates a single-wave 128-bit LoadVec4F32 GEMV kernel with
+// zero LDS and zero barriers (ideal for N == 1 and small K <= 256, K % 4 == 0).
+// Dispatch: gx = M, gy = 1, gz = 1, local_size_x = 32, reqSubgroupSize = 32.
+func BuildGEMVVec4Wave32() []uint32 {
+	const localX = 32
+	types := []uint32{
+		PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64,
+		PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32,
+	}
+	offsets := []uint32{0, 8, 16, 24, 32, 36, 40, 44}
+	kb := NewKernelBuilder(localX, types, offsets, true)
+	kb.BeginMain(localX)
+
+	aV4 := kb.U64ToBuf(kb.PtrBufVec4F32, kb.LoadPC(0, kb.TU64))
+	xV4 := kb.U64ToBuf(kb.PtrBufVec4F32, kb.LoadPC(1, kb.TU64))
+	biasBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(2, kb.TU64))
+	yBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(3, kb.TU64))
+	M := kb.LoadPC(4, kb.TU32)
+	K := kb.LoadPC(5, kb.TU32)
+	hasBias := kb.LoadPC(6, kb.TU32)
+	actMode := kb.LoadPC(7, kb.TU32)
+
+	m := kb.WGIdX()
+	lane := kb.SubLane()
+	c32 := kb.C32
+	k4 := kb.Shr(K, kb.C2)
+
+	kb.If(kb.ULt(m, M), func() {
+		rowBase := kb.IMul(m, k4)
+		part := kb.ForU32Accum(lane, k4, c32, kb.CF0, func(i, acc uint32) uint32 {
+			av := kb.LoadVec4F32(aV4, kb.IAdd(rowBase, i))
+			xv := kb.LoadVec4F32(xV4, i)
+			a := kb.FMA(kb.Extract(kb.TF32, av, 0), kb.Extract(kb.TF32, xv, 0), acc)
+			a = kb.FMA(kb.Extract(kb.TF32, av, 1), kb.Extract(kb.TF32, xv, 1), a)
+			a = kb.FMA(kb.Extract(kb.TF32, av, 2), kb.Extract(kb.TF32, xv, 2), a)
+			return kb.FMA(kb.Extract(kb.TF32, av, 3), kb.Extract(kb.TF32, xv, 3), a)
+		})
+		total := kb.SubgroupFAdd(part)
+		kb.If(kb.IEq(lane, kb.C0), func() {
+			acc := kb.DeclareLocal(kb.TF32)
+			kb.StoreLocal(acc, total)
+			kb.If(kb.INe(hasBias, kb.C0), func() {
+				kb.StoreLocal(acc, kb.FAdd(kb.LoadLocal(kb.TF32, acc), kb.LoadF32(biasBuf, m)))
+			})
+			kb.StoreF32(yBuf, m, kb.applyActivation(kb.LoadLocal(kb.TF32, acc), actMode))
+		})
 	})
 	return kb.EndMain()
 }

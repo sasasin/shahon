@@ -84,6 +84,14 @@ func TestAllKernelsPassSpirvVal(t *testing.T) {
 		{"channel_mul_v4", BuildChannelMulVec4},
 		{"channel_affine_v4", BuildChannelAffineVec4},
 		{"reduce_mean_hw_v4", BuildReduceMeanHWVec4},
+
+		// Stage 2.6B kernels
+		{"conv3x3_f16_64x128", BuildImplicitConv3x3F16_64x128},
+		{"conv3x3_f16_96x128", BuildImplicitConv3x3F16_96x128},
+		{"conv3x3_f16_sk_64x128", BuildImplicitConv3x3F16SplitK_64x128},
+		{"coop_gemm_f16_sk_64", BuildCoopGEMMF16xF16SplitK_64x64},
+		{"reduce_splitk_v4", BuildReduceSplitKVec4},
+		{"gemv_v4_w32", BuildGEMVVec4Wave32},
 	}
 
 	tmpDir := t.TempDir()

@@ -1092,6 +1092,8 @@ func TestConv3x3OptimizedGPU(t *testing.T) {
 
 	spv64 := BuildImplicitConv3x3F16_64()
 	spv128 := BuildImplicitConv3x3F16_128()
+	spv64x128 := BuildImplicitConv3x3F16_64x128()
+	spv96x128 := BuildImplicitConv3x3F16_96x128()
 	spvSmall := BuildDirectConv3x3SmallM()
 	spvSmallT16 := BuildDirectConv3x3SmallMTile16()
 
@@ -1100,7 +1102,7 @@ func TestConv3x3OptimizedGPU(t *testing.T) {
 		cout, cin, ih, iw uint32
 		stride, pad       uint32
 		act               uint32
-		kind              string // "64", "128", "small", "small_t16"
+		kind              string // "64", "128", "64x128", "96x128", "small", "small_t16"
 	}{
 		{"small_M1_cin3_s2_none", 1, 3, 17, 19, 2, 1, ActNone, "small"},
 		{"small_M4_cin35_s1_silu", 4, 35, 13, 15, 1, 1, ActSiLU, "small"},
@@ -1109,6 +1111,9 @@ func TestConv3x3OptimizedGPU(t *testing.T) {
 		{"64_M32_cin3_s2_silu", 32, 3, 17, 19, 2, 1, ActSiLU, "64"},
 		{"64_M65_cin37_s1_gelu", 65, 37, 11, 13, 1, 1, ActGELU, "64"},
 		{"128_M192_cin35_s1_silu", 192, 35, 13, 15, 1, 1, ActSiLU, "128"},
+		{"64x128_M192_cin35_s1_silu", 192, 35, 13, 15, 1, 1, ActSiLU, "64x128"},
+		{"96x128_M192_cin35_s1_silu", 192, 35, 13, 15, 1, 1, ActSiLU, "96x128"},
+		{"96x128_M192_cin64_24x24_none", 192, 64, 24, 24, 1, 1, ActNone, "96x128"},
 	} {
 		t.Run("Conv3x3/"+tc.name, func(t *testing.T) {
 			oh := (tc.ih+2*tc.pad-3)/tc.stride + 1
@@ -1178,6 +1183,10 @@ func TestConv3x3OptimizedGPU(t *testing.T) {
 				runKernelTestSubgroup(t, ctx, spv64, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), 32, (oHW+63)/64, (tc.cout+63)/64, 1)
 			case "128":
 				runKernelTestSubgroup(t, ctx, spv128, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), 32, (oHW+127)/128, (tc.cout+127)/128, 1)
+			case "64x128":
+				runKernelTestSubgroup(t, ctx, spv64x128, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), 32, (oHW+127)/128, (tc.cout+63)/64, 1)
+			case "96x128":
+				runKernelTestSubgroup(t, ctx, spv96x128, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), 32, (oHW+127)/128, (tc.cout+95)/96, 1)
 			}
 			assertClose(t, tc.name, yS, want, 2e-2)
 		})
@@ -1186,6 +1195,7 @@ func TestConv3x3OptimizedGPU(t *testing.T) {
 	// Split-K implicit Conv3x3 + ReduceSplitK tests.
 	spvSK64 := BuildImplicitConv3x3F16SplitK_64()
 	spvSK128 := BuildImplicitConv3x3F16SplitK_128()
+	spvSK64x128 := BuildImplicitConv3x3F16SplitK_64x128()
 	spvRedSK := BuildReduceSplitK()
 	for _, tc := range []struct {
 		name              string
@@ -1193,10 +1203,11 @@ func TestConv3x3OptimizedGPU(t *testing.T) {
 		stride, pad       uint32
 		splitK            uint32
 		act               uint32
-		tile128           bool
+		tileMode          int
 	}{
-		{"sk64_M65_cin160_s1_silu_k3", 65, 160, 12, 12, 1, 1, 3, ActSiLU, false},
-		{"sk128_M192_cin256_s1_none_k4", 192, 256, 12, 16, 1, 1, 4, ActNone, true},
+		{"sk64_M65_cin160_s1_silu_k3", 65, 160, 12, 12, 1, 1, 3, ActSiLU, 0},
+		{"sk128_M192_cin256_s1_none_k4", 192, 256, 12, 16, 1, 1, 4, ActNone, 1},
+		{"sk64x128_M192_cin256_s1_silu_k4", 192, 256, 12, 16, 1, 1, 4, ActSiLU, 2},
 	} {
 		t.Run("Conv3x3SplitK/"+tc.name, func(t *testing.T) {
 			oh := (tc.ih+2*tc.pad-3)/tc.stride + 1
@@ -1258,9 +1269,12 @@ func TestConv3x3OptimizedGPU(t *testing.T) {
 				IH: tc.ih, IW: tc.iw, OH: oh, OW: ow, Stride: tc.stride, Pad: tc.pad,
 				HasBias: 1, ActMode: tc.act, SplitK: tc.splitK,
 			}
-			if tc.tile128 {
+			switch tc.tileMode {
+			case 1:
 				runKernelTestSubgroup(t, ctx, spvSK128, unsafe.Pointer(&ipc), uint32(unsafe.Sizeof(ipc)), 32, (oHW+127)/128, (tc.cout+127)/128, tc.splitK)
-			} else {
+			case 2:
+				runKernelTestSubgroup(t, ctx, spvSK64x128, unsafe.Pointer(&ipc), uint32(unsafe.Sizeof(ipc)), 32, (oHW+127)/128, (tc.cout+63)/64, tc.splitK)
+			default:
 				runKernelTestSubgroup(t, ctx, spvSK64, unsafe.Pointer(&ipc), uint32(unsafe.Sizeof(ipc)), 32, (oHW+63)/64, (tc.cout+63)/64, tc.splitK)
 			}
 			rpc := ReduceSplitKPC{

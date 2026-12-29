@@ -224,4 +224,161 @@ func TestVec4AndTiledKernelsGPU(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("ReduceSplitKVec4", func(t *testing.T) {
+		const cout, oHW, splitK = 64, 576, 4
+		part := make([]float32, splitK*cout*oHW)
+		bias := make([]float32, cout)
+		for i := range part {
+			part[i] = float32(((i*29)%199)-99) * 0.02
+		}
+		for m := range bias {
+			bias[m] = float32((m%17)-8) * 0.05
+		}
+		partB, _ := allocHostF32(t, ctx, part)
+		defer ctx.DestroyBuffer(partB)
+		biasB, _ := allocHostF32(t, ctx, bias)
+		defer ctx.DestroyBuffer(biasB)
+		yScalarB, yScalarS := allocHostF32(t, ctx, make([]float32, cout*oHW))
+		defer ctx.DestroyBuffer(yScalarB)
+		yV4B, yV4S := allocHostF32(t, ctx, make([]float32, cout*oHW))
+		defer ctx.DestroyBuffer(yV4B)
+
+		pcS := ReduceSplitKPC{AddrPartial: partB.BDA, AddrBias: biasB.BDA, AddrY: yScalarB.BDA, Cout: cout, OHW: oHW, SplitK: splitK, HasBias: 1, ActMode: ActSiLU}
+		runKernelTest(t, ctx, BuildReduceSplitK(), unsafe.Pointer(&pcS), uint32(unsafe.Sizeof(pcS)), (cout*oHW+255)/256, 1, 1)
+
+		pcV := pcS
+		pcV.AddrY = yV4B.BDA
+		runKernelTest(t, ctx, BuildReduceSplitKVec4(), unsafe.Pointer(&pcV), uint32(unsafe.Sizeof(pcV)), (cout*(oHW/4)+255)/256, 1, 1)
+
+		maxDiff := 0.0
+		for i := range yScalarS {
+			d := math.Abs(float64(yV4S[i] - yScalarS[i]))
+			if d > maxDiff {
+				maxDiff = d
+			}
+		}
+		if maxDiff > 1e-6 {
+			t.Fatalf("ReduceSplitKVec4 max_diff=%g > 1e-6", maxDiff)
+		}
+	})
+
+	t.Run("GEMVVec4Wave32", func(t *testing.T) {
+		const M, K = 3072, 128
+		a := make([]float32, M*K)
+		x := make([]float32, K)
+		b := make([]float32, M)
+		for i := range a {
+			a[i] = float32(((i*19)%83)-41) * 0.015
+		}
+		for i := range x {
+			x[i] = float32(((i*13)%61)-30) * 0.025
+		}
+		for i := range b {
+			b[i] = float32(i%11-5) * 0.04
+		}
+		aB, _ := allocHostF32(t, ctx, a)
+		defer ctx.DestroyBuffer(aB)
+		xB, _ := allocHostF32(t, ctx, x)
+		defer ctx.DestroyBuffer(xB)
+		bB, _ := allocHostF32(t, ctx, b)
+		defer ctx.DestroyBuffer(bB)
+		yB, yS := allocHostF32(t, ctx, make([]float32, M))
+		defer ctx.DestroyBuffer(yB)
+
+		pc := GEMVPC{AddrA: aB.BDA, AddrX: xB.BDA, AddrBias: bB.BDA, AddrY: yB.BDA, M: M, K: K, HasBias: 1, ActMode: ActSigmoid}
+		runKernelTestSubgroup(t, ctx, BuildGEMVVec4Wave32(), unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), 32, M, 1, 1)
+
+		maxDiff := 0.0
+		for m := 0; m < M; m++ {
+			acc := float64(b[m])
+			for k := 0; k < K; k++ {
+				acc += float64(a[m*K+k]) * float64(x[k])
+			}
+			want := refAct(acc, ActSigmoid)
+			if d := math.Abs(float64(yS[m]) - want); d > maxDiff {
+				maxDiff = d
+			}
+		}
+		if maxDiff > 1e-5 {
+			t.Fatalf("GEMVVec4Wave32 max_diff=%g > 1e-5", maxDiff)
+		}
+	})
+
+	t.Run("CoopGEMMF16SplitK_64x64", func(t *testing.T) {
+		hasCoopF16 := false
+		if ctx.Info.HasCoopMatrix {
+			if props, err := ctx.QueryCoopMatrixProps(); err == nil {
+				for _, pr := range props {
+					if pr.M == 16 && pr.N == 16 && pr.K == 16 &&
+						pr.AType == vk.CompFloat16 && pr.BType == vk.CompFloat16 &&
+						pr.CType == vk.CompFloat32 && pr.ResultType == vk.CompFloat32 &&
+						pr.Scope == vk.ScopeSubgroup {
+						hasCoopF16 = true
+						break
+					}
+				}
+			}
+		}
+		if !hasCoopF16 {
+			t.Skip("CoopF16 unavailable")
+		}
+		const M, N, K, splitK = 192, 144, 512, 4
+		kPad := uint32((K + 31) &^ 31)
+		nPad := uint32((N + 7) &^ 7)
+		a := make([]float32, M*K)
+		b := make([]float32, K*N)
+		bias := make([]float32, M)
+		for i := range a {
+			a[i] = float32(((i*17+3)%37)-18) * 0.02
+		}
+		for i := range b {
+			b[i] = float32(((i*13+7)%31)-15) * 0.02
+		}
+		for i := range bias {
+			bias[i] = float32((i%13)-6) * 0.05
+		}
+		want := make([]float32, M*N)
+		for m := 0; m < M; m++ {
+			for n := 0; n < N; n++ {
+				acc := float64(bias[m])
+				for k := 0; k < K; k++ {
+					acc += float64(a[m*K+k]) * float64(b[k*N+n])
+				}
+				want[m*N+n] = float32(refAct(acc, ActSiLU))
+			}
+		}
+		aB, _ := allocHostF32(t, ctx, a)
+		defer ctx.DestroyBuffer(aB)
+		bB, _ := allocHostF32(t, ctx, b)
+		defer ctx.DestroyBuffer(bB)
+		a16B, _ := allocHostU32(t, ctx, make([]uint32, M*int(kPad)/2))
+		defer ctx.DestroyBuffer(a16B)
+		b16B, _ := allocHostU32(t, ctx, make([]uint32, int(kPad)*int(nPad)/2))
+		defer ctx.DestroyBuffer(b16B)
+		biB, _ := allocHostF32(t, ctx, bias)
+		defer ctx.DestroyBuffer(biB)
+		partB, _ := allocHostF32(t, ctx, make([]float32, splitK*M*N))
+		defer ctx.DestroyBuffer(partB)
+		cB, cS := allocHostF32(t, ctx, make([]float32, M*N))
+		defer ctx.DestroyBuffer(cB)
+
+		castSPV := BuildCastF32ToF16Pad()
+		caPC := CastF16PadPC{AddrSrc: aB.BDA, AddrDst: a16B.BDA, Rows: M, Cols: K, RowsPad: M, ColsPad: kPad, Batch: 1}
+		runKernelTest(t, ctx, castSPV, unsafe.Pointer(&caPC), uint32(unsafe.Sizeof(caPC)), (M*(kPad/2)+255)/256, 1, 1)
+		cbPC := CastF16PadPC{AddrSrc: bB.BDA, AddrDst: b16B.BDA, Rows: K, Cols: N, RowsPad: kPad, ColsPad: nPad, Batch: 1}
+		runKernelTest(t, ctx, castSPV, unsafe.Pointer(&cbPC), uint32(unsafe.Sizeof(cbPC)), (kPad*(nPad/2)+255)/256, 1, 1)
+
+		gPC := CoopGEMMF16PC{
+			AddrA: a16B.BDA, AddrB: b16B.BDA, AddrBias: biB.BDA, AddrC: partB.BDA,
+			M: M, N: N, KPad: kPad, NPad: nPad,
+			StrideA: M * kPad, StrideB: kPad * nPad, StrideC: M * N,
+			BiasMode: 1, ActMode: ActSiLU, SplitK: splitK,
+		}
+		runKernelTestSubgroup(t, ctx, BuildCoopGEMMF16xF16SplitK_64x64(), unsafe.Pointer(&gPC), uint32(unsafe.Sizeof(gPC)), 32, (N+63)/64, (M+63)/64, splitK)
+
+		rPC := ReduceSplitKPC{AddrPartial: partB.BDA, AddrBias: biB.BDA, AddrY: cB.BDA, Cout: M, OHW: N, SplitK: splitK, HasBias: 1, ActMode: ActSiLU}
+		runKernelTest(t, ctx, BuildReduceSplitK(), unsafe.Pointer(&rPC), uint32(unsafe.Sizeof(rPC)), (M*N+255)/256, 1, 1)
+		assertClose(t, "coop_gemm_f16_sk_64", cS, want, 2e-2)
+	})
 }

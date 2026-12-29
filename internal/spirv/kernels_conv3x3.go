@@ -20,25 +20,54 @@ type ImplicitConv3x3F16PC struct {
 	SplitK   uint32
 }
 
-func buildImplicitConv3x3F16(tile128, splitK bool) []uint32 {
-	var localX, tileMN, subCount, hmCount, hnCount, smBStride uint32
+// buildImplicitConv3x3F16 builds an implicit 3x3 FP16 CoopMat Conv kernel reading FP32 X directly.
+// tileMode: 0 = 64x64 (localX=128), 1 = 128x128 (localX=256), 2 = 64x128 (localX=256), 3 = 96x128 (localX=256).
+func buildImplicitConv3x3F16(tileMode int, splitK bool) []uint32 {
+	var localX, tileMSize, tileNSize, subCount, hmCount, hnCount, smBStride, aLoads uint32
 	var pairMask, pairShift uint32
-	if tile128 {
+	switch tileMode {
+	case 1: // 128x128
 		localX = 256
-		tileMN = 128
+		tileMSize = 128
+		tileNSize = 128
 		subCount = 8
 		hmCount = 4
 		hnCount = 2
 		smBStride = 68 // 64 u32 (=128 fp16) + 4 u32 pad
+		aLoads = 2
 		pairMask = 63
 		pairShift = 6
-	} else {
+	case 2: // 64x128
+		localX = 256
+		tileMSize = 64
+		tileNSize = 128
+		subCount = 8
+		hmCount = 2
+		hnCount = 2
+		smBStride = 68 // 64 u32 (=128 fp16) + 4 u32 pad
+		aLoads = 1     // 64 rows x 4 uvec4 = 256 threads x 1 load
+		pairMask = 63
+		pairShift = 6
+	case 3: // 96x128
+		localX = 256
+		tileMSize = 96
+		tileNSize = 128
+		subCount = 8
+		hmCount = 3
+		hnCount = 2
+		smBStride = 68 // 64 u32 (=128 fp16) + 4 u32 pad
+		aLoads = 2     // load 0: all 256 threads (rows 0..63), load 1: waves 0..3 (rows 64..95)
+		pairMask = 63
+		pairShift = 6
+	default: // 0: 64x64
 		localX = 128
-		tileMN = 64
+		tileMSize = 64
+		tileNSize = 64
 		subCount = 4
 		hmCount = 2
 		hnCount = 2
 		smBStride = 36 // 32 u32 (=64 fp16) + 4 u32 pad
+		aLoads = 2
 		pairMask = 31
 		pairShift = 5
 	}
@@ -62,7 +91,8 @@ func buildImplicitConv3x3F16(tile128, splitK bool) []uint32 {
 	c16 := kb.C16
 	c20 := kb.M.ConstantU32(kb.TU32, 20) // A LDS stride in u32 (32 fp16 + 8 fp16 pad)
 	c32 := kb.C32
-	cTile := kb.M.ConstantU32(kb.TU32, tileMN)
+	cTileM := kb.M.ConstantU32(kb.TU32, tileMSize)
+	cTileN := kb.M.ConstantU32(kb.TU32, tileNSize)
 	cSmBStride := kb.M.ConstantU32(kb.TU32, smBStride)
 	c256 := kb.M.ConstantU32(kb.TU32, 256)
 	c16U64 := kb.M.ConstantU64(kb.TU64, 16)
@@ -78,7 +108,7 @@ func buildImplicitConv3x3F16(tile128, splitK bool) []uint32 {
 	tMatC := kb.M.TypeCoopMatrix(kb.TF32, kb.CScopeSub, c16, c16, cUseC)
 	cNullC := kb.M.ConstantNull(tMatC)
 
-	smemA, ptrSA := kb.DeclareWorkgroupU32(tileMN * 20)
+	smemA, ptrSA := kb.DeclareWorkgroupU32(tileMSize * 20)
 	smemB, ptrSB := kb.DeclareWorkgroupU32(32 * smBStride)
 	smemC, ptrSC := kb.DeclareWorkgroupF32(subCount * 256)
 
@@ -113,20 +143,31 @@ func buildImplicitConv3x3F16(tile128, splitK bool) []uint32 {
 	lane := kb.SubLane()
 	subID := kb.Shr(lid, kb.C5)
 	var subM, subN, subMInWG, subNInWG uint32
-	if tile128 {
+	switch tileMode {
+	case 1: // 128x128: 2x4 subgroups of 64x32
 		subM = kb.Shr(subID, kb.C2)
 		subN = kb.BitAnd(subID, kb.C3)
 		subMInWG = kb.Shl(subM, kb.C6)
 		subNInWG = kb.Shl(subN, kb.C5)
-	} else {
+	case 2: // 64x128: 2x4 subgroups of 32x32
+		subM = kb.Shr(subID, kb.C2)
+		subN = kb.BitAnd(subID, kb.C3)
+		subMInWG = kb.Shl(subM, kb.C5)
+		subNInWG = kb.Shl(subN, kb.C5)
+	case 3: // 96x128: 2x4 subgroups of 48x32
+		subM = kb.Shr(subID, kb.C2)
+		subN = kb.BitAnd(subID, kb.C3)
+		subMInWG = kb.IMul(subM, kb.M.ConstantU32(kb.TU32, 48))
+		subNInWG = kb.Shl(subN, kb.C5)
+	default: // 64x64: 2x2 subgroups of 32x32
 		subM = kb.Shr(subID, kb.C1)
 		subN = kb.BitAnd(subID, kb.C1)
 		subMInWG = kb.Shl(subM, kb.C5)
 		subNInWG = kb.Shl(subN, kb.C5)
 	}
 
-	tileM := kb.IMul(kb.WGIdY(), cTile)
-	tileN := kb.IMul(kb.WGIdX(), cTile)
+	tileM := kb.IMul(kb.WGIdY(), cTileM)
+	tileN := kb.IMul(kb.WGIdX(), cTileN)
 	oHW := kb.IMul(oH, oW)
 	iHW := kb.IMul(iH, iW)
 	iHS := kb.S32ToS32(iH)
@@ -143,13 +184,35 @@ func buildImplicitConv3x3F16(tile128, splitK bool) []uint32 {
 	ldAColU32 := kb.Shl(ldAColV4, kb.C2)
 	var aRowBuf [2]uint32
 	var smABase [2]uint32
-	aStepRows := tileMN / 2
-	for r := uint32(0); r < 2; r++ {
-		rLoc := kb.IAdd(ldARow0, kb.M.ConstantU32(kb.TU32, r*aStepRows))
-		smABase[r] = kb.IAdd(kb.IMul(rLoc, c20), ldAColU32)
-		safeM := kb.UMin(kb.IAdd(tileM, rLoc), coutMax)
-		offV4 := kb.IAdd(kb.IMul(safeM, wRowStrideV4), ldAColV4)
-		aRowBuf[r] = kb.U64ToBuf(kb.PtrBufVec4U32, kb.IAddU64(wAddr, kb.IMulU64(kb.U32ToU64(offV4), c16U64)))
+	var hasA1, vPA1 uint32
+	if tileMode == 3 {
+		// 96 rows x 4 uvec4 = 384 uvec4 across 256 threads:
+		// load 0 covers rows 0..63 unconditionally; load 1 covers rows 64..95 on waves 0..3 only.
+		c64 := kb.M.ConstantU32(kb.TU32, 64)
+		c95 := kb.M.ConstantU32(kb.TU32, 95)
+		c128 := kb.M.ConstantU32(kb.TU32, 128)
+		hasA1 = kb.ULt(lid, c128)
+		tPtrFnVec4U32 := kb.M.TypePointer(StorageFunction, kb.TVec4U32)
+		vPA1 = kb.DeclareFunctionVar(tPtrFnVec4U32)
+		for r := uint32(0); r < 2; r++ {
+			rLoc := ldARow0
+			if r == 1 {
+				rLoc = kb.UMin(kb.IAdd(ldARow0, c64), c95)
+			}
+			smABase[r] = kb.IAdd(kb.IMul(rLoc, c20), ldAColU32)
+			safeM := kb.UMin(kb.IAdd(tileM, rLoc), coutMax)
+			offV4 := kb.IAdd(kb.IMul(safeM, wRowStrideV4), ldAColV4)
+			aRowBuf[r] = kb.U64ToBuf(kb.PtrBufVec4U32, kb.IAddU64(wAddr, kb.IMulU64(kb.U32ToU64(offV4), c16U64)))
+		}
+	} else {
+		aStepRows := tileMSize / aLoads
+		for r := uint32(0); r < aLoads; r++ {
+			rLoc := kb.IAdd(ldARow0, kb.M.ConstantU32(kb.TU32, r*aStepRows))
+			smABase[r] = kb.IAdd(kb.IMul(rLoc, c20), ldAColU32)
+			safeM := kb.UMin(kb.IAdd(tileM, rLoc), coutMax)
+			offV4 := kb.IAdd(kb.IMul(safeM, wRowStrideV4), ldAColV4)
+			aRowBuf[r] = kb.U64ToBuf(kb.PtrBufVec4U32, kb.IAddU64(wAddr, kb.IMulU64(kb.U32ToU64(offV4), c16U64)))
+		}
 	}
 
 	// Precompute spatial output coordinates for B-tile loader (2 FP16 columns per thread).
@@ -280,24 +343,54 @@ func buildImplicitConv3x3F16(tile128, splitK bool) []uint32 {
 
 			// Prologue: load first K=32 tile into LDS.
 			wOffStart := kb.Shr(kb.IAdd(kOff, icStart), kb.C3)
-			pA0Init := kb.LoadVec4U32(aRowBuf[0], wOffStart)
-			pA1Init := kb.LoadVec4U32(aRowBuf[1], wOffStart)
+			var pAInit [2]uint32
+			pAInit[0] = kb.LoadVec4U32(aRowBuf[0], wOffStart)
+			if tileMode == 3 {
+				kb.If(hasA1, func() {
+					kb.M.Op(OpStore, vPA1, kb.LoadVec4U32(aRowBuf[1], wOffStart))
+				})
+			} else if aLoads == 2 {
+				pAInit[1] = kb.LoadVec4U32(aRowBuf[1], wOffStart)
+			}
 			pBInit := prefetchB(icStart)
-			kb.storeV4U32ToLDS(smemA, ptrSA, smABase[0], pA0Init)
-			kb.storeV4U32ToLDS(smemA, ptrSA, smABase[1], pA1Init)
+			kb.storeV4U32ToLDS(smemA, ptrSA, smABase[0], pAInit[0])
+			if tileMode == 3 {
+				kb.If(hasA1, func() {
+					v := kb.M.NewID()
+					kb.M.Op(OpLoad, kb.TVec4U32, v, vPA1)
+					kb.storeV4U32ToLDS(smemA, ptrSA, smABase[1], v)
+				})
+			} else if aLoads == 2 {
+				kb.storeV4U32ToLDS(smemA, ptrSA, smABase[1], pAInit[1])
+			}
 			storeB(pBInit)
 			kb.WorkgroupBarrier()
 
 			// VGPR double-buffered loop: prefetch next K=32 tile overlapped with WMMAs.
 			kb.ForU32(kb.IAdd(icStart, c32), icEnd, c32, func(icNext uint32) {
 				wOffNext := kb.Shr(kb.IAdd(kOff, icNext), kb.C3)
-				pA0 := kb.LoadVec4U32(aRowBuf[0], wOffNext)
-				pA1 := kb.LoadVec4U32(aRowBuf[1], wOffNext)
+				var pA [2]uint32
+				pA[0] = kb.LoadVec4U32(aRowBuf[0], wOffNext)
+				if tileMode == 3 {
+					kb.If(hasA1, func() {
+						kb.M.Op(OpStore, vPA1, kb.LoadVec4U32(aRowBuf[1], wOffNext))
+					})
+				} else if aLoads == 2 {
+					pA[1] = kb.LoadVec4U32(aRowBuf[1], wOffNext)
+				}
 				pB := prefetchB(icNext)
 				emitWMMA()
 				kb.WorkgroupBarrier()
-				kb.storeV4U32ToLDS(smemA, ptrSA, smABase[0], pA0)
-				kb.storeV4U32ToLDS(smemA, ptrSA, smABase[1], pA1)
+				kb.storeV4U32ToLDS(smemA, ptrSA, smABase[0], pA[0])
+				if tileMode == 3 {
+					kb.If(hasA1, func() {
+						v := kb.M.NewID()
+						kb.M.Op(OpLoad, kb.TVec4U32, v, vPA1)
+						kb.storeV4U32ToLDS(smemA, ptrSA, smABase[1], v)
+					})
+				} else if aLoads == 2 {
+					kb.storeV4U32ToLDS(smemA, ptrSA, smABase[1], pA[1])
+				}
 				storeB(pB)
 				kb.WorkgroupBarrier()
 			})
@@ -356,22 +449,37 @@ func buildImplicitConv3x3F16(tile128, splitK bool) []uint32 {
 
 // BuildImplicitConv3x3F16_64 generates a 64x64 implicit 3x3 Wave32 FP16 CoopMat Conv kernel.
 func BuildImplicitConv3x3F16_64() []uint32 {
-	return buildImplicitConv3x3F16(false, false)
+	return buildImplicitConv3x3F16(0, false)
 }
 
 // BuildImplicitConv3x3F16_128 generates a 128x128 implicit 3x3 Wave32 FP16 CoopMat Conv kernel.
 func BuildImplicitConv3x3F16_128() []uint32 {
-	return buildImplicitConv3x3F16(true, false)
+	return buildImplicitConv3x3F16(1, false)
+}
+
+// BuildImplicitConv3x3F16_64x128 generates a 64x128 implicit 3x3 Wave32 FP16 CoopMat Conv kernel.
+func BuildImplicitConv3x3F16_64x128() []uint32 {
+	return buildImplicitConv3x3F16(2, false)
+}
+
+// BuildImplicitConv3x3F16_96x128 generates a 96x128 implicit 3x3 Wave32 FP16 CoopMat Conv kernel.
+func BuildImplicitConv3x3F16_96x128() []uint32 {
+	return buildImplicitConv3x3F16(3, false)
 }
 
 // BuildImplicitConv3x3F16SplitK_64 generates a 64x64 Split-K implicit 3x3 FP16 CoopMat Conv kernel.
 func BuildImplicitConv3x3F16SplitK_64() []uint32 {
-	return buildImplicitConv3x3F16(false, true)
+	return buildImplicitConv3x3F16(0, true)
 }
 
 // BuildImplicitConv3x3F16SplitK_128 generates a 128x128 Split-K implicit 3x3 FP16 CoopMat Conv kernel.
 func BuildImplicitConv3x3F16SplitK_128() []uint32 {
-	return buildImplicitConv3x3F16(true, true)
+	return buildImplicitConv3x3F16(1, true)
+}
+
+// BuildImplicitConv3x3F16SplitK_64x128 generates a 64x128 Split-K implicit 3x3 FP16 CoopMat Conv kernel.
+func BuildImplicitConv3x3F16SplitK_64x128() []uint32 {
+	return buildImplicitConv3x3F16(2, true)
 }
 
 // ReduceSplitKPC is the push-constant layout for BuildReduceSplitK (44 bytes).
@@ -419,6 +527,61 @@ func BuildReduceSplitK() []uint32 {
 			kb.StoreLocal(acc, kb.FAdd(kb.LoadLocal(kb.TF32, acc), kb.LoadF32(bBuf, m)))
 		})
 		kb.StoreF32(yBuf, gid, kb.applyActivation(kb.LoadLocal(kb.TF32, acc), actMode))
+	})
+	return kb.EndMain()
+}
+
+// BuildReduceSplitKVec4 sums Split-K partial FP32 outputs using 128-bit LoadVec4F32/StoreVec4F32
+// (requires OHW%4==0 and 16B-aligned AddrPartial/AddrY).
+// Dispatch: gx = (Cout*(OHW/4)+255)/256, gy = 1, gz = 1, local_size_x = 256.
+func BuildReduceSplitKVec4() []uint32 {
+	types := []uint32{
+		PCTypeU64, PCTypeU64, PCTypeU64,
+		PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32,
+	}
+	offsets := []uint32{0, 8, 16, 24, 28, 32, 36, 40}
+	kb := NewKernelBuilder(256, types, offsets, false)
+	kb.BeginMain(256)
+
+	pV4 := kb.U64ToBuf(kb.PtrBufVec4F32, kb.LoadPC(0, kb.TU64))
+	bBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(1, kb.TU64))
+	yV4 := kb.U64ToBuf(kb.PtrBufVec4F32, kb.LoadPC(2, kb.TU64))
+	cout := kb.LoadPC(3, kb.TU32)
+	oHW := kb.LoadPC(4, kb.TU32)
+	splitK := kb.LoadPC(5, kb.TU32)
+	hasBias := kb.LoadPC(6, kb.TU32)
+	actMode := kb.LoadPC(7, kb.TU32)
+
+	oHW4 := kb.Shr(oHW, kb.C2)
+	total4 := kb.IMul(cout, oHW4)
+	gid := kb.GIdX()
+
+	kb.If(kb.ULt(gid, total4), func() {
+		var acc [4]uint32
+		for i := 0; i < 4; i++ {
+			acc[i] = kb.DeclareLocal(kb.TF32)
+			kb.StoreLocal(acc[i], kb.CF0)
+		}
+		kb.ForU32(kb.C0, splitK, kb.C1, func(sk uint32) {
+			v4 := kb.LoadVec4F32(pV4, kb.IAdd(kb.IMul(sk, total4), gid))
+			for i := 0; i < 4; i++ {
+				kb.StoreLocal(acc[i], kb.FAdd(kb.LoadLocal(kb.TF32, acc[i]), kb.Extract(kb.TF32, v4, uint32(i))))
+			}
+		})
+		kb.If(kb.INe(hasBias, kb.C0), func() {
+			m := kb.UDiv(gid, oHW4)
+			bias := kb.LoadF32(bBuf, m)
+			for i := 0; i < 4; i++ {
+				kb.StoreLocal(acc[i], kb.FAdd(kb.LoadLocal(kb.TF32, acc[i]), bias))
+			}
+		})
+		var out [4]uint32
+		for i := 0; i < 4; i++ {
+			out[i] = kb.applyActivation(kb.LoadLocal(kb.TF32, acc[i]), actMode)
+		}
+		outV4 := kb.M.NewID()
+		kb.M.Op(OpCompositeConstruct, kb.TVec4F32, outV4, out[0], out[1], out[2], out[3])
+		kb.StoreVec4F32(yV4, gid, outV4)
 	})
 	return kb.EndMain()
 }
