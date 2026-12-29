@@ -1,0 +1,1172 @@
+package engine
+
+import (
+	"encoding/binary"
+	"fmt"
+	"math"
+	"slices"
+	"unsafe"
+
+	"github.com/sasasin/ftcn-ocr/internal/onnx"
+	"github.com/sasasin/ftcn-ocr/internal/spirv"
+	"github.com/sasasin/ftcn-ocr/internal/vk"
+)
+
+const alignBytes = 256
+
+func alignUp(n uint64, a uint64) uint64 {
+	return (n + a - 1) &^ (a - 1)
+}
+
+func numElems(shape []int64) int64 {
+	n := int64(1)
+	for _, d := range shape {
+		n *= d
+	}
+	return n
+}
+
+func dtypeBytes(dt onnx.DataType) int64 {
+	b := dt.ByteSize()
+	if b <= 0 {
+		return 4
+	}
+	return int64(b)
+}
+
+// Pipelines holds the shared set of compiled SPIR-V compute pipelines for all ONNX ops.
+type Pipelines struct {
+	ctx        *vk.Context
+	add        *vk.ComputePipeline
+	sub        *vk.ComputePipeline
+	mul        *vk.ComputePipeline
+	div        *vk.ComputePipeline
+	less       *vk.ComputePipeline
+	where      *vk.ComputePipeline
+	sigmoid    *vk.ComputePipeline
+	exp        *vk.ComputePipeline
+	erf        *vk.ComputePipeline
+	gemm       *vk.ComputePipeline
+	im2col3x3  *vk.ComputePipeline
+	dwConv3x3  *vk.ComputePipeline
+	chanAffine *vk.ComputePipeline
+	reduceMean *vk.ComputePipeline
+	resize     *vk.ComputePipeline
+	pad2d      *vk.ComputePipeline
+	maxPool3x3 *vk.ComputePipeline
+	layerNorm  *vk.ComputePipeline
+	softmax    *vk.ComputePipeline
+	transpose  *vk.ComputePipeline
+	modI64     *vk.ComputePipeline
+	gatherA0   *vk.ComputePipeline
+	gatherSc   *vk.ComputePipeline
+}
+
+// NewPipelines compiles all SPIR-V compute shaders once for reuse across models.
+func NewPipelines(ctx *vk.Context) (*Pipelines, error) {
+	p := &Pipelines{ctx: ctx}
+	specs := []struct {
+		dst  **vk.ComputePipeline
+		spv  []uint32
+		size uint32
+		name string
+	}{
+		{&p.add, spirv.BuildBroadcastBinOp("add"), uint32(unsafe.Sizeof(spirv.BroadcastBinPC{})), "add"},
+		{&p.sub, spirv.BuildBroadcastBinOp("sub"), uint32(unsafe.Sizeof(spirv.BroadcastBinPC{})), "sub"},
+		{&p.mul, spirv.BuildBroadcastBinOp("mul"), uint32(unsafe.Sizeof(spirv.BroadcastBinPC{})), "mul"},
+		{&p.div, spirv.BuildBroadcastBinOp("div"), uint32(unsafe.Sizeof(spirv.BroadcastBinPC{})), "div"},
+		{&p.less, spirv.BuildBroadcastBinOp("less"), uint32(unsafe.Sizeof(spirv.BroadcastBinPC{})), "less"},
+		{&p.where, spirv.BuildWhereF32(), uint32(unsafe.Sizeof(spirv.WherePC{})), "where"},
+		{&p.sigmoid, spirv.BuildUnaryOp("sigmoid"), uint32(unsafe.Sizeof(spirv.UnaryPC{})), "sigmoid"},
+		{&p.exp, spirv.BuildUnaryOp("exp"), uint32(unsafe.Sizeof(spirv.UnaryPC{})), "exp"},
+		{&p.erf, spirv.BuildUnaryOp("erf"), uint32(unsafe.Sizeof(spirv.UnaryPC{})), "erf"},
+		{&p.gemm, spirv.BuildBatchedGEMM(), uint32(unsafe.Sizeof(spirv.BatchedGEMMPC{})), "gemm"},
+		{&p.im2col3x3, spirv.BuildIm2Col3x3(), uint32(unsafe.Sizeof(spirv.Im2Col3x3PC{})), "im2col3x3"},
+		{&p.dwConv3x3, spirv.BuildDepthwiseConv3x3(), uint32(unsafe.Sizeof(spirv.DepthwiseConv3x3PC{})), "dw_conv3x3"},
+		{&p.chanAffine, spirv.BuildChannelAffine(), uint32(unsafe.Sizeof(spirv.ChannelAffinePC{})), "chan_affine"},
+		{&p.reduceMean, spirv.BuildReduceMeanHW(), uint32(unsafe.Sizeof(spirv.ReduceMeanHWPC{})), "reduce_mean_hw"},
+		{&p.resize, spirv.BuildResizeBilinearAlignCorners(), uint32(unsafe.Sizeof(spirv.ResizePC{})), "resize"},
+		{&p.pad2d, spirv.BuildPad2DConstant(), uint32(unsafe.Sizeof(spirv.Pad2DPC{})), "pad2d"},
+		{&p.maxPool3x3, spirv.BuildMaxPool3x3(), uint32(unsafe.Sizeof(spirv.MaxPool3x3PC{})), "maxpool3x3"},
+		{&p.layerNorm, spirv.BuildLayerNorm(), uint32(unsafe.Sizeof(spirv.LayerNormPC{})), "layernorm"},
+		{&p.softmax, spirv.BuildSoftmaxLastAxis(), uint32(unsafe.Sizeof(spirv.SoftmaxPC{})), "softmax"},
+		{&p.transpose, spirv.BuildTranspose4D(), uint32(unsafe.Sizeof(spirv.Transpose4DPC{})), "transpose4d"},
+		{&p.modI64, spirv.BuildModI64(), uint32(unsafe.Sizeof(spirv.ModI64PC{})), "mod_i64"},
+		{&p.gatherA0, spirv.BuildGatherAxis0I64(), uint32(unsafe.Sizeof(spirv.GatherAxis0I64PC{})), "gather_axis0"},
+		{&p.gatherSc, spirv.BuildGatherScalarAxis(), uint32(unsafe.Sizeof(spirv.GatherScalarAxisPC{})), "gather_scalar"},
+	}
+	for _, s := range specs {
+		pipe, err := ctx.CreateComputePipeline(s.spv, s.size, 0)
+		if err != nil {
+			p.Close()
+			return nil, fmt.Errorf("compile pipeline %s: %w", s.name, err)
+		}
+		pipe.Name = s.name
+		*s.dst = pipe
+	}
+	return p, nil
+}
+
+func (p *Pipelines) Close() {
+	if p == nil || p.ctx == nil {
+		return
+	}
+	for _, pipe := range []*vk.ComputePipeline{
+		p.add, p.sub, p.mul, p.div, p.less, p.where, p.sigmoid, p.exp, p.erf,
+		p.gemm, p.im2col3x3, p.dwConv3x3, p.chanAffine, p.reduceMean,
+		p.resize, p.pad2d, p.maxPool3x3, p.layerNorm, p.softmax,
+		p.transpose, p.modI64, p.gatherA0, p.gatherSc,
+	} {
+		p.ctx.DestroyComputePipeline(pipe)
+	}
+}
+
+type ioBinding struct {
+	name      string
+	dtype     onnx.DataType
+	shape     []int64
+	byteSize  uint64
+	stageOff  uint64
+	actBuf    *vk.Buffer
+	actOffset uint64
+}
+
+// Session is a compiled, statically planned Vulkan ONNX model with a pre-recorded command buffer.
+type Session struct {
+	ctx         *vk.Context
+	pipes       *Pipelines
+	pool        *vk.CommandPool
+	cb          *vk.CommandBuffer
+	weightBuf   *vk.Buffer
+	actBuf      *vk.Buffer
+	scratchBuf  *vk.Buffer
+	stageInBuf  *vk.Buffer
+	stageOutBuf *vk.Buffer
+	stageInPtr  unsafe.Pointer
+	stageOutPtr unsafe.Pointer
+	inputs      map[string]ioBinding
+	outputs     map[string]ioBinding
+	outOrder    []string
+
+	WeightBytes  uint64
+	ActBytes     uint64
+	ScratchBytes uint64
+	NodeCount    int
+}
+
+type tensorLoc struct {
+	buf    *vk.Buffer
+	offset uint64
+	bda    uint64
+	size   uint64
+	root   string // canonical root tensor name for alias lifetime tracking
+	isWt   bool
+}
+
+type allocEntry struct {
+	name     string
+	size     uint64
+	firstUse int
+	lastUse  int
+	offset   uint64
+}
+
+// LoadSession parses an ONNX model, folds BatchNorm and constants, plans VRAM buffers,
+// uploads weights, and pre-records a single reusable Vulkan command buffer.
+func LoadSession(ctx *vk.Context, pipes *Pipelines, modelPath string) (*Session, error) {
+	m, err := onnx.LoadFile(modelPath)
+	if err != nil {
+		return nil, fmt.Errorf("load %s: %w", modelPath, err)
+	}
+	if _, err := onnx.FoldBatchNorm(&m.Graph); err != nil {
+		return nil, fmt.Errorf("fold bn %s: %w", modelPath, err)
+	}
+	if _, err := onnx.FoldConstants(&m.Graph); err != nil {
+		return nil, fmt.Errorf("fold const %s: %w", modelPath, err)
+	}
+	si, err := onnx.InferShapes(&m.Graph)
+	if err != nil {
+		return nil, fmt.Errorf("infer shapes %s: %w", modelPath, err)
+	}
+
+	g := &m.Graph
+	s := &Session{
+		ctx:       ctx,
+		pipes:     pipes,
+		inputs:    make(map[string]ioBinding, len(g.Inputs)),
+		outputs:   make(map[string]ioBinding, len(g.Outputs)),
+		NodeCount: len(g.Nodes),
+	}
+
+	// 1. Collect all constant/weight data into one packed host slice.
+	var wtData []byte
+	wtLocs := make(map[string]tensorLoc, len(g.Initializers)+64)
+	addWeight := func(name string, raw []byte) tensorLoc {
+		off := alignUp(uint64(len(wtData)), alignBytes)
+		if off > uint64(len(wtData)) {
+			wtData = append(wtData, make([]byte, int(off)-len(wtData))...)
+		}
+		wtData = append(wtData, raw...)
+		loc := tensorLoc{offset: off, size: uint64(len(raw)), root: name, isWt: true}
+		if name != "" {
+			wtLocs[name] = loc
+		}
+		return loc
+	}
+
+	encodeF32 := func(vals []float32) []byte {
+		b := make([]byte, len(vals)*4)
+		for i, v := range vals {
+			binary.LittleEndian.PutUint32(b[i*4:i*4+4], math.Float32bits(v))
+		}
+		return b
+	}
+	encodeI64 := func(vals []int64) []byte {
+		b := make([]byte, len(vals)*8)
+		for i, v := range vals {
+			binary.LittleEndian.PutUint64(b[i*8:i*8+8], uint64(v))
+		}
+		return b
+	}
+	encodeBoolU32 := func(raw []byte) []byte {
+		b := make([]byte, len(raw)*4)
+		for i, v := range raw {
+			if v != 0 {
+				binary.LittleEndian.PutUint32(b[i*4:i*4+4], 1)
+			}
+		}
+		return b
+	}
+
+	// Only upload initializers that are actually referenced by remaining nodes or graph outputs.
+	used := make(map[string]bool, len(g.Nodes)*2)
+	for _, n := range g.Nodes {
+		for _, inp := range n.Inputs {
+			if inp != "" {
+				used[inp] = true
+			}
+		}
+	}
+	for _, out := range g.Outputs {
+		used[out.Name] = true
+	}
+
+	for _, init := range g.Initializers {
+		if !used[init.Name] {
+			continue
+		}
+		switch init.DataType {
+		case onnx.DTypeFloat:
+			fs, err := init.AsFloat32()
+			if err != nil {
+				return nil, err
+			}
+			addWeight(init.Name, encodeF32(fs))
+		case onnx.DTypeInt64:
+			is, err := init.AsInt64()
+			if err != nil {
+				return nil, err
+			}
+			addWeight(init.Name, encodeI64(is))
+		case onnx.DTypeBool:
+			if len(init.RawData) > 0 {
+				addWeight(init.Name, encodeBoolU32(init.RawData))
+			} else {
+				is, err := init.AsInt64()
+				if err != nil {
+					return nil, err
+				}
+				u := make([]byte, len(is)*4)
+				for i, v := range is {
+					if v != 0 {
+						binary.LittleEndian.PutUint32(u[i*4:i*4+4], 1)
+					}
+				}
+				addWeight(init.Name, u)
+			}
+		default:
+			addWeight(init.Name, init.RawData)
+		}
+	}
+
+	// Precompute scaleEff and biasEff for any remaining unfolded BatchNormalization nodes.
+	bnScaleLoc := make(map[string]tensorLoc)
+	bnBiasLoc := make(map[string]tensorLoc)
+	for _, n := range g.Nodes {
+		if n.OpType != "BatchNormalization" {
+			continue
+		}
+		scale, err := si.Constants[n.Inputs[1]].AsFloat32()
+		if err != nil {
+			return nil, err
+		}
+		bias, err := si.Constants[n.Inputs[2]].AsFloat32()
+		if err != nil {
+			return nil, err
+		}
+		mean, err := si.Constants[n.Inputs[3]].AsFloat32()
+		if err != nil {
+			return nil, err
+		}
+		variance, err := si.Constants[n.Inputs[4]].AsFloat32()
+		if err != nil {
+			return nil, err
+		}
+		eps := float64(n.AttrFloat("epsilon", 1e-5))
+		sEff := make([]float32, len(scale))
+		bEff := make([]float32, len(scale))
+		for c := range scale {
+			f := float64(scale[c]) / math.Sqrt(float64(variance[c])+eps)
+			sEff[c] = float32(f)
+			bEff[c] = float32(float64(bias[c]) - float64(mean[c])*f)
+		}
+		bnScaleLoc[n.Outputs[0]] = addWeight("", encodeF32(sEff))
+		bnBiasLoc[n.Outputs[0]] = addWeight("", encodeF32(bEff))
+	}
+
+	if len(wtData) == 0 {
+		wtData = make([]byte, alignBytes)
+	}
+	s.WeightBytes = alignUp(uint64(len(wtData)), alignBytes)
+
+	// 2. Plan tensor aliases and lifetimes for activation arena.
+	type aliasInfo struct {
+		root   string
+		relOff uint64
+	}
+	aliases := make(map[string]aliasInfo, len(g.Nodes))
+	resolveRoot := func(name string) (string, uint64) {
+		rel := uint64(0)
+		cur := name
+		for {
+			a, ok := aliases[cur]
+			if !ok {
+				return cur, rel
+			}
+			rel += a.relOff
+			cur = a.root
+		}
+	}
+
+	entries := make(map[string]*allocEntry, len(g.Inputs)+len(g.Nodes))
+	touchUse := func(name string, step int) {
+		if _, isW := wtLocs[name]; isW {
+			return
+		}
+		root, _ := resolveRoot(name)
+		if _, isW := wtLocs[root]; isW {
+			return
+		}
+		if e, ok := entries[root]; ok {
+			if step > e.lastUse {
+				e.lastUse = step
+			}
+		}
+	}
+	ensureAlloc := func(name string, size uint64, step int) {
+		if size == 0 {
+			size = 4
+		}
+		entries[name] = &allocEntry{
+			name:     name,
+			size:     alignUp(size, alignBytes),
+			firstUse: step,
+			lastUse:  step,
+		}
+	}
+
+	for _, inp := range g.Inputs {
+		vi := si.Values[inp.Name]
+		sz := uint64(numElems(vi.Shape) * dtypeBytes(vi.DataType))
+		ensureAlloc(inp.Name, sz, 0)
+	}
+
+	maxScratch := uint64(0)
+	for step, n := range g.Nodes {
+		stepIdx := step + 1
+		for _, inp := range n.Inputs {
+			if inp != "" {
+				touchUse(inp, stepIdx)
+			}
+		}
+		outName := n.Outputs[0]
+		outVI := si.Values[outName]
+		outSize := uint64(numElems(outVI.Shape) * dtypeBytes(outVI.DataType))
+
+		// Check zero-cost alias ops.
+		if n.OpType == "Identity" || n.OpType == "Reshape" {
+			root, rel := resolveRoot(n.Inputs[0])
+			aliases[outName] = aliasInfo{root: root, relOff: rel}
+			touchUse(root, stepIdx)
+			continue
+		}
+		if n.OpType == "Cast" {
+			inVI := si.Values[n.Inputs[0]]
+			if inVI.DataType == outVI.DataType {
+				root, rel := resolveRoot(n.Inputs[0])
+				aliases[outName] = aliasInfo{root: root, relOff: rel}
+				touchUse(root, stepIdx)
+				continue
+			}
+			return nil, fmt.Errorf("unsupported Cast %s -> %s in node %q", inVI.DataType, outVI.DataType, n.Name)
+		}
+		if n.OpType == "Slice" {
+			inVI := si.Values[n.Inputs[0]]
+			starts, _ := si.Constants[n.Inputs[1]].AsInt64()
+			ends, _ := si.Constants[n.Inputs[2]].AsInt64()
+			var axes []int64
+			if len(n.Inputs) > 3 && n.Inputs[3] != "" {
+				axes, _ = si.Constants[n.Inputs[3]].AsInt64()
+			} else {
+				axes = make([]int64, len(starts))
+				for i := range axes {
+					axes[i] = int64(i)
+				}
+			}
+			steps := make([]int64, len(starts))
+			for i := range steps {
+				steps[i] = 1
+			}
+			if len(n.Inputs) > 4 && n.Inputs[4] != "" {
+				steps, _ = si.Constants[n.Inputs[4]].AsInt64()
+			}
+			// Check full-range no-op slice or NCHW axis=1 slice (contiguous).
+			if slices.Equal(inVI.Shape, outVI.Shape) && steps[0] == 1 {
+				root, rel := resolveRoot(n.Inputs[0])
+				aliases[outName] = aliasInfo{root: root, relOff: rel}
+				touchUse(root, stepIdx)
+				continue
+			}
+			if len(axes) == 1 && len(inVI.Shape) == 4 && inVI.Shape[0] == 1 && (axes[0] == 1 || axes[0] == -3) && steps[0] == 1 {
+				dim := inVI.Shape[1]
+				st := starts[0]
+				if st < 0 {
+					st += dim
+				}
+				if st < 0 {
+					st = 0
+				}
+				_ = ends
+				byteOff := uint64(st*inVI.Shape[2]*inVI.Shape[3]) * uint64(dtypeBytes(inVI.DataType))
+				root, rel := resolveRoot(n.Inputs[0])
+				aliases[outName] = aliasInfo{root: root, relOff: rel + byteOff}
+				touchUse(root, stepIdx)
+				continue
+			}
+			return nil, fmt.Errorf("unsupported Slice %v -> %v axes=%v in node %q", inVI.Shape, outVI.Shape, axes, n.Name)
+		}
+
+		if n.OpType == "Conv" {
+			xVI := si.Values[n.Inputs[0]]
+			wVI := si.Values[n.Inputs[1]]
+			group := n.AttrInt("group", 1)
+			kH, kW := wVI.Shape[2], wVI.Shape[3]
+			if group == 1 && (kH != 1 || kW != 1) {
+				if kH == 3 && kW == 3 {
+					cin := xVI.Shape[1]
+					oHW := outVI.Shape[2] * outVI.Shape[3]
+					sc := alignUp(uint64(cin*9*oHW*4), alignBytes)
+					if sc > maxScratch {
+						maxScratch = sc
+					}
+				} else {
+					return nil, fmt.Errorf("unsupported Conv kernel %dx%d group=%d", kH, kW, group)
+				}
+			}
+		}
+
+		// Ensure graph outputs remain live until end of graph.
+		ensureAlloc(outName, outSize, stepIdx)
+	}
+	endStep := len(g.Nodes) + 1
+	for _, out := range g.Outputs {
+		touchUse(out.Name, endStep)
+	}
+
+	// Greedy interval packing into activation arena.
+	list := make([]*allocEntry, 0, len(entries))
+	for _, e := range entries {
+		list = append(list, e)
+	}
+	slices.SortFunc(list, func(a, b *allocEntry) int {
+		if a.firstUse != b.firstUse {
+			return a.firstUse - b.firstUse
+		}
+		if a.lastUse != b.lastUse {
+			return b.lastUse - a.lastUse
+		}
+		return int(int64(b.size) - int64(a.size))
+	})
+
+	type interval struct {
+		start, end uint64
+		lastUse    int
+	}
+	var active []interval
+	totalAct := uint64(0)
+	for _, e := range list {
+		// Reclaim expired intervals.
+		kept := active[:0]
+		for _, iv := range active {
+			if iv.lastUse >= e.firstUse {
+				kept = append(kept, iv)
+			}
+		}
+		active = kept
+		slices.SortFunc(active, func(a, b interval) int {
+			if a.start < b.start {
+				return -1
+			}
+			if a.start > b.start {
+				return 1
+			}
+			return 0
+		})
+		pos := uint64(0)
+		for _, iv := range active {
+			if pos+e.size <= iv.start {
+				break
+			}
+			if iv.end > pos {
+				pos = iv.end
+			}
+		}
+		e.offset = pos
+		active = append(active, interval{start: pos, end: pos + e.size, lastUse: e.lastUse})
+		if pos+e.size > totalAct {
+			totalAct = pos + e.size
+		}
+	}
+	if totalAct == 0 {
+		totalAct = alignBytes
+	}
+	s.ActBytes = alignUp(totalAct, alignBytes)
+	s.ScratchBytes = maxScratch
+
+	// 3. Allocate GPU buffers and upload weights.
+	var errAlloc error
+	s.weightBuf, errAlloc = ctx.CreateBuffer(s.WeightBytes, vk.BufUsageTransferDst|vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0)
+	if errAlloc != nil {
+		s.Close()
+		return nil, fmt.Errorf("create weightBuf: %w", errAlloc)
+	}
+	s.actBuf, errAlloc = ctx.CreateBuffer(s.ActBytes, vk.BufUsageTransferSrc|vk.BufUsageTransferDst|vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0)
+	if errAlloc != nil {
+		s.Close()
+		return nil, fmt.Errorf("create actBuf: %w", errAlloc)
+	}
+	if s.ScratchBytes > 0 {
+		s.scratchBuf, errAlloc = ctx.CreateBuffer(s.ScratchBytes, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0)
+		if errAlloc != nil {
+			s.Close()
+			return nil, fmt.Errorf("create scratchBuf: %w", errAlloc)
+		}
+	}
+
+	s.pool, errAlloc = ctx.CreateCommandPool()
+	if errAlloc != nil {
+		s.Close()
+		return nil, errAlloc
+	}
+
+	// Upload weights via temporary staging buffer.
+	{
+		wtStage, err := ctx.CreateBuffer(s.WeightBytes, vk.BufUsageTransferSrc, vk.MemPropHostVisible|vk.MemPropHostCoherent, 0)
+		if err != nil {
+			s.Close()
+			return nil, fmt.Errorf("create weight staging: %w", err)
+		}
+		defer ctx.DestroyBuffer(wtStage)
+		ptr, err := ctx.MapBuffer(wtStage)
+		if err != nil {
+			s.Close()
+			return nil, err
+		}
+		copy(unsafe.Slice((*byte)(ptr), len(wtData)), wtData)
+		upCB, err := ctx.AllocCommandBuffer(s.pool)
+		if err != nil {
+			s.Close()
+			return nil, err
+		}
+		if err := ctx.BeginCmd(upCB, vk.CmdUsageOneTime); err != nil {
+			s.Close()
+			return nil, err
+		}
+		ctx.CmdCopyBuffer(upCB, wtStage, 0, s.weightBuf, 0, uint64(len(wtData)))
+		ctx.CmdBarrierAll(upCB)
+		if err := ctx.EndCmd(upCB); err != nil {
+			s.Close()
+			return nil, err
+		}
+		if err := ctx.SubmitAndWait(0, upCB); err != nil {
+			s.Close()
+			return nil, fmt.Errorf("upload weights: %w", err)
+		}
+	}
+
+	// Create persistent host-visible staging buffers for inputs & outputs.
+	inStageSize := uint64(0)
+	for _, inp := range g.Inputs {
+		vi := si.Values[inp.Name]
+		sz := uint64(numElems(vi.Shape) * dtypeBytes(vi.DataType))
+		off := alignUp(inStageSize, alignBytes)
+		root, rel := resolveRoot(inp.Name)
+		s.inputs[inp.Name] = ioBinding{
+			name:      inp.Name,
+			dtype:     vi.DataType,
+			shape:     slices.Clone(vi.Shape),
+			byteSize:  sz,
+			stageOff:  off,
+			actBuf:    s.actBuf,
+			actOffset: entries[root].offset + rel,
+		}
+		inStageSize = off + sz
+	}
+	if inStageSize == 0 {
+		inStageSize = alignBytes
+	}
+	s.stageInBuf, err = ctx.CreateBuffer(alignUp(inStageSize, alignBytes), vk.BufUsageTransferSrc, vk.MemPropHostVisible|vk.MemPropHostCoherent, 0)
+	if err != nil {
+		s.Close()
+		return nil, err
+	}
+	s.stageInPtr, err = ctx.MapBuffer(s.stageInBuf)
+	if err != nil {
+		s.Close()
+		return nil, err
+	}
+
+	outStageSize := uint64(0)
+	for _, out := range g.Outputs {
+		vi := si.Values[out.Name]
+		sz := uint64(numElems(vi.Shape) * dtypeBytes(vi.DataType))
+		off := alignUp(outStageSize, alignBytes)
+		root, rel := resolveRoot(out.Name)
+		actB, actOff := s.actBuf, uint64(0)
+		if wl, isW := wtLocs[root]; isW {
+			actB = s.weightBuf
+			actOff = wl.offset + rel
+		} else {
+			actOff = entries[root].offset + rel
+		}
+		s.outputs[out.Name] = ioBinding{
+			name:      out.Name,
+			dtype:     vi.DataType,
+			shape:     slices.Clone(vi.Shape),
+			byteSize:  sz,
+			stageOff:  off,
+			actBuf:    actB,
+			actOffset: actOff,
+		}
+		s.outOrder = append(s.outOrder, out.Name)
+		outStageSize = off + sz
+	}
+	if outStageSize == 0 {
+		outStageSize = alignBytes
+	}
+	s.stageOutBuf, err = ctx.CreateBuffer(alignUp(outStageSize, alignBytes), vk.BufUsageTransferDst, vk.MemPropHostVisible|vk.MemPropHostCoherent, 0)
+	if err != nil {
+		s.Close()
+		return nil, err
+	}
+	s.stageOutPtr, err = ctx.MapBuffer(s.stageOutBuf)
+	if err != nil {
+		s.Close()
+		return nil, err
+	}
+
+	locOf := func(name string) tensorLoc {
+		if wl, ok := wtLocs[name]; ok {
+			return tensorLoc{buf: s.weightBuf, offset: wl.offset, bda: s.weightBuf.BDA + wl.offset, size: wl.size, isWt: true}
+		}
+		root, rel := resolveRoot(name)
+		if wl, ok := wtLocs[root]; ok {
+			return tensorLoc{buf: s.weightBuf, offset: wl.offset + rel, bda: s.weightBuf.BDA + wl.offset + rel, size: wl.size - rel, isWt: true}
+		}
+		e := entries[root]
+		return tensorLoc{buf: s.actBuf, offset: e.offset + rel, bda: s.actBuf.BDA + e.offset + rel, size: e.size - rel}
+	}
+
+	// 4. Pre-record all operations into a single reusable command buffer.
+	s.cb, err = ctx.AllocCommandBuffer(s.pool)
+	if err != nil {
+		s.Close()
+		return nil, err
+	}
+	if err := ctx.BeginCmd(s.cb, vk.CmdUsageSimultaneous); err != nil {
+		s.Close()
+		return nil, err
+	}
+
+	for _, inp := range g.Inputs {
+		b := s.inputs[inp.Name]
+		ctx.CmdCopyBuffer(s.cb, s.stageInBuf, b.stageOff, b.actBuf, b.actOffset, b.byteSize)
+	}
+	ctx.CmdBarrierAll(s.cb)
+
+	if err := s.recordNodes(g, si, locOf, bnScaleLoc, bnBiasLoc); err != nil {
+		s.Close()
+		return nil, err
+	}
+
+	ctx.CmdBarrierAll(s.cb)
+	for _, outName := range s.outOrder {
+		b := s.outputs[outName]
+		ctx.CmdCopyBuffer(s.cb, b.actBuf, b.actOffset, s.stageOutBuf, b.stageOff, b.byteSize)
+	}
+	ctx.CmdBarrierAll(s.cb)
+	if err := ctx.EndCmd(s.cb); err != nil {
+		s.Close()
+		return nil, err
+	}
+
+	return s, nil
+}
+
+func pad4DAndStrides(in, out []int64) (d [4]uint32, s [4]uint32) {
+	for i := 0; i < 4; i++ {
+		d[i] = 1
+		s[i] = 0
+	}
+	outOff := 4 - len(out)
+	for i := range out {
+		d[outOff+i] = uint32(out[i])
+	}
+	inStrides := make([]uint32, len(in))
+	if len(in) > 0 {
+		st := uint32(1)
+		for i := len(in) - 1; i >= 0; i-- {
+			inStrides[i] = st
+			st *= uint32(in[i])
+		}
+	}
+	inOff := 4 - len(in)
+	for i := range in {
+		if in[i] == out[len(out)-len(in)+i] && in[i] > 1 {
+			s[inOff+i] = inStrides[i]
+		}
+	}
+	return d, s
+}
+
+func (s *Session) recordNodes(
+	g *onnx.Graph,
+	si *onnx.ShapeInfo,
+	locOf func(string) tensorLoc,
+	bnScaleLoc, bnBiasLoc map[string]tensorLoc,
+) error {
+	ctx := s.ctx
+	cb := s.cb
+	p := s.pipes
+
+	for _, n := range g.Nodes {
+		outName := n.Outputs[0]
+		outVI := si.Values[outName]
+		outL := locOf(outName)
+		outN := uint32(numElems(outVI.Shape))
+
+		switch n.OpType {
+		case "Identity", "Reshape", "Cast", "Slice":
+			// Zero-cost alias; no GPU work needed.
+			continue
+
+		case "Add", "Sub", "Mul", "Div", "Less":
+			aVI := si.Values[n.Inputs[0]]
+			bVI := si.Values[n.Inputs[1]]
+			aL := locOf(n.Inputs[0])
+			bL := locOf(n.Inputs[1])
+			d, sa := pad4DAndStrides(aVI.Shape, outVI.Shape)
+			_, sb := pad4DAndStrides(bVI.Shape, outVI.Shape)
+			pc := spirv.BroadcastBinPC{
+				AddrA: aL.bda, AddrB: bL.bda, AddrOut: outL.bda,
+				Total: outN, D: d, SA: sa, SB: sb,
+			}
+			var pipe *vk.ComputePipeline
+			switch n.OpType {
+			case "Add":
+				pipe = p.add
+			case "Sub":
+				pipe = p.sub
+			case "Mul":
+				pipe = p.mul
+			case "Div":
+				pipe = p.div
+			case "Less":
+				pipe = p.less
+			}
+			ctx.CmdBindDispatch(cb, pipe, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), (outN+255)/256, 1, 1)
+			ctx.CmdBarrierCompute(cb)
+
+		case "Where":
+			cVI := si.Values[n.Inputs[0]]
+			xVI := si.Values[n.Inputs[1]]
+			yVI := si.Values[n.Inputs[2]]
+			d, sc := pad4DAndStrides(cVI.Shape, outVI.Shape)
+			_, sx := pad4DAndStrides(xVI.Shape, outVI.Shape)
+			_, sy := pad4DAndStrides(yVI.Shape, outVI.Shape)
+			pc := spirv.WherePC{
+				AddrCond: locOf(n.Inputs[0]).bda,
+				AddrX:    locOf(n.Inputs[1]).bda,
+				AddrY:    locOf(n.Inputs[2]).bda,
+				AddrOut:  outL.bda,
+				Total:    outN, D: d, SC: sc, SX: sx, SY: sy,
+			}
+			ctx.CmdBindDispatch(cb, p.where, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), (outN+255)/256, 1, 1)
+			ctx.CmdBarrierCompute(cb)
+
+		case "Sigmoid", "Exp", "Erf":
+			inL := locOf(n.Inputs[0])
+			pc := spirv.UnaryPC{AddrIn: inL.bda, AddrOut: outL.bda, N: outN}
+			var pipe *vk.ComputePipeline
+			switch n.OpType {
+			case "Sigmoid":
+				pipe = p.sigmoid
+			case "Exp":
+				pipe = p.exp
+			case "Erf":
+				pipe = p.erf
+			}
+			ctx.CmdBindDispatch(cb, pipe, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), (outN+255)/256, 1, 1)
+			ctx.CmdBarrierCompute(cb)
+
+		case "BatchNormalization":
+			xVI := si.Values[n.Inputs[0]]
+			C := uint32(xVI.Shape[1])
+			HW := uint32(xVI.Shape[2] * xVI.Shape[3])
+			scL := bnScaleLoc[outName]
+			biL := bnBiasLoc[outName]
+			pc := spirv.ChannelAffinePC{
+				AddrX:     locOf(n.Inputs[0]).bda,
+				AddrScale: s.weightBuf.BDA + scL.offset,
+				AddrBias:  s.weightBuf.BDA + biL.offset,
+				AddrY:     outL.bda,
+				C:         C, HW: HW,
+			}
+			ctx.CmdBindDispatch(cb, p.chanAffine, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), (C*HW+255)/256, 1, 1)
+			ctx.CmdBarrierCompute(cb)
+
+		case "Concat":
+			// All Concats in TextDetector are axis=1 over [1, C_i, H, W].
+			if n.AttrInt("axis", 0) != 1 {
+				return fmt.Errorf("unsupported Concat axis %d in %q", n.AttrInt("axis", 0), n.Name)
+			}
+			ctx.CmdBarrierAll(cb)
+			dstOff := outL.offset
+			for _, inp := range n.Inputs {
+				inVI := si.Values[inp]
+				inL := locOf(inp)
+				sz := uint64(numElems(inVI.Shape) * dtypeBytes(inVI.DataType))
+				ctx.CmdCopyBuffer(cb, inL.buf, inL.offset, outL.buf, dstOff, sz)
+				dstOff += sz
+			}
+			ctx.CmdBarrierAll(cb)
+
+		case "Conv":
+			xVI := si.Values[n.Inputs[0]]
+			wVI := si.Values[n.Inputs[1]]
+			xL := locOf(n.Inputs[0])
+			wL := locOf(n.Inputs[1])
+			hasBias := uint32(0)
+			biasBDA := s.weightBuf.BDA
+			if len(n.Inputs) >= 3 && n.Inputs[2] != "" {
+				hasBias = 1
+				biasBDA = locOf(n.Inputs[2]).bda
+			}
+			group := n.AttrInt("group", 1)
+			cin := uint32(xVI.Shape[1])
+			iH, iW := uint32(xVI.Shape[2]), uint32(xVI.Shape[3])
+			cout := uint32(wVI.Shape[0])
+			kH, kW := wVI.Shape[2], wVI.Shape[3]
+			oH, oW := uint32(outVI.Shape[2]), uint32(outVI.Shape[3])
+			strides := n.AttrInts("strides")
+			sH := uint32(1)
+			if len(strides) >= 1 {
+				sH = uint32(strides[0])
+			}
+			pads := n.AttrInts("pads")
+			pT := uint32(0)
+			if len(pads) >= 1 {
+				pT = uint32(pads[0])
+			}
+
+			if group == 1 && kH == 1 && kW == 1 {
+				M, N, K := cout, oH*oW, cin
+				pc := spirv.BatchedGEMMPC{
+					AddrA: wL.bda, AddrB: xL.bda, AddrBias: biasBDA, AddrC: outL.bda,
+					M: M, N: N, K: K, BiasMode: hasBias,
+				}
+				ctx.CmdBindDispatch(cb, p.gemm, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), (N+15)/16, (M+15)/16, 1)
+				ctx.CmdBarrierCompute(cb)
+			} else if group == int64(cin) && cin == cout && kH == 3 && kW == 3 {
+				pc := spirv.DepthwiseConv3x3PC{
+					AddrX: xL.bda, AddrW: wL.bda, AddrBias: biasBDA, AddrY: outL.bda,
+					C: cin, IH: iH, IW: iW, OH: oH, OW: oW, Stride: sH, Pad: pT, HasBias: hasBias,
+				}
+				tot := cout * oH * oW
+				ctx.CmdBindDispatch(cb, p.dwConv3x3, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), (tot+255)/256, 1, 1)
+				ctx.CmdBarrierCompute(cb)
+			} else if group == 1 && kH == 3 && kW == 3 {
+				colPC := spirv.Im2Col3x3PC{
+					AddrX: xL.bda, AddrCol: s.scratchBuf.BDA,
+					Cin: cin, IH: iH, IW: iW, OH: oH, OW: oW, Stride: sH, Pad: pT,
+				}
+				colTot := cin * 9 * oH * oW
+				ctx.CmdBindDispatch(cb, p.im2col3x3, unsafe.Pointer(&colPC), uint32(unsafe.Sizeof(colPC)), (colTot+255)/256, 1, 1)
+				ctx.CmdBarrierCompute(cb)
+				M, N, K := cout, oH*oW, cin*9
+				gemmPC := spirv.BatchedGEMMPC{
+					AddrA: wL.bda, AddrB: s.scratchBuf.BDA, AddrBias: biasBDA, AddrC: outL.bda,
+					M: M, N: N, K: K, BiasMode: hasBias,
+				}
+				ctx.CmdBindDispatch(cb, p.gemm, unsafe.Pointer(&gemmPC), uint32(unsafe.Sizeof(gemmPC)), (N+15)/16, (M+15)/16, 1)
+				ctx.CmdBarrierCompute(cb)
+			} else {
+				return fmt.Errorf("unsupported Conv group=%d k=%dx%d in %q", group, kH, kW, n.Name)
+			}
+
+		case "ReduceMean":
+			xVI := si.Values[n.Inputs[0]]
+			if len(xVI.Shape) != 4 {
+				return fmt.Errorf("unsupported ReduceMean shape %v in %q", xVI.Shape, n.Name)
+			}
+			C := uint32(xVI.Shape[1])
+			HW := uint32(xVI.Shape[2] * xVI.Shape[3])
+			pc := spirv.ReduceMeanHWPC{
+				AddrX: locOf(n.Inputs[0]).bda, AddrY: outL.bda, C: C, HW: HW,
+			}
+			ctx.CmdBindDispatch(cb, p.reduceMean, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), C, 1, 1)
+			ctx.CmdBarrierCompute(cb)
+
+		case "Resize":
+			xVI := si.Values[n.Inputs[0]]
+			pc := spirv.ResizePC{
+				AddrX: locOf(n.Inputs[0]).bda, AddrY: outL.bda,
+				C: uint32(xVI.Shape[1]), IH: uint32(xVI.Shape[2]), IW: uint32(xVI.Shape[3]),
+				OH: uint32(outVI.Shape[2]), OW: uint32(outVI.Shape[3]),
+			}
+			ctx.CmdBindDispatch(cb, p.resize, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), (outN+255)/256, 1, 1)
+			ctx.CmdBarrierCompute(cb)
+
+		case "Pad":
+			xVI := si.Values[n.Inputs[0]]
+			pads, _ := si.Constants[n.Inputs[1]].AsInt64()
+			padVal := float32(0)
+			if len(n.Inputs) >= 3 && n.Inputs[2] != "" {
+				fs, _ := si.Constants[n.Inputs[2]].AsFloat32()
+				padVal = fs[0]
+			}
+			pc := spirv.Pad2DPC{
+				AddrX: locOf(n.Inputs[0]).bda, AddrY: outL.bda,
+				C: uint32(xVI.Shape[1]), IH: uint32(xVI.Shape[2]), IW: uint32(xVI.Shape[3]),
+				OH: uint32(outVI.Shape[2]), OW: uint32(outVI.Shape[3]),
+				PT: uint32(pads[2]), PL: uint32(pads[3]), PadVal: padVal,
+			}
+			ctx.CmdBindDispatch(cb, p.pad2d, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), (outN+255)/256, 1, 1)
+			ctx.CmdBarrierCompute(cb)
+
+		case "MaxPool":
+			xVI := si.Values[n.Inputs[0]]
+			pc := spirv.MaxPool3x3PC{
+				AddrX: locOf(n.Inputs[0]).bda, AddrY: outL.bda,
+				C: uint32(xVI.Shape[1]), IH: uint32(xVI.Shape[2]), IW: uint32(xVI.Shape[3]),
+				OH: uint32(outVI.Shape[2]), OW: uint32(outVI.Shape[3]),
+			}
+			ctx.CmdBindDispatch(cb, p.maxPool3x3, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), (outN+255)/256, 1, 1)
+			ctx.CmdBarrierCompute(cb)
+
+		case "LayerNormalization":
+			xVI := si.Values[n.Inputs[0]]
+			D := uint32(xVI.Shape[len(xVI.Shape)-1])
+			rows := outN / D
+			pc := spirv.LayerNormPC{
+				AddrX:     locOf(n.Inputs[0]).bda,
+				AddrGamma: locOf(n.Inputs[1]).bda,
+				AddrBeta:  locOf(n.Inputs[2]).bda,
+				AddrY:     outL.bda,
+				Rows:      rows, D: D, Eps: n.AttrFloat("epsilon", 1e-5),
+			}
+			ctx.CmdBindDispatch(cb, p.layerNorm, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), rows, 1, 1)
+			ctx.CmdBarrierCompute(cb)
+
+		case "Softmax":
+			xVI := si.Values[n.Inputs[0]]
+			D := uint32(xVI.Shape[len(xVI.Shape)-1])
+			rows := outN / D
+			pc := spirv.SoftmaxPC{
+				AddrX: locOf(n.Inputs[0]).bda, AddrY: outL.bda, Rows: rows, D: D,
+			}
+			ctx.CmdBindDispatch(cb, p.softmax, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), rows, 1, 1)
+			ctx.CmdBarrierCompute(cb)
+
+		case "Transpose":
+			inVI := si.Values[n.Inputs[0]]
+			if len(inVI.Shape) != 4 {
+				return fmt.Errorf("unsupported Transpose rank %d in %q", len(inVI.Shape), n.Name)
+			}
+			perm := n.AttrInts("perm")
+			inS := make([]uint32, 4)
+			st := uint32(1)
+			for i := 3; i >= 0; i-- {
+				inS[i] = st
+				st *= uint32(inVI.Shape[i])
+			}
+			var od, is [4]uint32
+			for i := 0; i < 4; i++ {
+				od[i] = uint32(outVI.Shape[i])
+				is[i] = inS[perm[i]]
+			}
+			pc := spirv.Transpose4DPC{
+				AddrIn: locOf(n.Inputs[0]).bda, AddrOut: outL.bda,
+				Total: outN, OD: od, IS: is,
+			}
+			ctx.CmdBindDispatch(cb, p.transpose, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), (outN+255)/256, 1, 1)
+			ctx.CmdBarrierCompute(cb)
+
+		case "MatMul":
+			aVI := si.Values[n.Inputs[0]]
+			bVI := si.Values[n.Inputs[1]]
+			M := uint32(aVI.Shape[len(aVI.Shape)-2])
+			K := uint32(aVI.Shape[len(aVI.Shape)-1])
+			N := uint32(bVI.Shape[len(bVI.Shape)-1])
+			batch := outN / (M * N)
+			var strideA, strideB uint32
+			if len(aVI.Shape) >= 3 && uint32(numElems(aVI.Shape)) > M*K {
+				strideA = M * K
+			}
+			if len(bVI.Shape) >= 3 && uint32(numElems(bVI.Shape)) > K*N {
+				strideB = K * N
+			}
+			pc := spirv.BatchedGEMMPC{
+				AddrA: locOf(n.Inputs[0]).bda, AddrB: locOf(n.Inputs[1]).bda,
+				AddrBias: s.weightBuf.BDA, AddrC: outL.bda,
+				M: M, N: N, K: K,
+				StrideA: strideA, StrideB: strideB, StrideC: M * N, BiasMode: 0,
+			}
+			ctx.CmdBindDispatch(cb, p.gemm, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), (N+15)/16, (M+15)/16, batch)
+			ctx.CmdBarrierCompute(cb)
+
+		case "Mod":
+			mVals, err := si.Constants[n.Inputs[1]].AsInt64()
+			if err != nil {
+				return fmt.Errorf("Mod divisor not constant in %q: %w", n.Name, err)
+			}
+			pc := spirv.ModI64PC{
+				AddrIn: locOf(n.Inputs[0]).bda, AddrOut: outL.bda,
+				N: outN, ModVal: uint64(mVals[0]),
+			}
+			ctx.CmdBindDispatch(cb, p.modI64, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), (outN+63)/64, 1, 1)
+			ctx.CmdBarrierCompute(cb)
+
+		case "Gather":
+			dataVI := si.Values[n.Inputs[0]]
+			idxName := n.Inputs[1]
+			axis := int(n.AttrInt("axis", 0))
+			if axis < 0 {
+				axis += len(dataVI.Shape)
+			}
+			if cIdx, ok := si.Constants[idxName]; ok {
+				idxs, err := cIdx.AsInt64()
+				if err != nil || len(idxs) != 1 {
+					return fmt.Errorf("unsupported constant Gather indices in %q", n.Name)
+				}
+				ix := idxs[0]
+				if ix < 0 {
+					ix += dataVI.Shape[axis]
+				}
+				outer := int64(1)
+				for i := 0; i < axis; i++ {
+					outer *= dataVI.Shape[i]
+				}
+				inner := int64(1)
+				for i := axis + 1; i < len(dataVI.Shape); i++ {
+					inner *= dataVI.Shape[i]
+				}
+				pc := spirv.GatherScalarAxisPC{
+					AddrData: locOf(n.Inputs[0]).bda, AddrOut: outL.bda,
+					Outer: uint32(outer), AxisDim: uint32(dataVI.Shape[axis]), Inner: uint32(inner), Idx: uint32(ix),
+				}
+				ctx.CmdBindDispatch(cb, p.gatherSc, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), (outN+255)/256, 1, 1)
+				ctx.CmdBarrierCompute(cb)
+			} else if axis == 0 && len(dataVI.Shape) == 2 {
+				M := uint32(dataVI.Shape[0])
+				D := uint32(dataVI.Shape[1])
+				N := uint32(numElems(si.Values[idxName].Shape))
+				pc := spirv.GatherAxis0I64PC{
+					AddrTable: locOf(n.Inputs[0]).bda, AddrIndices: locOf(idxName).bda, AddrOut: outL.bda,
+					N: N, D: D, M: M,
+				}
+				ctx.CmdBindDispatch(cb, p.gatherA0, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), (outN+255)/256, 1, 1)
+				ctx.CmdBarrierCompute(cb)
+			} else {
+				return fmt.Errorf("unsupported dynamic Gather axis=%d shape=%v in %q", axis, dataVI.Shape, n.Name)
+			}
+
+		default:
+			return fmt.Errorf("unsupported op %q in node %q", n.OpType, n.Name)
+		}
+	}
+	return nil
+}
+
+// Run executes the pre-recorded command buffer with the supplied inputs ([]float32 or []int64)
+// and returns copies of all model outputs as []float32.
+func (s *Session) Run(inputs map[string]any) (map[string][]float32, error) {
+	for name, b := range s.inputs {
+		val, ok := inputs[name]
+		if !ok {
+			return nil, fmt.Errorf("missing input %q", name)
+		}
+		dst := unsafe.Slice((*byte)(unsafe.Add(s.stageInPtr, b.stageOff)), b.byteSize)
+		switch v := val.(type) {
+		case []float32:
+			if uint64(len(v)*4) != b.byteSize {
+				return nil, fmt.Errorf("input %q size mismatch: got %d bytes, want %d", name, len(v)*4, b.byteSize)
+			}
+			copy(dst, unsafe.Slice((*byte)(unsafe.Pointer(&v[0])), len(v)*4))
+		case []int64:
+			if uint64(len(v)*8) != b.byteSize {
+				return nil, fmt.Errorf("input %q size mismatch: got %d bytes, want %d", name, len(v)*8, b.byteSize)
+			}
+			copy(dst, unsafe.Slice((*byte)(unsafe.Pointer(&v[0])), len(v)*8))
+		default:
+			return nil, fmt.Errorf("input %q unsupported Go type %T", name, val)
+		}
+	}
+
+	if err := s.ctx.SubmitAndWait(0, s.cb); err != nil {
+		return nil, err
+	}
+
+	out := make(map[string][]float32, len(s.outOrder))
+	for _, name := range s.outOrder {
+		b := s.outputs[name]
+		n := int(b.byteSize / 4)
+		src := unsafe.Slice((*float32)(unsafe.Add(s.stageOutPtr, b.stageOff)), n)
+		cp := make([]float32, n)
+		copy(cp, src)
+		out[name] = cp
+	}
+	return out, nil
+}
+
+// RunInto executes the graph and copies float32 outputs into caller-supplied slices when present.
+func (s *Session) Close() {
+	if s == nil {
+		return
+	}
+	if s.ctx != nil {
+		_ = s.ctx.DeviceWaitIdle()
+		s.ctx.DestroyBuffer(s.stageOutBuf)
+		s.ctx.DestroyBuffer(s.stageInBuf)
+		s.ctx.DestroyBuffer(s.scratchBuf)
+		s.ctx.DestroyBuffer(s.actBuf)
+		s.ctx.DestroyBuffer(s.weightBuf)
+		s.ctx.DestroyCommandPool(s.pool)
+	}
+	s.stageOutBuf = nil
+	s.stageInBuf = nil
+	s.scratchBuf = nil
+	s.actBuf = nil
+	s.weightBuf = nil
+	s.pool = nil
+}

@@ -736,6 +736,14 @@ func (ctx *Context) CmdBarrierCompute(cb *CommandBuffer) {
 	}
 }
 
+// CmdBarrierAll synchronizes compute and transfer writes with subsequent compute and transfer accesses.
+func (ctx *Context) CmdBarrierAll(cb *CommandBuffer) {
+	C.sinf_vk_cmd_barrier_all(ctx.c, cb.Handle)
+	if ctx.Hook != nil {
+		ctx.Hook.OnBarrier(cb)
+	}
+}
+
 func (ctx *Context) CmdBarrierComputeIndirect(cb *CommandBuffer) {
 	C.sinf_vk_cmd_barrier_compute_indirect(ctx.c, cb.Handle)
 	if ctx.Hook != nil {

@@ -244,22 +244,26 @@ func TestRealModelsParseAndInferShapes(t *testing.T) {
 				}
 			}
 
-			// Verify FoldBatchNorm keeps all output shapes identical.
+			// Verify FoldBatchNorm + FoldConstants keep all output shapes identical.
 			folded, err := FoldBatchNorm(&m.Graph)
 			if err != nil {
 				t.Fatalf("FoldBatchNorm: %v", err)
 			}
+			constFolded, err := FoldConstants(&m.Graph)
+			if err != nil {
+				t.Fatalf("FoldConstants: %v", err)
+			}
 			si2, err := InferShapes(&m.Graph)
 			if err != nil {
-				t.Fatalf("InferShapes after FoldBatchNorm: %v", err)
+				t.Fatalf("InferShapes after folding: %v", err)
 			}
 			for name, want := range s.outputs {
 				got := si2.Values[name].Shape
 				if !slices.Equal(got, want) {
-					t.Fatalf("after FoldBN output %s shape: got %v, want %v", name, got, want)
+					t.Fatalf("after folding output %s shape: got %v, want %v", name, got, want)
 				}
 			}
-			t.Logf("opset=%d nodes=%d folded_bn=%d remaining_nodes=%d", s.opset, s.nodes, folded, len(m.Graph.Nodes))
+			t.Logf("opset=%d nodes=%d folded_bn=%d folded_const=%d remaining_nodes=%d", s.opset, s.nodes, folded, constFolded, len(m.Graph.Nodes))
 		})
 	}
 }

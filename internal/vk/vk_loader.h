@@ -195,6 +195,7 @@ VkResult sinf_vk_end_cmd(sinf_vk_ctx* ctx, VkCommandBuffer cb);
 void     sinf_vk_cmd_bind_dispatch(sinf_vk_ctx* ctx, VkCommandBuffer cb, VkPipeline pipe, VkPipelineLayout layout, const void* push_data, uint32_t push_size, uint32_t gx, uint32_t gy, uint32_t gz);
 void     sinf_vk_cmd_bind_dispatch_indirect(sinf_vk_ctx* ctx, VkCommandBuffer cb, VkPipeline pipe, VkPipelineLayout layout, const void* push_data, uint32_t push_size, VkBuffer indirect_buf, VkDeviceSize offset);
 void     sinf_vk_cmd_barrier_compute(sinf_vk_ctx* ctx, VkCommandBuffer cb);
+void     sinf_vk_cmd_barrier_all(sinf_vk_ctx* ctx, VkCommandBuffer cb);
 void     sinf_vk_cmd_barrier_compute_indirect(sinf_vk_ctx* ctx, VkCommandBuffer cb);
 void     sinf_vk_cmd_barrier_host_to_compute(sinf_vk_ctx* ctx, VkCommandBuffer cb);
 VkResult sinf_vk_create_event(sinf_vk_ctx* ctx, VkEvent* out_ev);

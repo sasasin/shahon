@@ -984,6 +984,21 @@ void sinf_vk_cmd_barrier_compute(sinf_vk_ctx* ctx, VkCommandBuffer cb) {
     ctx->CmdPipelineBarrier2(cb, &di);
 }
 
+void sinf_vk_cmd_barrier_all(sinf_vk_ctx* ctx, VkCommandBuffer cb) {
+    VkMemoryBarrier2 mb = {0};
+    mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+    mb.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+    mb.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    mb.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+    mb.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+
+    VkDependencyInfo di = {0};
+    di.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+    di.memoryBarrierCount = 1;
+    di.pMemoryBarriers = &mb;
+    ctx->CmdPipelineBarrier2(cb, &di);
+}
+
 void sinf_vk_cmd_barrier_compute_indirect(sinf_vk_ctx* ctx, VkCommandBuffer cb) {
     VkMemoryBarrier2 mb = {0};
     mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
