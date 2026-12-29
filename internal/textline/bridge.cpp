@@ -1,7 +1,12 @@
 #include "bridge.h"
 
 #include <algorithm>
+#include <cstdio>
+#include <fcntl.h>
+#include <iostream>
 #include <mutex>
+#include <streambuf>
+#include <unistd.h>
 #include <vector>
 
 #include "line_detect.h"
@@ -26,6 +31,47 @@ int height = 0;
 
 namespace {
 std::mutex g_textline_mutex;
+
+class NullBuf : public std::streambuf {
+protected:
+    int overflow(int c) override { return c; }
+};
+
+struct StderrSilencer {
+    bool active = false;
+    int saved_fd = -1;
+    std::streambuf* saved_cerr = nullptr;
+    NullBuf null_buf;
+
+    explicit StderrSilencer(bool suppress) {
+        if (!suppress) return;
+        std::cerr.flush();
+        fflush(stderr);
+        saved_cerr = std::cerr.rdbuf(&null_buf);
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) {
+            saved_fd = dup(STDERR_FILENO);
+            if (saved_fd >= 0) {
+                dup2(devnull, STDERR_FILENO);
+            }
+            close(devnull);
+        }
+        active = true;
+    }
+
+    ~StderrSilencer() {
+        if (!active) return;
+        std::cerr.flush();
+        fflush(stderr);
+        if (saved_fd >= 0) {
+            dup2(saved_fd, STDERR_FILENO);
+            close(saved_fd);
+        }
+        if (saved_cerr != nullptr) {
+            std::cerr.rdbuf(saved_cerr);
+        }
+    }
+};
 }
 
 extern "C" int ftcn_textline_detect(
@@ -103,7 +149,10 @@ extern "C" int ftcn_textline_detect(
         }
     }
 
-    process(line_vec, sep_vec, boxes);
+    {
+        StderrSilencer silencer(params->verbose == 0);
+        process(line_vec, sep_vec, boxes);
+    }
 
     std::sort(boxes.begin(), boxes.end(), [](const charbox& a, const charbox& b) {
         if (a.block != b.block) return a.block < b.block;

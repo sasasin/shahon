@@ -1,0 +1,1110 @@
+package ocr
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"math"
+	"os"
+	"path/filepath"
+	"sort"
+	"time"
+
+	"github.com/sasasin/ftcn-ocr/internal/config"
+	"github.com/sasasin/ftcn-ocr/internal/engine"
+	"github.com/sasasin/ftcn-ocr/internal/imgutil"
+	"github.com/sasasin/ftcn-ocr/internal/textline"
+	"github.com/sasasin/ftcn-ocr/internal/vk"
+)
+
+const (
+	stepRatio     = 0.66
+	tileSize      = 768
+	mapSize       = 192
+	stepPixels    = 506 // int(768 * 0.66)
+	maxEncoderLen = 100
+	maxDecoderLen = 100
+	encoderDim    = 106
+	decoderSOT    = 1
+	decoderEOT    = 2
+	decoderMSK    = 3
+	modProd       = 1091 * 1093 * 1097
+)
+
+var (
+	modInv01 = modInverse(1091, 1093)
+	modInv02 = modInverse(1091, 1097)
+	modInv12 = modInverse(1093, 1097)
+)
+
+func modInverse(a, m int) int {
+	x, y := 1, a
+	b := m - 2
+	for b > 0 {
+		if b&1 == 1 {
+			x = (x * y) % m
+		}
+		y = (y * y) % m
+		b >>= 1
+	}
+	return x % m
+}
+
+func decodeID(b0, b1, b2 int) int {
+	t0 := b0 % 1091
+	t1 := ((b1 - t0) % 1093)
+	if t1 < 0 {
+		t1 += 1093
+	}
+	t1 = (t1 * modInv01) % 1093
+	u2 := t0 + t1*1091
+	t2 := ((b2 - u2) % 1097)
+	if t2 < 0 {
+		t2 += 1097
+	}
+	t2 = (((t2 * modInv02) % 1097) * modInv12) % 1097
+	return (t0 + t1*1091 + t2*1091*1093) % modProd
+}
+
+// BlockInfo matches bunkoOCR JSON output schema for block[].
+type BlockInfo struct {
+	BlockIdx int     `json:"blockidx"`
+	Text     string  `json:"text"`
+	Vertical int     `json:"vertical"`
+	X1       float32 `json:"x1"`
+	X2       float32 `json:"x2"`
+	Y1       float32 `json:"y1"`
+	Y2       float32 `json:"y2"`
+}
+
+// LineInfo matches bunkoOCR JSON output schema for line[].
+type LineInfo struct {
+	BlockIdx int     `json:"blockidx"`
+	LineIdx  int     `json:"lineidx"`
+	Text     string  `json:"text"`
+	Vertical int     `json:"vertical"`
+	X1       float32 `json:"x1"`
+	X2       float32 `json:"x2"`
+	Y1       float32 `json:"y1"`
+	Y2       float32 `json:"y2"`
+}
+
+// BoxInfo matches bunkoOCR JSON output schema for box[].
+type BoxInfo struct {
+	BlockIdx int     `json:"blockidx"`
+	LineIdx  int     `json:"lineidx"`
+	SubIdx   int     `json:"subidx"`
+	Text     string  `json:"text"`
+	Vertical int     `json:"vertical"`
+	CX       float32 `json:"cx"`
+	CY       float32 `json:"cy"`
+	W        float32 `json:"w"`
+	H        float32 `json:"h"`
+	Ruby     int     `json:"ruby"`
+	RubyBase int     `json:"rubybase"`
+	Emphasis int     `json:"emphasis"`
+}
+
+// Result matches the top-level bunkoOCR JSON output schema.
+type Result struct {
+	Block []BlockInfo `json:"block"`
+	Box   []BoxInfo   `json:"box"`
+	Line  []LineInfo  `json:"line"`
+	Text  string      `json:"text"`
+}
+
+// Timing records per-stage latencies for one processed image.
+type Timing struct {
+	Load        time.Duration
+	Detect      time.Duration
+	LineDetect  time.Duration
+	Transformer time.Duration
+	Total       time.Duration
+	BoxesRaw    int
+	BoxesLine   int
+}
+
+// Pipeline holds the Vulkan context, compiled compute pipelines, and 3 loaded ONNX sessions.
+type Pipeline struct {
+	ctx   *vk.Context
+	pipes *engine.Pipelines
+	det   *engine.Session
+	enc   *engine.Session
+	dec   *engine.Session
+}
+
+// NewPipeline initializes Vulkan, compiles all SPIR-V kernels, and loads the 3 required ONNX models
+// (TextDetector.onnx, TransformerEncoder.onnx, TransformerDecoder.onnx). CodeDecoder.onnx is omitted.
+func NewPipeline(modelDir string) (*Pipeline, error) {
+	ctx, err := vk.NewContext()
+	if err != nil {
+		return nil, err
+	}
+	pipes, err := engine.NewPipelines(ctx)
+	if err != nil {
+		ctx.Close()
+		return nil, err
+	}
+	p := &Pipeline{ctx: ctx, pipes: pipes}
+	if p.det, err = engine.LoadSession(ctx, pipes, filepath.Join(modelDir, "TextDetector.onnx")); err != nil {
+		p.Close()
+		return nil, err
+	}
+	if p.enc, err = engine.LoadSession(ctx, pipes, filepath.Join(modelDir, "TransformerEncoder.onnx")); err != nil {
+		p.Close()
+		return nil, err
+	}
+	if p.dec, err = engine.LoadSession(ctx, pipes, filepath.Join(modelDir, "TransformerDecoder.onnx")); err != nil {
+		p.Close()
+		return nil, err
+	}
+	return p, nil
+}
+
+func (p *Pipeline) GPUName() string {
+	if p == nil || p.ctx == nil {
+		return ""
+	}
+	return p.ctx.Info.Name
+}
+
+func (p *Pipeline) Close() {
+	if p == nil {
+		return
+	}
+	if p.dec != nil {
+		p.dec.Close()
+		p.dec = nil
+	}
+	if p.enc != nil {
+		p.enc.Close()
+		p.enc = nil
+	}
+	if p.det != nil {
+		p.det.Close()
+		p.det = nil
+	}
+	if p.pipes != nil {
+		p.pipes.Close()
+		p.pipes = nil
+	}
+	if p.ctx != nil {
+		p.ctx.Close()
+		p.ctx = nil
+	}
+}
+
+type detBox struct {
+	score float32
+	cx    float32
+	cy    float32
+	w     float32
+	h     float32
+	c1    float32
+	c2    float32
+	c4    float32
+	c8    float32
+	feat  [100]float32
+}
+
+type featIdxInfo struct {
+	id      int
+	block   int
+	idx     int
+	subIdx  int
+	subType int
+}
+
+func sigmoid32(x float32) float32 {
+	if x < -80 {
+		return 0
+	}
+	if x > 80 {
+		return 1
+	}
+	return float32(1.0 / (1.0 + math.Exp(-float64(x))))
+}
+
+func distHist(hist *[256]int) float64 {
+	sum := 0
+	mean := 0.0
+	for i := 0; i < 256; i++ {
+		sum += hist[i]
+		mean += float64(i * hist[i])
+	}
+	if sum == 0 {
+		return 0
+	}
+	mean /= float64(sum)
+
+	k1Sum, k2Sum := 0, 0
+	k1Mean, k2Mean := 0.0, 0.0
+	for i := 0; i < 256; i++ {
+		if float64(i) < mean {
+			k1Sum += hist[i]
+			k1Mean += float64(i * hist[i])
+		} else {
+			k2Sum += hist[i]
+			k2Mean += float64(i * hist[i])
+		}
+	}
+	if k1Sum == 0 || k2Sum == 0 {
+		return 0
+	}
+	k1 := k1Mean / float64(k1Sum)
+	k2 := k2Mean / float64(k2Sum)
+	dist1 := 256.0
+	dist2 := math.Abs(k1 - k2)
+
+	for dist1 != dist2 {
+		dist1 = dist2
+		k1Sum, k2Sum = 0, 0
+		k1Mean, k2Mean = 0.0, 0.0
+		for i := 0; i < 256; i++ {
+			if math.Abs(float64(i)-k1) < math.Abs(float64(i)-k2) {
+				k1Sum += hist[i]
+				k1Mean += float64(i * hist[i])
+			} else {
+				k2Sum += hist[i]
+				k2Mean += float64(i * hist[i])
+			}
+		}
+		if k1Sum == 0 || k2Sum == 0 {
+			return 0
+		}
+		k1 = k1Mean / float64(k1Sum)
+		k2 = k2Mean / float64(k2Sum)
+		dist2 = math.Abs(k1 - k2)
+	}
+	return dist1
+}
+
+// ProcessImage runs the full OCR pipeline on one image file.
+func (p *Pipeline) ProcessImage(imgPath string, params config.ParamConfig, rubyCfg config.RubyConfig, verbose bool) (*Result, Timing, error) {
+	var tm Timing
+	tAll := time.Now()
+
+	resize := params.Resize
+	if resize <= 0 {
+		resize = 1.0
+	}
+
+	t0 := time.Now()
+	bgr, width, height, err := imgutil.LoadBGR(imgPath, resize)
+	tm.Load = time.Since(t0)
+	if err != nil {
+		return nil, tm, err
+	}
+
+	t0 = time.Now()
+	imW, imH, lineImg, sepImg, detBoxes, err := p.runDetector(bgr, width, height, params)
+	tm.Detect = time.Since(t0)
+	if err != nil {
+		return nil, tm, err
+	}
+	tm.BoxesRaw = len(detBoxes)
+
+	t0 = time.Now()
+	inBoxes := make([]textline.InputBox, len(detBoxes))
+	for i, b := range detBoxes {
+		inBoxes[i] = textline.InputBox{
+			CX: b.cx, CY: b.cy, W: b.w, H: b.h,
+			Code1: b.c1, Code2: b.c2, Code4: b.c4, Code8: b.c8,
+		}
+	}
+	tlParams := textline.Params{
+		RubyCutoff:     params.RubyCutoff,
+		RubyBaseCutoff: params.RubyBaseCutoff,
+		SpaceCutoff:    params.SpaceCutoff,
+		EmphasisCutoff: params.EmphasisCutoff,
+		LineValueTh:    params.LineValueTh,
+		SepValueTh:     params.SepValueTh,
+		SepValueTh2:    params.SepValueTh2,
+		AllowWidthNext: params.AllowWidthNext,
+		Verbose:        verbose,
+	}
+	outBoxes, err := textline.Detect(tlParams, imW, imH, lineImg, sepImg, inBoxes)
+	tm.LineDetect = time.Since(t0)
+	if err != nil {
+		return nil, tm, err
+	}
+	tm.BoxesLine = len(outBoxes)
+
+	t0 = time.Now()
+	features, featIdx := makeFeatureInput(outBoxes, detBoxes)
+	res, err := p.runTransformer(features, detBoxes, featIdx)
+	tm.Transformer = time.Since(t0)
+	if err != nil {
+		return nil, tm, err
+	}
+
+	// Rescale coordinates back to original image dimensions.
+	inv := float32(1.0 / resize)
+	for i := range res.Block {
+		res.Block[i].X1 *= inv
+		res.Block[i].X2 *= inv
+		res.Block[i].Y1 *= inv
+		res.Block[i].Y2 *= inv
+	}
+	for i := range res.Line {
+		res.Line[i].X1 *= inv
+		res.Line[i].X2 *= inv
+		res.Line[i].Y1 *= inv
+		res.Line[i].Y2 *= inv
+	}
+	for i := range res.Box {
+		res.Box[i].CX *= inv
+		res.Box[i].CY *= inv
+		res.Box[i].W *= inv
+		res.Box[i].H *= inv
+	}
+
+	// Apply ruby postprocessing.
+	if !rubyCfg.RawOutput {
+		res.Text = config.ApplyRuby(res.Text, rubyCfg)
+		for i := range res.Block {
+			res.Block[i].Text = config.ApplyRuby(res.Block[i].Text, rubyCfg)
+		}
+		for i := range res.Line {
+			res.Line[i].Text = config.ApplyRuby(res.Line[i].Text, rubyCfg)
+		}
+	}
+
+	tm.Total = time.Since(tAll)
+	return res, tm, nil
+}
+
+func (p *Pipeline) runDetector(bgr []byte, width, height int, params config.ParamConfig) (int, int, []float32, []float32, []detBox, error) {
+	imW := mapSize
+	if width >= tileSize {
+		imW = (((width + tileSize) / stepPixels + 1) * stepPixels) / 4
+	}
+	imH := mapSize
+	if height >= tileSize {
+		imH = (((height + tileSize) / stepPixels + 1) * stepPixels) / 4
+	}
+	lineImg := make([]float32, imW*imH)
+	sepImg := make([]float32, imW*imH)
+
+	tile := make([]float32, 3*tileSize*tileSize)
+	const plane = tileSize * tileSize
+	const mapPlane = mapSize * mapSize
+	var rawBoxes []detBox
+
+	edgeLow := float64(mapSize) * (1.0 - stepRatio) / 2.0
+	edgeHigh := float64(mapSize) * (1.0 - (1.0-stepRatio)/2.0)
+
+	for yi := 0; yi < max(stepPixels, height); yi += stepPixels {
+		for xi := 0; xi < max(stepPixels, width); xi += stepPixels {
+			// Fill tile with 1.0f padding and normalized BGR pixels.
+			for y := 0; y < tileSize; y++ {
+				rowDst := y * tileSize
+				if yi+y >= height {
+					for x := 0; x < tileSize; x++ {
+						tile[rowDst+x] = 1.0
+						tile[plane+rowDst+x] = 1.0
+						tile[2*plane+rowDst+x] = 1.0
+					}
+					continue
+				}
+				srcRow := (yi + y) * width * 3
+				for x := 0; x < tileSize; x++ {
+					if xi+x >= width {
+						tile[rowDst+x] = 1.0
+						tile[plane+rowDst+x] = 1.0
+						tile[2*plane+rowDst+x] = 1.0
+						continue
+					}
+					si := srcRow + (xi+x)*3
+					tile[rowDst+x] = float32(bgr[si]) / 255.0
+					tile[plane+rowDst+x] = float32(bgr[si+1]) / 255.0
+					tile[2*plane+rowDst+x] = float32(bgr[si+2]) / 255.0
+				}
+			}
+
+			outs, err := p.det.Run(map[string]any{"image": tile})
+			if err != nil {
+				return 0, 0, nil, nil, nil, err
+			}
+			maps := outs["heatmap"]
+			feat := outs["feature"]
+
+			type peak struct {
+				idx int
+				p   float32
+			}
+			var peaks []peak
+
+			for y := 0; y < mapSize; y++ {
+				if yi+y*4 >= height {
+					continue
+				}
+				if yi > 0 && float64(y) < edgeLow {
+					continue
+				}
+				if height > tileSize && yi <= height-tileSize && float64(y) > edgeHigh {
+					continue
+				}
+				yIS := yi/4 + y
+				for x := 0; x < mapSize; x++ {
+					if xi+x*4 >= width {
+						continue
+					}
+					if xi > 0 && float64(x) < edgeLow {
+						continue
+					}
+					if width > tileSize && xi <= width-tileSize && float64(x) > edgeHigh {
+						continue
+					}
+					xIS := xi/4 + x
+					j := y*mapSize + x
+					lp := sigmoid32(maps[4*mapPlane+j])
+					sp := sigmoid32(maps[5*mapPlane+j])
+					mi := yIS*imW + xIS
+					if lp > lineImg[mi] {
+						lineImg[mi] = lp
+					}
+					if sp > sepImg[mi] {
+						sepImg[mi] = sp
+					}
+					pk := sigmoid32(maps[1*mapPlane+j])
+					if pk > params.DetectCutOff {
+						peaks = append(peaks, peak{idx: j, p: pk})
+					}
+				}
+			}
+
+			sort.Slice(peaks, func(i, j int) bool { return peaks[i].p > peaks[j].p })
+			for _, pk := range peaks {
+				j := pk.idx
+				w := float32(math.Exp(float64(maps[2*mapPlane+j])-3.0) * 1024.0)
+				h := float32(math.Exp(float64(maps[3*mapPlane+j])-3.0) * 1024.0)
+				if w*h <= 0 {
+					continue
+				}
+				x := j % mapSize
+				y := j / mapSize
+				db := detBox{
+					score: pk.p,
+					cx:    float32(x*4 + xi),
+					cy:    float32(y*4 + yi),
+					w:     w,
+					h:     h,
+					c1:    sigmoid32(maps[6*mapPlane+j]),
+					c2:    sigmoid32(maps[7*mapPlane+j]),
+					c4:    sigmoid32(maps[8*mapPlane+j]),
+					c8:    sigmoid32(maps[9*mapPlane+j]),
+				}
+				for k := 0; k < 100; k++ {
+					db.feat[k] = feat[k*mapPlane+j]
+				}
+				rawBoxes = append(rawBoxes, db)
+			}
+		}
+	}
+
+	// remove_background (using fixed cy - h/2 instead of original cy - h/w typo).
+	var bgFiltered []detBox
+	for _, b := range rawBoxes {
+		var rHist, gHist, bHist [256]int
+		minX := int(b.cx - b.w/2)
+		maxX := int(b.cx + b.w/2)
+		minY := int(b.cy - b.h/2)
+		maxY := int(b.cy + b.h/2)
+		for y := minY; y <= maxY; y++ {
+			if y < 0 || y >= height {
+				continue
+			}
+			row := y * width * 3
+			for x := minX; x < maxX; x++ {
+				if x < 0 || x >= width {
+					continue
+				}
+				si := row + x*3
+				bHist[bgr[si]]++
+				gHist[bgr[si+1]]++
+				rHist[bgr[si+2]]++
+			}
+		}
+		maxDist := math.Max(distHist(&rHist), math.Max(distHist(&gHist), distHist(&bHist)))
+		if maxDist > params.BlankCutoff {
+			bgFiltered = append(bgFiltered, b)
+		}
+	}
+
+	// filter_boxes (NMS + coverage + sepimage check).
+	sort.Slice(bgFiltered, func(i, j int) bool { return bgFiltered[i].score > bgFiltered[j].score })
+	var selected []detBox
+	for _, b := range bgFiltered {
+		if b.score < params.DetectCutOff {
+			break
+		}
+		area0 := b.w * b.h
+		pass := true
+		fw := int(b.w + 1)
+		fh := int(b.h + 1)
+		var fillMap []bool
+
+		for _, s := range selected {
+			area1 := s.w * s.h
+			ix0 := max(b.cx-b.w/2, s.cx-s.w/2)
+			iy0 := max(b.cy-b.h/2, s.cy-s.h/2)
+			ix1 := min(b.cx+b.w/2, s.cx+s.w/2)
+			iy1 := min(b.cy+b.h/2, s.cy+s.h/2)
+			iw := max(ix1-ix0, float32(0))
+			ih := max(iy1-iy0, float32(0))
+			inter := iw * ih
+			union := area0 + area1 - inter
+			iou := float32(0)
+			if union > 0 {
+				iou = inter / union
+			}
+			if iou > 0.5 || inter > area0*0.75 {
+				pass = false
+				break
+			}
+			if iou > 0 && fw > 0 && fh > 0 {
+				if fillMap == nil {
+					fillMap = make([]bool, fw*fh)
+				}
+				p1x := max(0, int(ix0-(b.cx-b.w/2)))
+				p2x := min(fw, int(ix1-(b.cx-b.w/2)+1))
+				p1y := max(0, int(iy0-(b.cy-b.h/2)))
+				p2y := min(fh, int(iy1-(b.cy-b.h/2)+1))
+				for yy := p1y; yy < p2y; yy++ {
+					for xx := p1x; xx < p2x; xx++ {
+						fillMap[yy*fw+xx] = true
+					}
+				}
+				filled := 0
+				for _, v := range fillMap {
+					if v {
+						filled++
+					}
+				}
+				if float64(filled)/float64(fw*fh) > 0.5 {
+					pass = false
+					break
+				}
+			}
+		}
+		if pass {
+			x := int(b.cx / 4)
+			y := int(b.cy / 4)
+			if x >= 0 && x < imW && y >= 0 && y < imH && sepImg[y*imW+x] > 0.5 {
+				pass = false
+			}
+		}
+		if pass {
+			selected = append(selected, b)
+		}
+	}
+
+	return imW, imH, lineImg, sepImg, selected, nil
+}
+
+func makeFeatureInput(boxes []textline.OutputBox, detBoxes []detBox) ([]float32, []featIdxInfo) {
+	count := len(detBoxes)
+	features := make([]float32, 0, len(boxes)*encoderDim)
+	featIdx := make([]featIdxInfo, 0, len(boxes))
+
+	prevBlock := 0
+	prevIdx := 0
+	vertical := 0
+
+	for _, b := range boxes {
+		id := int(b.ID)
+		if id < 0 || id >= count {
+			continue
+		}
+		block := int(b.Block)
+		idx := int(b.Idx)
+		subIdx := int(b.SubIdx)
+		subType := int(b.SubType)
+
+		if prevBlock != block {
+			prevBlock = block
+			var g [encoderDim]float32
+			g[100] = float32(5 * vertical)
+			g[105] = 5
+			features = append(features, g[:]...)
+			featIdx = append(featIdx, featIdxInfo{id: -1, block: -1, idx: -1, subIdx: -1, subType: -1})
+			prevIdx = -1
+		}
+		if prevIdx != idx {
+			prevIdx = idx
+			var g [encoderDim]float32
+			g[100] = float32(5 * vertical)
+			g[105] = 5
+			features = append(features, g[:]...)
+			featIdx = append(featIdx, featIdxInfo{id: -1, block: -1, idx: -1, subIdx: -1, subType: -1})
+		}
+
+		ruby, rubyBase, space, emphasis := 0, 0, 0, 0
+		if (subType & 6) == 6 {
+			ruby = 1
+		} else if (subType & 6) == 2 {
+			rubyBase = 1
+		}
+		if (subType & 8) == 8 {
+			space = 1
+		}
+		if (subType & 16) == 16 {
+			emphasis = 1
+		}
+		if (subType & 1) == 0 {
+			vertical = 0
+		} else {
+			vertical = 1
+		}
+
+		features = append(features, detBoxes[id].feat[:]...)
+		features = append(features,
+			float32(vertical*5),
+			float32(rubyBase*5),
+			float32(ruby*5),
+			float32(space*5),
+			float32(emphasis*5),
+			0,
+		)
+		featIdx = append(featIdx, featIdxInfo{id: id, block: block, idx: idx, subIdx: subIdx, subType: subType})
+	}
+	return features, featIdx
+}
+
+func softmaxRows(logits []float32, lastDim int) []float32 {
+	rows := len(logits) / lastDim
+	out := make([]float32, len(logits))
+	for r := 0; r < rows; r++ {
+		base := r * lastDim
+		mx := float32(math.Inf(-1))
+		for j := 0; j < lastDim; j++ {
+			if logits[base+j] > mx {
+				mx = logits[base+j]
+			}
+		}
+		sum := float64(0)
+		for j := 0; j < lastDim; j++ {
+			e := math.Exp(float64(logits[base+j] - mx))
+			out[base+j] = float32(e)
+			sum += e
+		}
+		inv := float32(1.0 / sum)
+		for j := 0; j < lastDim; j++ {
+			out[base+j] *= inv
+		}
+	}
+	return out
+}
+
+type idxProb struct {
+	idx int
+	p   float32
+}
+
+func topKRows(probs []float32, lastDim, k int) []idxProb {
+	rows := len(probs) / lastDim
+	out := make([]idxProb, rows*k)
+	buf := make([]idxProb, lastDim)
+	for r := 0; r < rows; r++ {
+		base := r * lastDim
+		for j := 0; j < lastDim; j++ {
+			buf[j] = idxProb{idx: j, p: probs[base+j]}
+		}
+		// Partial selection of top k elements.
+		for i := 0; i < k; i++ {
+			best := i
+			for j := i + 1; j < lastDim; j++ {
+				if buf[j].p > buf[best].p {
+					best = j
+				}
+			}
+			buf[i], buf[best] = buf[best], buf[i]
+			out[r*k+i] = buf[i]
+		}
+	}
+	return out
+}
+
+func isUnicodeSpace(c rune) bool {
+	return (c >= 0x9 && c <= 0xD) || c == 0x20 || c == 0x85 || c == 0xA0 ||
+		c == 0x1680 || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 ||
+		c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000
+}
+
+func (p *Pipeline) runTransformer(features []float32, detBoxes []detBox, featIdx []featIdxInfo) (*Result, error) {
+	res := &Result{
+		Block: make([]BlockInfo, 0),
+		Box:   make([]BoxInfo, 0),
+		Line:  make([]LineInfo, 0),
+	}
+	maxFeatures := len(features) / encoderDim
+	if maxFeatures == 0 {
+		return res, nil
+	}
+
+	var sot, eot [encoderDim]float32
+	for i := 0; i < 100; i++ {
+		if i%2 == 0 {
+			sot[i], eot[i] = 5, -5
+		} else {
+			sot[i], eot[i] = -5, 5
+		}
+	}
+
+	type lineBufEntry struct {
+		prevJ   int
+		curJ    int
+		predStr []rune
+	}
+	var lineBuf []lineBufEntry
+	var resultTxt []rune
+
+	encIn := make([]float32, maxEncoderLen*encoderDim)
+	keyMask := make([]float32, maxEncoderLen)
+	decIn := make([]int64, maxDecoderLen)
+	predOut := make([]int, maxDecoderLen)
+
+	curI, curJ, prevJ, keepBack := 0, 0, 0, 0
+	for curI < maxFeatures {
+		r, s := 0, 0
+		limit := min(curI+maxEncoderLen-3, maxFeatures)
+		for k := curI; k < limit; k++ {
+			if features[k*encoderDim+103] > 0 {
+				r++
+			}
+			if s == 0 && features[k*encoderDim+101] > 0 {
+				r += 3
+				s = 1
+			} else if s == 1 && features[k*encoderDim+102] > 0 {
+				s = 2
+			} else if s == 2 && features[k*encoderDim+102] == 0 {
+				s = 0
+			}
+		}
+		curJ = min(maxFeatures, curI+(maxEncoderLen-3-r))
+
+		for j := curI + 1; j < curJ; j++ {
+			if features[j*encoderDim+100] != features[curI*encoderDim+100] {
+				curJ = j
+				break
+			}
+		}
+		if curJ < maxFeatures-1 && curI+1 < curJ-1 {
+			for j := curI + 1; j < curJ-1; j++ {
+				if features[j*encoderDim+105] > 0 && features[(j+1)*encoderDim+105] > 0 {
+					curJ = j + 2
+					break
+				}
+			}
+		}
+		if curJ < maxFeatures && curJ > 1 && features[(curJ-1)*encoderDim+105] == 0 {
+			for j := curJ - 1; j >= curI+1; j-- {
+				if features[j*encoderDim+101] == 0 && features[j*encoderDim+102] == 0 {
+					curJ = j + 1
+					break
+				}
+			}
+		}
+		if prevJ == curJ {
+			keepBack = 0
+			curI = curJ
+			continue
+		}
+
+		clear(encIn)
+		copy(encIn[0:encoderDim], sot[:])
+		n := curJ - curI
+		copy(encIn[encoderDim:(1+n)*encoderDim], features[curI*encoderDim:curJ*encoderDim])
+		copy(encIn[(1+n)*encoderDim:(2+n)*encoderDim], eot[:])
+
+		for i := 0; i < maxEncoderLen; i++ {
+			if i < 2+n {
+				keyMask[i] = 0
+			} else {
+				keyMask[i] = float32(math.Inf(-1))
+			}
+		}
+
+		encOuts, err := p.enc.Run(map[string]any{
+			"encoder_input": encIn,
+			"key_mask":      keyMask,
+		})
+		if err != nil {
+			return nil, err
+		}
+		encOut := encOuts["encoder_output"]
+
+		for i := range decIn {
+			decIn[i] = decoderMSK
+		}
+		decIn[0] = decoderSOT
+
+		const repCount = 8
+		type cand struct {
+			code int
+			prob float64
+		}
+		chosen := make([]cand, maxDecoderLen)
+
+		for k := 0; k < repCount; k++ {
+			decOuts, err := p.dec.Run(map[string]any{
+				"encoder_output": encOut,
+				"decoder_input":  decIn,
+				"key_mask":       keyMask,
+			})
+			if err != nil {
+				return nil, err
+			}
+			p1091 := softmaxRows(decOuts["modulo_1091"], 1091)
+			p1093 := softmaxRows(decOuts["modulo_1093"], 1093)
+			p1097 := softmaxRows(decOuts["modulo_1097"], 1097)
+			t1 := topKRows(p1091, 1091, 5)
+			t2 := topKRows(p1093, 1093, 5)
+			t3 := topKRows(p1097, 1097, 5)
+
+			for i := 0; i < maxDecoderLen; i++ {
+				var cands []cand
+				for j1 := 0; j1 < 5; j1++ {
+					x1 := t1[i*5+j1]
+					if len(cands) > 0 && x1.p < 0.1 {
+						break
+					}
+					for j2 := 0; j2 < 5; j2++ {
+						x2 := t2[i*5+j2]
+						if len(cands) > 0 && x2.p < 0.1 {
+							break
+						}
+						for j3 := 0; j3 < 5; j3++ {
+							x3 := t3[i*5+j3]
+							if len(cands) > 0 && x3.p < 0.1 {
+								break
+							}
+							if x1.p <= 0 || x2.p <= 0 || x3.p <= 0 {
+								continue
+							}
+							// Fixed from original logf(1097) typo to math.Log(float64(x3.p)).
+							prob := math.Exp((math.Log(float64(x1.p)) + math.Log(float64(x2.p)) + math.Log(float64(x3.p))) / 3.0)
+							cands = append(cands, cand{code: decodeID(x1.idx, x2.idx, x3.idx), prob: prob})
+						}
+					}
+				}
+				sort.Slice(cands, func(a, b int) bool { return cands[a].prob > cands[b].prob })
+				// Fixed from original int p_code truncation to float64.
+				best := cands[0]
+				for _, c := range cands {
+					if c.code <= 0x3FFFF {
+						best = c
+						break
+					}
+				}
+				chosen[i] = best
+				predOut[i] = best.code
+			}
+
+			if k > 0 {
+				done := 0
+				for _, c := range chosen {
+					if c.code == 0 || c.prob > 0.99 {
+						done++
+					}
+				}
+				if done == maxDecoderLen {
+					break
+				}
+			}
+			if k < repCount-1 {
+				pTh := 1.0 - float64(k+1)/float64(repCount)
+				for i := 0; i < maxDecoderLen-1; i++ {
+					if chosen[i].prob < pTh {
+						decIn[i+1] = decoderMSK
+					} else {
+						decIn[i+1] = int64(chosen[i].code)
+					}
+				}
+			}
+		}
+
+		var predStr []rune
+		for _, code := range predOut {
+			if code == 0 || code == decoderEOT {
+				break
+			}
+			if (code >= 0xD800 && code <= 0xDFFF) || code > 0x3FFFF {
+				predStr = append(predStr, 0xFFFD)
+			} else {
+				predStr = append(predStr, rune(code))
+			}
+		}
+		if keepBack < len(predStr) {
+			part := append([]rune(nil), predStr[keepBack:]...)
+			lineBuf = append(lineBuf, lineBufEntry{prevJ: prevJ, curJ: curJ, predStr: part})
+			resultTxt = append(resultTxt, part...)
+		}
+
+		if curJ < maxFeatures {
+			prevJ = curJ
+			keepBack = 0
+			curI = curJ
+		} else {
+			break
+		}
+	}
+
+	// Reconstruct line and box metadata matching Transformer.cpp.
+	lineX1, lineX2, lineY1, lineY2 := float32(-2000), float32(-2000), float32(-2000), float32(-2000)
+	lineVert, blockIdx, lineIdx := 0, -1, -1
+	var lineText []rune
+	flushLine := func() {
+		if len(lineText) > 0 {
+			res.Line = append(res.Line, LineInfo{
+				BlockIdx: blockIdx, LineIdx: lineIdx, Text: string(lineText),
+				Vertical: lineVert, X1: lineX1, Y1: lineY1, X2: lineX2, Y2: lineY2,
+			})
+			lineX1, lineX2, lineY1, lineY2 = -2000, -2000, -2000, -2000
+			lineVert = 0
+			lineText = nil
+		}
+	}
+
+	for _, ld := range lineBuf {
+		k := ld.prevJ
+		for _, c := range ld.predStr {
+			if c == 0xFFF9 || c == 0xFFFA || c == 0xFFFB {
+				lineText = append(lineText, c)
+				continue
+			}
+			if k >= len(featIdx) {
+				break
+			}
+			if featIdx[k].id < 0 || c == '\n' {
+				flushLine()
+				for k < len(featIdx) && featIdx[k].id < 0 {
+					k++
+					if k >= ld.curJ {
+						goto nextLineBuf
+					}
+				}
+				if c == '\n' {
+					continue
+				}
+			}
+			if isUnicodeSpace(c) {
+				lineText = append(lineText, c)
+				continue
+			}
+			fi := featIdx[k]
+			blockIdx = fi.block
+			lineIdx = fi.idx
+			db := detBoxes[fi.id]
+			ruby, rubyBase, emphasis, vertical := 0, 0, 0, 0
+			if (fi.subType & 6) == 6 {
+				ruby = 1
+			} else if (fi.subType & 6) == 2 {
+				rubyBase = 1
+			}
+			if (fi.subType & 16) == 16 {
+				emphasis = 1
+			}
+			if (fi.subType & 1) == 1 {
+				vertical = 1
+			}
+			lineVert = vertical
+			if ruby == 0 {
+				if lineX1 < -1000 {
+					lineX1 = db.cx - db.w/2
+				} else {
+					lineX1 = min(lineX1, db.cx-db.w/2)
+				}
+				if lineX2 < -1000 {
+					lineX2 = db.cx + db.w/2
+				} else {
+					lineX2 = max(lineX2, db.cx+db.w/2)
+				}
+				if lineY1 < -1000 {
+					lineY1 = db.cy - db.h/2
+				} else {
+					lineY1 = min(lineY1, db.cy-db.h/2)
+				}
+				if lineY2 < -1000 {
+					lineY2 = db.cy + db.h/2
+				} else {
+					lineY2 = max(lineY2, db.cy+db.h/2)
+				}
+			}
+			lineText = append(lineText, c)
+			res.Box = append(res.Box, BoxInfo{
+				BlockIdx: blockIdx, LineIdx: lineIdx, SubIdx: fi.subIdx,
+				Text: string(c), Vertical: vertical,
+				CX: db.cx, CY: db.cy, W: db.w, H: db.h,
+				Ruby: ruby, RubyBase: rubyBase, Emphasis: emphasis,
+			})
+			k++
+			if k >= ld.curJ {
+				break
+			}
+		}
+	nextLineBuf:
+	}
+	flushLine()
+
+	// Reconstruct blocks matching Transformer.cpp.
+	bX1, bX2, bY1, bY2 := float32(-2000), float32(-2000), float32(-2000), float32(-2000)
+	bVert, curBlock := 0, -1
+	var bText bytes.Buffer
+	flushBlock := func() {
+		if bText.Len() > 0 {
+			res.Block = append(res.Block, BlockInfo{
+				BlockIdx: curBlock, Text: bText.String(),
+				Vertical: bVert, X1: bX1, Y1: bY1, X2: bX2, Y2: bY2,
+			})
+			bX1, bX2, bY1, bY2 = -2000, -2000, -2000, -2000
+			bVert = 0
+			bText.Reset()
+		}
+	}
+	for _, ln := range res.Line {
+		if curBlock != ln.BlockIdx {
+			flushBlock()
+			curBlock = ln.BlockIdx
+		}
+		if bX1 < -1000 {
+			bX1 = ln.X1
+		} else {
+			bX1 = min(bX1, ln.X1)
+		}
+		if bX2 < -1000 {
+			bX2 = ln.X2
+		} else {
+			bX2 = max(bX2, ln.X2)
+		}
+		if bY1 < -1000 {
+			bY1 = ln.Y1
+		} else {
+			bY1 = min(bY1, ln.Y1)
+		}
+		if bY2 < -1000 {
+			bY2 = ln.Y2
+		} else {
+			bY2 = max(bY2, ln.Y2)
+		}
+		bText.WriteString(ln.Text)
+		bText.WriteByte('\n')
+		bVert = ln.Vertical
+	}
+	flushBlock()
+	res.Text = string(resultTxt)
+	return res, nil
+}
+
+// WriteJSON writes res as formatted UTF-8 JSON without HTML escaping.
+func WriteJSON(path string, res *Result) error {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(res); err != nil {
+		return fmt.Errorf("encode json: %w", err)
+	}
+	return os.WriteFile(path, buf.Bytes(), 0o644)
+}

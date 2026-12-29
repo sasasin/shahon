@@ -22,6 +22,7 @@ type Params struct {
 	SepValueTh     float32
 	SepValueTh2    float32
 	AllowWidthNext float64
+	Verbose        bool
 }
 
 // DefaultParams returns the default parameters from bunkoOCR-py.
@@ -72,6 +73,10 @@ func Detect(params Params, imWidth, imHeight int, lineImage, sepImage []float32,
 		return nil, fmt.Errorf("line/sep map size mismatch: got %d/%d, want %d", len(lineImage), len(sepImage), want)
 	}
 
+	verbose := C.int32_t(0)
+	if params.Verbose {
+		verbose = 1
+	}
 	cp := C.ftcn_textline_params{
 		ruby_cutoff:     C.double(params.RubyCutoff),
 		rubybase_cutoff: C.double(params.RubyBaseCutoff),
@@ -81,6 +86,7 @@ func Detect(params Params, imWidth, imHeight int, lineImage, sepImage []float32,
 		sep_valueth:     C.float(params.SepValueTh),
 		sep_valueth2:    C.float(params.SepValueTh2),
 		allowwidth_next: C.double(params.AllowWidthNext),
+		verbose:         verbose,
 	}
 
 	inBuf := make([]C.ftcn_textline_input_box, len(boxes))

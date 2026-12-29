@@ -1,0 +1,77 @@
+package imgutil
+
+import (
+	"bytes"
+	"image"
+	"image/color"
+	"image/png"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestLoadBGRAndResize(t *testing.T) {
+	img := image.NewRGBA(image.Rect(0, 0, 4, 2))
+	img.SetRGBA(0, 0, color.RGBA{R: 255, G: 10, B: 20, A: 255})
+	img.SetRGBA(3, 1, color.RGBA{R: 1, G: 2, B: 3, A: 255})
+
+	p := filepath.Join(t.TempDir(), "test.png")
+	f, err := os.Create(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := png.Encode(f, img); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	f.Close()
+
+	bgr, w, h, err := LoadBGR(p, 1.0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w != 4 || h != 2 {
+		t.Fatalf("got %dx%d, want 4x2", w, h)
+	}
+	if bgr[0] != 20 || bgr[1] != 10 || bgr[2] != 255 {
+		t.Fatalf("pixel (0,0) BGR got %v, want [20 10 255]", bgr[:3])
+	}
+	last := (1*4 + 3) * 3
+	if bgr[last] != 3 || bgr[last+1] != 2 || bgr[last+2] != 1 {
+		t.Fatalf("pixel (3,1) BGR got %v, want [3 2 1]", bgr[last:last+3])
+	}
+
+	_, rw, rh, err := LoadBGR(p, 2.0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rw != 8 || rh != 4 {
+		t.Fatalf("resized got %dx%d, want 8x4", rw, rh)
+	}
+}
+
+func TestOrientationAndEXIF(t *testing.T) {
+	img := image.NewRGBA(image.Rect(0, 0, 2, 3))
+	img.SetRGBA(0, 0, color.RGBA{R: 99, A: 255})
+	rot90 := ApplyOrientation(img, 6)
+	if rot90.Bounds().Dx() != 3 || rot90.Bounds().Dy() != 2 {
+		t.Fatalf("rot90 size got %dx%d, want 3x2", rot90.Bounds().Dx(), rot90.Bounds().Dy())
+	}
+	if rot90.RGBAAt(2, 0).R != 99 {
+		t.Fatalf("rot90 pixel mismatch: got %+v", rot90.RGBAAt(2, 0))
+	}
+
+	// Minimal synthetic JPEG APP1 Exif header with orientation=6 (little-endian).
+	var buf bytes.Buffer
+	buf.Write([]byte{0xFF, 0xD8, 0xFF, 0xE1, 0x00, 0x22})
+	buf.WriteString("Exif\x00\x00")
+	buf.Write([]byte{'I', 'I', 0x2A, 0x00, 0x08, 0x00, 0x00, 0x00})
+	buf.Write([]byte{0x01, 0x00})                                     // count = 1
+	buf.Write([]byte{0x12, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00}) // tag 0x0112 SHORT 1
+	buf.Write([]byte{0x06, 0x00, 0x00, 0x00})                         // value = 6
+	buf.Write([]byte{0x00, 0x00, 0x00, 0x00})                         // next IFD = 0
+	buf.Write([]byte{0xFF, 0xD9})
+	if got := ReadJPEGOrientation(bytes.NewReader(buf.Bytes())); got != 6 {
+		t.Fatalf("EXIF orientation got %d, want 6", got)
+	}
+}

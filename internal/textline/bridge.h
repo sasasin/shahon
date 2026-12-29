@@ -16,6 +16,7 @@ typedef struct {
     float sep_valueth;
     float sep_valueth2;
     double allowwidth_next;
+    int32_t verbose;
 } ftcn_textline_params;
 
 typedef struct {
