@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"sync"
 	"time"
 
 	"github.com/sasasin/ftcn-ocr/internal/config"
@@ -32,10 +33,21 @@ const (
 )
 
 var (
-	modInv01 = modInverse(1091, 1093)
-	modInv02 = modInverse(1091, 1097)
-	modInv12 = modInverse(1093, 1097)
+	modInv01    = modInverse(1091, 1093)
+	modInv02    = modInverse(1091, 1097)
+	modInv12    = modInverse(1093, 1097)
+	u8NormLUT   [256]float32
+	onesTileRow [tileSize]float32
 )
+
+func init() {
+	for i := 0; i < 256; i++ {
+		u8NormLUT[i] = float32(i) / 255.0
+	}
+	for i := 0; i < tileSize; i++ {
+		onesTileRow[i] = 1.0
+	}
+}
 
 func modInverse(a, m int) int {
 	x, y := 1, a
@@ -475,30 +487,36 @@ func (p *Pipeline) runDetector(bgr []byte, width, height int, params config.Para
 			if p.prof != nil || p.stageProf != nil {
 				tTilePrep = time.Now()
 			}
-			// Fill tile with 1.0f padding and normalized BGR pixels.
-			for y := 0; y < tileSize; y++ {
+			// Fill tile with 1.0f padding and normalized BGR pixels using LUT.
+			validH := min(tileSize, height-yi)
+			if validH < 0 {
+				validH = 0
+			}
+			validW := min(tileSize, width-xi)
+			if validW < 0 {
+				validW = 0
+			}
+			for y := 0; y < validH; y++ {
 				rowDst := y * tileSize
-				if yi+y >= height {
-					for x := 0; x < tileSize; x++ {
-						tile[rowDst+x] = 1.0
-						tile[plane+rowDst+x] = 1.0
-						tile[2*plane+rowDst+x] = 1.0
-					}
-					continue
+				srcRow := (yi+y)*width*3 + xi*3
+				for x := 0; x < validW; x++ {
+					si := srcRow + x*3
+					tile[rowDst+x] = u8NormLUT[bgr[si]]
+					tile[plane+rowDst+x] = u8NormLUT[bgr[si+1]]
+					tile[2*plane+rowDst+x] = u8NormLUT[bgr[si+2]]
 				}
-				srcRow := (yi + y) * width * 3
-				for x := 0; x < tileSize; x++ {
-					if xi+x >= width {
-						tile[rowDst+x] = 1.0
-						tile[plane+rowDst+x] = 1.0
-						tile[2*plane+rowDst+x] = 1.0
-						continue
-					}
-					si := srcRow + (xi+x)*3
-					tile[rowDst+x] = float32(bgr[si]) / 255.0
-					tile[plane+rowDst+x] = float32(bgr[si+1]) / 255.0
-					tile[2*plane+rowDst+x] = float32(bgr[si+2]) / 255.0
+				if validW < tileSize {
+					rem := onesTileRow[:tileSize-validW]
+					copy(tile[rowDst+validW:rowDst+tileSize], rem)
+					copy(tile[plane+rowDst+validW:plane+rowDst+tileSize], rem)
+					copy(tile[2*plane+rowDst+validW:2*plane+rowDst+tileSize], rem)
 				}
+			}
+			for y := validH; y < tileSize; y++ {
+				rowDst := y * tileSize
+				copy(tile[rowDst:rowDst+tileSize], onesTileRow[:])
+				copy(tile[plane+rowDst:plane+rowDst+tileSize], onesTileRow[:])
+				copy(tile[2*plane+rowDst:2*plane+rowDst+tileSize], onesTileRow[:])
 			}
 			if p.prof != nil || p.stageProf != nil {
 				dt := time.Since(tTilePrep)
@@ -1092,12 +1110,24 @@ func (p *Pipeline) runTransformer(features []float32, detBoxes []detBox, featIdx
 			if p.prof != nil || p.stageProf != nil {
 				tSM = time.Now()
 			}
+			var smWG sync.WaitGroup
+			smWG.Add(2)
+			m2 := decOuts["modulo_1093"]
+			m3 := decOuts["modulo_1097"]
+			go func() {
+				defer smWG.Done()
+				softmaxTopK5(m2, 1093, t2)
+			}()
+			go func() {
+				defer smWG.Done()
+				softmaxTopK5(m3, 1097, t3)
+			}()
 			softmaxTopK5(decOuts["modulo_1091"], 1091, t1)
-			softmaxTopK5(decOuts["modulo_1093"], 1093, t2)
-			softmaxTopK5(decOuts["modulo_1097"], 1097, t3)
+			smWG.Wait()
 
+			var candsBuf [125]cand
 			for i := 0; i < maxDecoderLen; i++ {
-				var cands []cand
+				cands := candsBuf[:0]
 				for j1 := 0; j1 < 5; j1++ {
 					x1 := t1[i*5+j1]
 					if len(cands) > 0 && x1.p < 0.1 {

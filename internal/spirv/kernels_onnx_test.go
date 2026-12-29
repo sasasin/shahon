@@ -1093,16 +1093,19 @@ func TestConv3x3OptimizedGPU(t *testing.T) {
 	spv64 := BuildImplicitConv3x3F16_64()
 	spv128 := BuildImplicitConv3x3F16_128()
 	spvSmall := BuildDirectConv3x3SmallM()
+	spvSmallT16 := BuildDirectConv3x3SmallMTile16()
 
 	for _, tc := range []struct {
 		name              string
 		cout, cin, ih, iw uint32
 		stride, pad       uint32
 		act               uint32
-		kind              string // "64", "128", "small"
+		kind              string // "64", "128", "small", "small_t16"
 	}{
 		{"small_M1_cin3_s2_none", 1, 3, 17, 19, 2, 1, ActNone, "small"},
 		{"small_M4_cin35_s1_silu", 4, 35, 13, 15, 1, 1, ActSiLU, "small"},
+		{"small_t16_M1_cin192_32x32_none", 1, 192, 32, 32, 1, 1, ActNone, "small_t16"},
+		{"small_t16_M3_cin5_19x19_silu", 3, 5, 19, 19, 1, 1, ActSiLU, "small_t16"},
 		{"64_M32_cin3_s2_silu", 32, 3, 17, 19, 2, 1, ActSiLU, "64"},
 		{"64_M65_cin37_s1_gelu", 65, 37, 11, 13, 1, 1, ActGELU, "64"},
 		{"128_M192_cin35_s1_silu", 192, 35, 13, 15, 1, 1, ActSiLU, "128"},
@@ -1169,6 +1172,8 @@ func TestConv3x3OptimizedGPU(t *testing.T) {
 			switch tc.kind {
 			case "small":
 				runKernelTest(t, ctx, spvSmall, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), (oHW+255)/256, tc.cout, 1)
+			case "small_t16":
+				runKernelTest(t, ctx, spvSmallT16, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), (ow+15)/16, (oh+15)/16, tc.cout)
 			case "64":
 				runKernelTestSubgroup(t, ctx, spv64, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), 32, (oHW+63)/64, (tc.cout+63)/64, 1)
 			case "128":
