@@ -73,6 +73,48 @@ func refF32ToFP8(f float32) uint8 {
 	return sign | (uint8(biased) << 3) | m
 }
 
+func refF32ToF16(f float32) uint16 {
+	bits := math.Float32bits(f)
+	sign := uint16((bits >> 16) & 0x8000)
+	exp := int((bits>>23)&0xFF) - 127 + 15
+	mant := bits & 0x7FFFFF
+	if exp <= 0 {
+		return sign
+	}
+	if exp >= 31 {
+		return sign | 0x7BFF
+	}
+	m := (mant + 0x1000) >> 13
+	if m == 0x400 {
+		m = 0
+		exp++
+		if exp >= 31 {
+			return sign | 0x7BFF
+		}
+	}
+	return sign | (uint16(exp) << 10) | uint16(m)
+}
+
+func refF16ToF32(h uint16) float32 {
+	sign := uint32(h&0x8000) << 16
+	exp := uint32((h >> 10) & 0x1F)
+	mant := uint32(h & 0x3FF)
+	if exp == 0 {
+		if mant == 0 {
+			return math.Float32frombits(sign)
+		}
+		exp = 1
+		for (mant & 0x400) == 0 {
+			mant <<= 1
+			exp--
+		}
+		mant &= 0x3FF
+	} else if exp == 31 {
+		return math.Float32frombits(sign | 0x7F800000 | (mant << 13))
+	}
+	return math.Float32frombits(sign | ((exp + 127 - 15) << 23) | (mant << 13))
+}
+
 func TestFP8CoopGEMMGPU(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping GPU test in short mode")
@@ -237,4 +279,184 @@ func TestFP8CoopGEMMGPU(t *testing.T) {
 			}
 		})
 	}
+
+	// 3. Test BuildCastF16MulToFP8PerCol (with B=2, optional scaleK, and padding).
+	t.Run("cast_f16_mul_col_b2", func(t *testing.T) {
+		const B, K, N, KPad, NPad = 2, 70, 36, 128, 48
+		src := make([]float32, B*K*N)
+		sk := make([]float32, B*K)
+		for i := range src {
+			src[i] = float32(rng.NormFloat64() * 2.0)
+		}
+		for i := range sk {
+			sk[i] = float32(0.5 + rng.Float64()*1.5)
+		}
+		srcU32 := make([]uint32, B*K*N/2)
+		for i := 0; i < len(srcU32); i++ {
+			srcU32[i] = uint32(refF32ToF16(src[i*2])) | uint32(refF32ToF16(src[i*2+1]))<<16
+		}
+		srcBuf, _ := allocHostU32(t, ctx, srcU32)
+		defer ctx.DestroyBuffer(srcBuf)
+		skBuf, _ := allocHostF32(t, ctx, sk)
+		defer ctx.DestroyBuffer(skBuf)
+		dstBuf, gotU32 := allocHostU32(t, ctx, make([]uint32, B*KPad*NPad/4))
+		defer ctx.DestroyBuffer(dstBuf)
+		scBuf, gotSc := allocHostF32(t, ctx, make([]float32, B*N))
+		defer ctx.DestroyBuffer(scBuf)
+
+		pc := CastFP8ColPC{
+			AddrSrc: srcBuf.BDA, AddrDst: dstBuf.BDA, AddrScale: scBuf.BDA, AddrScaleK: skBuf.BDA,
+			Rows: K, Cols: N, RowsPad: KPad, ColsPad: NPad,
+		}
+		runKernelTestSubgroup(t, ctx, BuildCastF16MulToFP8PerCol(), unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)),
+			32, uint32((N+15)/16), B, 1)
+
+		maxRel := 0.0
+		for b := 0; b < B; b++ {
+			for n := 0; n < N; n++ {
+				sc := gotSc[b*N+n]
+				if sc <= 0 {
+					t.Fatalf("bad scale[%d,%d]=%g", b, n, sc)
+				}
+				for r := 0; r < K; r++ {
+					want := float32(refF16ToF32(refF32ToF16(src[b*K*N+r*N+n]))) * sk[b*K+r]
+					wIdx := (b*KPad+r)*(NPad/4) + n/4
+					qByte := byte((gotU32[wIdx] >> uint((n%4)*8)) & 0xFF)
+					got := refFP8ToF32(qByte) * sc
+					denom := math.Max(float64(sc)*1.0, math.Abs(float64(want)))
+					if denom > 1e-6 {
+						rel := math.Abs(float64(got-want)) / denom
+						if rel > maxRel {
+							maxRel = rel
+						}
+					}
+				}
+				for r := K; r < KPad; r++ {
+					wIdx := (b*KPad+r)*(NPad/4) + n/4
+					qByte := byte((gotU32[wIdx] >> uint((n%4)*8)) & 0xFF)
+					if qByte != 0 {
+						t.Fatalf("expected zero pad at b=%d r=%d n=%d got=%d", b, r, n, qByte)
+					}
+				}
+			}
+		}
+		t.Logf("cast_f16_mul_col_b2 max_rel=%.4f", maxRel)
+		if maxRel > 0.07 {
+			t.Fatalf("max_rel=%.4f > 0.07", maxRel)
+		}
+	})
+
+	// 4. Test FP8 OutF16Epi + SplitK (with B=2 encoded in SplitK high 16 bits).
+	t.Run("gemm_splitk_b2_and_f16epi", func(t *testing.T) {
+		const B, M, N, K, SK = 2, 64, 80, 128, 2
+		const kPad, nPad = 128, 80
+		aFP8 := make([]uint8, M*kPad)
+		bFP8 := make([]uint8, B*kPad*nPad)
+		scA := make([]float32, M)
+		scB := make([]float32, B*N)
+		bias := make([]float32, M)
+		resF32 := make([]float32, B*M*N)
+		resU32 := make([]uint32, B*M*(nPad/2))
+		for i := range scA {
+			scA[i] = float32(0.01 + rng.Float64()*0.05)
+			bias[i] = float32(rng.NormFloat64() * 0.1)
+		}
+		for i := range scB {
+			scB[i] = float32(0.01 + rng.Float64()*0.05)
+		}
+		for m := 0; m < M; m++ {
+			for k := 0; k < K; k++ {
+				aFP8[m*kPad+k] = refF32ToFP8(float32(rng.NormFloat64() * 3.0))
+			}
+		}
+		for b := 0; b < B; b++ {
+			for k := 0; k < K; k++ {
+				for n := 0; n < N; n++ {
+					bFP8[(b*kPad+k)*nPad+n] = refF32ToFP8(float32(rng.NormFloat64() * 3.0))
+				}
+			}
+			for m := 0; m < M; m++ {
+				for n := 0; n < N; n += 2 {
+					r0 := float32(rng.NormFloat64() * 0.2)
+					r1 := float32(rng.NormFloat64() * 0.2)
+					h0, h1 := refF32ToF16(r0), refF32ToF16(r1)
+					resF32[(b*M+m)*N+n] = refF16ToF32(h0)
+					resF32[(b*M+m)*N+n+1] = refF16ToF32(h1)
+					resU32[(b*M+m)*(nPad/2)+n/2] = uint32(h0) | uint32(h1)<<16
+				}
+			}
+		}
+		packBytes := func(bs []uint8) []uint32 {
+			out := make([]uint32, len(bs)/4)
+			for i := range out {
+				out[i] = uint32(bs[i*4]) | uint32(bs[i*4+1])<<8 | uint32(bs[i*4+2])<<16 | uint32(bs[i*4+3])<<24
+			}
+			return out
+		}
+		aBuf, _ := allocHostU32(t, ctx, packBytes(aFP8))
+		defer ctx.DestroyBuffer(aBuf)
+		bBuf, _ := allocHostU32(t, ctx, packBytes(bFP8))
+		defer ctx.DestroyBuffer(bBuf)
+		biBuf, _ := allocHostF32(t, ctx, bias)
+		defer ctx.DestroyBuffer(biBuf)
+		resBuf, _ := allocHostU32(t, ctx, resU32)
+		defer ctx.DestroyBuffer(resBuf)
+		scABuf, _ := allocHostF32(t, ctx, scA)
+		defer ctx.DestroyBuffer(scABuf)
+		scBBuf, _ := allocHostF32(t, ctx, scB)
+		defer ctx.DestroyBuffer(scBBuf)
+
+		// OutF16Epi check (B=2, StrideA=0 shared weight, StrideB=kPad*nPad bytes)
+		c16Buf, c16Got := allocHostU32(t, ctx, make([]uint32, B*M*(nPad/2)))
+		defer ctx.DestroyBuffer(c16Buf)
+		pc16 := CoopGEMMFP8PC{
+			AddrA: aBuf.BDA, AddrB: bBuf.BDA, AddrBias: biBuf.BDA, AddrC: c16Buf.BDA,
+			M: M, N: N, KPad: kPad, NPad: nPad,
+			StrideA: 0, StrideB: kPad * nPad, StrideC: M * nPad,
+			BiasMode: 1, ActMode: ActSiLU, AddrRes: resBuf.BDA,
+			AddrScaleA: scABuf.BDA, AddrScaleB: scBBuf.BDA, ScaleScalar: 1.0,
+		}
+		runKernelTestSubgroup(t, ctx, BuildCoopGEMMFP8xFP8_64x64_OutF16Epi(), unsafe.Pointer(&pc16), uint32(unsafe.Sizeof(pc16)),
+			32, (N+63)/64, (M+63)/64, B)
+
+		// SplitK check (B=2, SplitK=(B<<16)|SK)
+		partBuf, partGot := allocHostF32(t, ctx, make([]float32, B*SK*M*N))
+		defer ctx.DestroyBuffer(partBuf)
+		pcSK := CoopGEMMFP8PC{
+			AddrA: aBuf.BDA, AddrB: bBuf.BDA, AddrBias: biBuf.BDA, AddrC: partBuf.BDA,
+			M: M, N: N, KPad: kPad, NPad: nPad,
+			StrideA: 0, StrideB: kPad * nPad, StrideC: SK * M * N,
+			SplitK: (B << 16) | SK,
+			AddrScaleA: scABuf.BDA, AddrScaleB: scBBuf.BDA, ScaleScalar: 1.0,
+		}
+		runKernelTestSubgroup(t, ctx, BuildCoopGEMMFP8xFP8SplitK_64x64(), unsafe.Pointer(&pcSK), uint32(unsafe.Sizeof(pcSK)),
+			32, (N+63)/64, (M+63)/64, SK*B)
+
+		maxDiff16, maxDiffSK := 0.0, 0.0
+		for b := 0; b < B; b++ {
+			for m := 0; m < M; m++ {
+				for n := 0; n < N; n++ {
+					sum := 0.0
+					for k := 0; k < K; k++ {
+						sum += float64(refFP8ToF32(aFP8[m*kPad+k])) * float64(refFP8ToF32(bFP8[(b*kPad+k)*nPad+n]))
+					}
+					scaled := sum * float64(scA[m]) * float64(scB[b*N+n])
+					skSum := float64(partGot[(b*SK)*M*N+m*N+n]) + float64(partGot[(b*SK+1)*M*N+m*N+n])
+					if d := math.Abs(skSum - scaled); d > maxDiffSK {
+						maxDiffSK = d
+					}
+					want16 := float64(refF16ToF32(refF32ToF16(float32(refAct(scaled+float64(bias[m]), ActSiLU) + float64(resF32[(b*M+m)*N+n])))))
+					w := c16Got[(b*M+m)*(nPad/2)+n/2]
+					got16 := float64(refF16ToF32(uint16((w >> uint((n%2)*16)) & 0xFFFF)))
+					if d := math.Abs(got16 - want16); d > maxDiff16 {
+						maxDiff16 = d
+					}
+				}
+			}
+		}
+		t.Logf("gemm_f16epi max_diff=%.6g | gemm_sk_b2 max_diff=%.6g", maxDiff16, maxDiffSK)
+		if maxDiffSK > 1e-4 || maxDiff16 > 2e-3 {
+			t.Fatalf("mismatch: sk=%g f16epi=%g", maxDiffSK, maxDiff16)
+		}
+	})
 }

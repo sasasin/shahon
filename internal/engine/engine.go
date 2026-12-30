@@ -288,9 +288,15 @@ type Pipelines struct {
 	gemmCoopF16_64x128_F16Epi *vk.ComputePipeline
 	gemmCoopF16SplitK_64  *vk.ComputePipeline
 	castF32ToFP8Row       *vk.ComputePipeline
+	castF16MulToFP8Col    *vk.ComputePipeline
+	castF32MulToFP8Col    *vk.ComputePipeline
 	gemmCoopFP8_64        *vk.ComputePipeline
 	gemmCoopFP8_128x64    *vk.ComputePipeline
 	gemmCoopFP8_64x128    *vk.ComputePipeline
+	gemmCoopFP8_64_F16Epi *vk.ComputePipeline
+	gemmCoopFP8_128x64_F16Epi *vk.ComputePipeline
+	gemmCoopFP8_64x128_F16Epi *vk.ComputePipeline
+	gemmCoopFP8SplitK_64  *vk.ComputePipeline
 	winogradInF2x2        *vk.ComputePipeline
 	winogradInF2x2In16    *vk.ComputePipeline
 	winogradOutF2x2       *vk.ComputePipeline
@@ -601,9 +607,15 @@ func NewPipelines(ctx *vk.Context) (*Pipelines, error) {
 			name string
 		}{
 			{&p.castF32ToFP8Row, spirv.BuildCastF32ToFP8PerRow(), uint32(unsafe.Sizeof(spirv.CastFP8RowPC{})), 32, "cast_f32_to_fp8_row"},
+			{&p.castF16MulToFP8Col, spirv.BuildCastF16MulToFP8PerCol(), uint32(unsafe.Sizeof(spirv.CastFP8ColPC{})), 32, "cast_f16_mul_to_fp8_col"},
+			{&p.castF32MulToFP8Col, spirv.BuildCastF32MulToFP8PerCol(), uint32(unsafe.Sizeof(spirv.CastFP8ColPC{})), 32, "cast_f32_mul_to_fp8_col"},
 			{&p.gemmCoopFP8_64, spirv.BuildCoopGEMMFP8xFP8_64x64(), uint32(unsafe.Sizeof(spirv.CoopGEMMFP8PC{})), 32, "gemm_coop_fp8_64"},
 			{&p.gemmCoopFP8_128x64, spirv.BuildCoopGEMMFP8xFP8_128x64(), uint32(unsafe.Sizeof(spirv.CoopGEMMFP8PC{})), 32, "gemm_coop_fp8_128x64"},
 			{&p.gemmCoopFP8_64x128, spirv.BuildCoopGEMMFP8xFP8_64x128(), uint32(unsafe.Sizeof(spirv.CoopGEMMFP8PC{})), 32, "gemm_coop_fp8_64x128"},
+			{&p.gemmCoopFP8_64_F16Epi, spirv.BuildCoopGEMMFP8xFP8_64x64_OutF16Epi(), uint32(unsafe.Sizeof(spirv.CoopGEMMFP8PC{})), 32, "gemm_coop_fp8_64_f16_epi"},
+			{&p.gemmCoopFP8_128x64_F16Epi, spirv.BuildCoopGEMMFP8xFP8_128x64_OutF16Epi(), uint32(unsafe.Sizeof(spirv.CoopGEMMFP8PC{})), 32, "gemm_coop_fp8_128x64_f16_epi"},
+			{&p.gemmCoopFP8_64x128_F16Epi, spirv.BuildCoopGEMMFP8xFP8_64x128_OutF16Epi(), uint32(unsafe.Sizeof(spirv.CoopGEMMFP8PC{})), 32, "gemm_coop_fp8_64x128_f16_epi"},
+			{&p.gemmCoopFP8SplitK_64, spirv.BuildCoopGEMMFP8xFP8SplitK_64x64(), uint32(unsafe.Sizeof(spirv.CoopGEMMFP8PC{})), 32, "gemm_coop_fp8_sk_64"},
 		}
 		for _, cs := range fp8Specs {
 			cp, err := ctx.CreateComputePipeline(cs.spv, cs.size, cs.sg)
@@ -631,7 +643,10 @@ func (p *Pipelines) Close() {
 		p.gemm, p.gemmCoopF16_64, p.gemmCoopF16_128, p.gemmCoopF16_128x64, p.gemmCoopF16_64x128,
 		p.gemmCoopF16_64_F16, p.gemmCoopF16_64x128_F16, p.gemmCoopF16_128_F16,
 		p.gemmCoopF16_64_F16Epi, p.gemmCoopF16_128_F16Epi, p.gemmCoopF16_128x64_F16Epi, p.gemmCoopF16_64x128_F16Epi,
-		p.gemmCoopF16SplitK_64, p.castF32ToFP8Row, p.gemmCoopFP8_64, p.gemmCoopFP8_128x64, p.gemmCoopFP8_64x128, p.winogradInF2x2, p.winogradInF2x2In16, p.winogradOutF2x2, p.winogradOutF2x2Out16,
+		p.gemmCoopF16SplitK_64, p.castF32ToFP8Row, p.castF16MulToFP8Col, p.castF32MulToFP8Col,
+		p.gemmCoopFP8_64, p.gemmCoopFP8_128x64, p.gemmCoopFP8_64x128,
+		p.gemmCoopFP8_64_F16Epi, p.gemmCoopFP8_128x64_F16Epi, p.gemmCoopFP8_64x128_F16Epi, p.gemmCoopFP8SplitK_64,
+		p.winogradInF2x2, p.winogradInF2x2In16, p.winogradOutF2x2, p.winogradOutF2x2Out16,
 		p.conv3x3F16_64, p.conv3x3F16_128, p.conv3x3F16_64x128, p.conv3x3F16_96x128,
 		p.conv3x3F16_64_Out16, p.conv3x3F16_64_F16, p.conv3x3F16_128_F16, p.conv3x3F16_64x128_F16, p.conv3x3F16_96x128_F16,
 		p.conv3x3F16SplitK_64, p.conv3x3F16SplitK_128, p.conv3x3F16SplitK_64x128,
@@ -693,6 +708,7 @@ type sessionPlan struct {
 	wtF16Locs     map[string]tensorLoc
 	wtFP8Locs     map[string]tensorLoc
 	wtFP8ScaleLoc map[string]tensorLoc
+	fusedInScale  map[string]string // convOutName -> scaleK tensor name (fused SE ChanMul)
 	bnScaleLoc    map[string]tensorLoc
 	bnBiasLoc     map[string]tensorLoc
 	tensorF16     map[string]bool
@@ -893,11 +909,60 @@ func LoadSessionWithBatchOnQueue(ctx *vk.Context, pipes *Pipelines, modelPath st
 
 	useCoopF16 := (precMode == PrecisionFP16Coop || precMode == PrecisionFP8Coop) && pipes.hasCoopF16
 	useFP8Tr := useFP8Transformer(ctx, precMode) && pipes.hasCoopFP8
+	fp8DetScope := ""
+	if pipes.hasCoopFP8 {
+		fp8DetScope = useFP8DetectorScope(ctx, precMode)
+	}
 	s.useFP8Tr = useFP8Tr
+	fusedInScale := make(map[string]string)
+	if fp8DetScope != "" && useCoopF16 {
+		// Dynamically fuse SE ChanMul(x, s) -> FP8-eligible Conv1x1 without modifying FP32 path.
+		uses := buildUseCounts(g)
+		byOut, consumers := buildNodeIndex(g)
+		removed := make([]bool, len(g.Nodes))
+		for i, n := range g.Nodes {
+			if n.OpType != "Conv" || len(n.Outputs) != 1 || len(n.Inputs) < 2 {
+				continue
+			}
+			xVI := si.Values[n.Inputs[0]]
+			wVI := si.Values[n.Inputs[1]]
+			outVI := si.Values[n.Outputs[0]]
+			if n.AttrInt("group", 1) != 1 || wVI.Shape[2] != 1 || wVI.Shape[3] != 1 {
+				continue
+			}
+			M := int(wVI.Shape[0])
+			K := int(xVI.Shape[1])
+			N := int(outVI.Shape[2] * outVI.Shape[3])
+			if !fp8DetConvEligible(fp8DetScope, M, N, K) {
+				continue
+			}
+			mulIdx, ok := byOut[n.Inputs[0]]
+			if !ok || uses[n.Inputs[0]] != 1 {
+				continue
+			}
+			mn := g.Nodes[mulIdx]
+			if mn.OpType != "Mul" || len(mn.Inputs) != 2 {
+				continue
+			}
+			if _, _, swap, isCM := isChanMulShape(si.Values[mn.Inputs[0]].Shape, si.Values[mn.Inputs[1]].Shape); isCM {
+				_ = consumers
+				_ = i
+				xName, sName := mn.Inputs[0], mn.Inputs[1]
+				if swap {
+					xName, sName = mn.Inputs[1], mn.Inputs[0]
+				}
+				n.Inputs[0] = xName
+				fusedInScale[n.Outputs[0]] = sName
+				removed[mulIdx] = true
+			}
+		}
+		compactNodes(g, removed)
+	}
 	// Identify constant weights consumed exclusively by FP16/FP8 CoopMat paths so we skip duplicate FP32 uploads.
 	type f16Spec struct {
 		isConv3x3                    bool
 		isWinograd                   bool
+		fp8PerRow                    bool
 		rows, cols, rowsPad, colsPad int
 		cout, cin, cinPad            int
 	}
@@ -920,8 +985,16 @@ func LoadSessionWithBatchOnQueue(ctx *vk.Context, pipes *Pipelines, modelPath st
 				if len(n.Inputs) >= 4 && n.Inputs[3] != "" {
 					usedFP32[n.Inputs[3]] = true
 				}
+				if skName, ok := fusedInScale[n.Outputs[0]]; ok {
+					usedFP32[skName] = true
+				}
 				M := int(wVI.Shape[0])
 				K := int(xVI.Shape[1])
+				if fp8DetConvEligible(fp8DetScope, M, oHW, K) {
+					kPad8 := alignUpInt(K, 64)
+					fp8Specs[n.Inputs[1]] = f16Spec{fp8PerRow: true, rows: M, cols: K, rowsPad: M, colsPad: kPad8}
+					continue
+				}
 				kPad := alignUpInt(K, 32)
 				f16Specs[n.Inputs[1]] = f16Spec{rows: M, cols: K, rowsPad: M, colsPad: kPad}
 				continue
@@ -995,7 +1068,13 @@ func LoadSessionWithBatchOnQueue(ctx *vk.Context, pipes *Pipelines, modelPath st
 				return nil, err
 			}
 			if wantF8 {
-				raw8, scales := packMatrixFP8PerCol(fs, spec8.rows, spec8.cols, spec8.rowsPad, spec8.colsPad)
+				var raw8 []byte
+				var scales []float32
+				if spec8.fp8PerRow {
+					raw8, scales = packMatrixFP8PerRow(fs, spec8.rows, spec8.cols, spec8.rowsPad, spec8.colsPad)
+				} else {
+					raw8, scales = packMatrixFP8PerCol(fs, spec8.rows, spec8.cols, spec8.rowsPad, spec8.colsPad)
+				}
 				off8 := alignUp(uint64(len(wtData)), alignBytes)
 				if off8 > uint64(len(wtData)) {
 					wtData = append(wtData, make([]byte, int(off8)-len(wtData))...)
@@ -1237,15 +1316,31 @@ func LoadSessionWithBatchOnQueue(ctx *vk.Context, pipes *Pipelines, modelPath st
 				if kH == 1 && kW == 1 {
 					if useCoopF16 && oHW > 1 {
 						cout := int(wVI.Shape[0])
-						kPad := alignUpInt(cin, 32)
-						nPad := alignUpInt(oHW, 8)
-						sc := alignUp(uint64(bSize*kPad*nPad*2), alignBytes)
-						sk := chooseConv1x1SplitK(uint32(cout), uint32(oHW), uint32(kPad))
-						if sk > 1 {
-							sc += alignUp(uint64(bSize)*uint64(sk)*uint64(cout)*uint64(oHW)*4, alignBytes)
+						if skName, ok := fusedInScale[outName]; ok {
+							touchUse(skName, stepIdx)
 						}
-						if sc > maxScratch {
-							maxScratch = sc
+						if _, ok8 := wtFP8Locs[n.Inputs[1]]; ok8 {
+							kPad8 := alignUpInt(cin, 64)
+							nPad16 := alignUpInt(oHW, 16)
+							sc := alignUp(uint64(bSize*kPad8*nPad16), alignBytes) + alignUp(uint64(bSize*oHW*4), alignBytes)
+							sk := chooseConv1x1SplitK(uint32(cout), uint32(oHW), uint32(kPad8))
+							if sk > 1 {
+								sc += alignUp(uint64(bSize)*uint64(sk)*uint64(cout)*uint64(oHW)*4, alignBytes)
+							}
+							if sc > maxScratch {
+								maxScratch = sc
+							}
+						} else {
+							kPad := alignUpInt(cin, 32)
+							nPad := alignUpInt(oHW, 8)
+							sc := alignUp(uint64(bSize*kPad*nPad*2), alignBytes)
+							sk := chooseConv1x1SplitK(uint32(cout), uint32(oHW), uint32(kPad))
+							if sk > 1 {
+								sc += alignUp(uint64(bSize)*uint64(sk)*uint64(cout)*uint64(oHW)*4, alignBytes)
+							}
+							if sc > maxScratch {
+								maxScratch = sc
+							}
 						}
 					}
 				} else if kH == 3 && kW == 3 {
@@ -1440,6 +1535,7 @@ func LoadSessionWithBatchOnQueue(ctx *vk.Context, pipes *Pipelines, modelPath st
 		wtF16Locs:     wtF16Locs,
 		wtFP8Locs:     wtFP8Locs,
 		wtFP8ScaleLoc: wtFP8ScaleLoc,
+		fusedInScale:  fusedInScale,
 		bnScaleLoc:    bnScaleLoc,
 		bnBiasLoc:     bnBiasLoc,
 		tensorF16:     tensorF16,
@@ -2224,6 +2320,132 @@ func (s *Session) recordNodes(
 							}
 						} else {
 							ctx.CmdBindDispatch(cb, p.gemv, unsafe.Pointer(&gpc), uint32(unsafe.Sizeof(gpc)), M, 1, 1)
+						}
+					}
+				} else if w8, ok8 := s.plan.wtFP8Locs[n.Inputs[1]]; ok8 && useCoop && p.hasCoopFP8 {
+					kPad8 := uint32(alignUpInt(int(K), 64))
+					nPad16 := uint32(alignUpInt(int(N), 16))
+					castSz := alignUp(uint64(B)*uint64(kPad8)*uint64(nPad16), alignBytes)
+					scaleSz := alignUp(uint64(B)*uint64(N)*4, alignBytes)
+					bAddr := s.scratchBuf.BDA
+					scaleBAddr := s.scratchBuf.BDA + castSz
+					scrBR := rangeFor(s.scratchBuf, 0, uint64(B)*uint64(kPad8)*uint64(nPad16), false)
+					scrScR := rangeFor(s.scratchBuf, castSz, uint64(B)*uint64(N)*4, false)
+
+					skName := s.plan.fusedInScale[outName]
+					var skAddr uint64
+					var skR memRange
+					if skName != "" {
+						skAddr = locOf(skName).bda
+						skR = tRange(skName)
+					}
+					if skName != "" || !(castCache.valid && castCache.isFP8 && castCache.srcName == n.Inputs[0] &&
+						castCache.rows == K && castCache.cols == N &&
+						castCache.rowsPad == kPad8 && castCache.colsPad == nPad16 && castCache.batch == B) {
+						if prof != nil {
+							prof.SetDetail(fmt.Sprintf("cast_fp8_c1x1[K=%d,N=%d]", K, N), 0, uint64(B)*(uint64(K*N)*inElemB+uint64(kPad8*nPad16)))
+						}
+						cpc := spirv.CastFP8ColPC{
+							AddrSrc: xL.bda, AddrDst: bAddr, AddrScale: scaleBAddr, AddrScaleK: skAddr,
+							Rows: K, Cols: N, RowsPad: kPad8, ColsPad: nPad16,
+						}
+						reads := []memRange{xR}
+						if skName != "" {
+							reads = append(reads, skR)
+						}
+						beforeDispatch(reads, []memRange{scrBR, scrScR})
+						if inF16 {
+							ctx.CmdBindDispatch(cb, p.castF16MulToFP8Col, unsafe.Pointer(&cpc), uint32(unsafe.Sizeof(cpc)), (N+15)/16, B, 1)
+						} else {
+							ctx.CmdBindDispatch(cb, p.castF32MulToFP8Col, unsafe.Pointer(&cpc), uint32(unsafe.Sizeof(cpc)), (N+15)/16, B, 1)
+						}
+						if skName == "" {
+							castCache = castCacheEntry{
+								valid: true, isFP8: true, srcName: n.Inputs[0], srcRange: xR,
+								rows: K, cols: N, rowsPad: kPad8, colsPad: nPad16, batch: B,
+								scrRange: scrBR, scrScaleR: scrScR, scaleAddr: scaleBAddr,
+							}
+						}
+					}
+
+					scA := s.plan.wtFP8ScaleLoc[n.Inputs[1]]
+					strideB8 := uint32(0)
+					if B > 1 {
+						strideB8 = kPad8 * nPad16
+					}
+					sk := uint32(1)
+					if hasBias <= 1 {
+						sk = chooseConv1x1SplitK(M, N, kPad8)
+					}
+					if sk > 1 {
+						partOff := castSz + scaleSz
+						partStride := sk * M * N
+						partBytes := uint64(B) * uint64(partStride) * 4
+						partAddr := s.scratchBuf.BDA + partOff
+						partR := rangeFor(s.scratchBuf, partOff, partBytes, false)
+						if prof != nil {
+							flops := uint64(B) * 2 * uint64(M) * uint64(N) * uint64(K)
+							bytes := uint64(M)*uint64(kPad8) + uint64(B)*uint64(kPad8)*uint64(nPad16) + partBytes
+							prof.SetDetail(fmt.Sprintf("conv1x1_fp8_sk%d[M=%d,N=%d,K=%d]", sk, M, N, K), flops, bytes)
+						}
+						pcSplitK := sk
+						pcStrideC := M * N
+						if B > 1 {
+							pcSplitK = (B << 16) | sk
+							pcStrideC = partStride
+						}
+						gpc := spirv.CoopGEMMFP8PC{
+							AddrA: s.weightBuf.BDA + w8.offset, AddrB: bAddr,
+							AddrBias: biasBDA, AddrC: partAddr,
+							M: M, N: N, KPad: kPad8, NPad: nPad16,
+							StrideA: 0, StrideB: strideB8, StrideC: pcStrideC,
+							BiasMode: hasBias, ActMode: actMode, SplitK: pcSplitK,
+							AddrScaleA: s.weightBuf.BDA + scA.offset, AddrScaleB: scaleBAddr, ScaleScalar: 1.0,
+						}
+						beforeDispatch([]memRange{scrBR, scrScR}, []memRange{partR})
+						ctx.CmdBindDispatch(cb, p.gemmCoopFP8SplitK_64, unsafe.Pointer(&gpc), uint32(unsafe.Sizeof(gpc)), (N+63)/64, (M+63)/64, sk*B)
+						for bi := uint64(0); bi < uint64(B); bi++ {
+							yOffI := bi * yBatchBytes
+							yAddrI := outL.bda + yOffI
+							yRI := rangeFor(outL.buf, outL.offset+yOffI, uint64(M*N)*outElemB, false)
+							partRI := rangeFor(s.scratchBuf, partOff+bi*uint64(partStride)*4, uint64(partStride)*4, false)
+							resAddrI := uint64(0)
+							var resRI memRange
+							if resBDA != 0 {
+								resOffI := bi * resBatchBytes
+								resAddrI = resBDA + resOffI
+								resRI = rangeFor(locOf(n.Inputs[3]).buf, locOf(n.Inputs[3]).offset+resOffI, uint64(M*N)*outElemB, false)
+							}
+							emitReduceSplitK(partAddr+bi*uint64(partStride)*4, biasBDA, yAddrI, resAddrI, M, N, sk, hasBias, actMode, outF16, []memRange{partRI, biasR, resRI}, []memRange{yRI})
+						}
+					} else {
+						strideC := uint32(yBatchBytes / outElemB)
+						if prof != nil {
+							flops := uint64(B) * 2 * uint64(M) * uint64(N) * uint64(K)
+							bytes := uint64(M)*uint64(kPad8) + uint64(B)*(uint64(kPad8)*uint64(nPad16)+outElemB*uint64(M)*uint64(N)+resReadBytes(uint64(M)*uint64(N)))
+							prof.SetDetail(fmt.Sprintf("conv1x1_fp8[M=%d,N=%d,K=%d]", M, N, K), flops, bytes)
+						}
+						pc := spirv.CoopGEMMFP8PC{
+							AddrA: s.weightBuf.BDA + w8.offset, AddrB: bAddr,
+							AddrBias: biasBDA, AddrC: outL.bda,
+							M: M, N: N, KPad: kPad8, NPad: nPad16,
+							StrideA: 0, StrideB: strideB8, StrideC: strideC,
+							BiasMode: hasBias, ActMode: actMode, AddrRes: resBDA,
+							AddrScaleA: s.weightBuf.BDA + scA.offset, AddrScaleB: scaleBAddr, ScaleScalar: 1.0,
+						}
+						pipe64, pipe128x64, pipe64x128 := p.gemmCoopFP8_64, p.gemmCoopFP8_128x64, p.gemmCoopFP8_64x128
+						if outF16 {
+							pipe64, pipe128x64, pipe64x128 = p.gemmCoopFP8_64_F16Epi, p.gemmCoopFP8_128x64_F16Epi, p.gemmCoopFP8_64x128_F16Epi
+						}
+						beforeDispatch([]memRange{scrBR, scrScR, biasR, resR}, []memRange{outR})
+						if M >= 128 && N >= 64 && N%128 != 0 && N%64 == 0 && ((N+63)/64)*((M+127)/128)*B >= 64 {
+							ctx.CmdBindDispatch(cb, pipe128x64, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), (N+63)/64, (M+127)/128, B)
+						} else if M >= 64 && N >= 128 && ((N+127)/128)*((M+63)/64)*B >= 64 {
+							ctx.CmdBindDispatch(cb, pipe64x128, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), (N+127)/128, (M+63)/64, B)
+						} else if M >= 128 && N >= 64 && ((N+63)/64)*((M+127)/128)*B >= 64 {
+							ctx.CmdBindDispatch(cb, pipe128x64, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), (N+63)/64, (M+127)/128, B)
+						} else {
+							ctx.CmdBindDispatch(cb, pipe64, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), (N+63)/64, (M+63)/64, B)
 						}
 					}
 				} else if useCoop {

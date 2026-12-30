@@ -53,6 +53,38 @@ func useFP8Transformer(ctx *vk.Context, precMode string) bool {
 	return false
 }
 
+// useFP8DetectorScope returns the FP8_E4M3 Conv1x1 scope for TextDetector ("", "24", or "48").
+func useFP8DetectorScope(ctx *vk.Context, precMode string) string {
+	if precMode == PrecisionFP32 || !SupportsCoopFP8E4M3(ctx) {
+		return ""
+	}
+	raw := strings.ToLower(strings.TrimSpace(os.Getenv("FTCN_OCR_FP8_DET")))
+	switch raw {
+	case "", "0", "false", "off":
+		return ""
+	case "24":
+		return "24"
+	case "48", "1", "true", "on", "all":
+		return "48"
+	default:
+		return ""
+	}
+}
+
+func fp8DetConvEligible(scope string, M, N, K int) bool {
+	if scope == "" || K < 256 {
+		return false
+	}
+	switch scope {
+	case "24":
+		return N == 576 && M >= 256
+	case "48":
+		return N <= 2304 && M >= 192
+	default:
+		return false
+	}
+}
+
 // SupportsCoopF16 reports whether the device supports 16x16x16 F16 x F16 -> F32 Subgroup CoopMat.
 func SupportsCoopF16(ctx *vk.Context) bool {
 	if ctx == nil || !ctx.Info.HasCoopMatrix {
