@@ -86,35 +86,20 @@ func (p *Pipeline) ProcessBatch(imgPaths []string, params config.ParamConfig, ru
 	if numDet > total {
 		numDet = total
 	}
-	// If we have >=4 queues and default 3 det queues, keep Q3 strictly for Transformer.
-	detSessions := make([]*engine.Session, numDet)
-	detSessions[0] = p.det
-	for s := 1; s < numDet; s++ {
-		qIdx := uint32(s % nq)
-		cl, err := p.det.Clone(qIdx)
-		if err != nil {
-			for k := 1; k < s; k++ {
-				detSessions[k].Close()
+	detSessions, err := p.ensureDetSessions(numDet, nq)
+	if err != nil {
+		// Graceful fallback to sequential if clone fails (e.g. VRAM pressure).
+		for i, imgPath := range imgPaths {
+			res, tm, e := p.ProcessImage(imgPath, params, rubyCfg, opts.Verbose)
+			results[i] = res
+			timings[i] = tm
+			errs[i] = e
+			if opts.OnPageDone != nil {
+				opts.OnPageDone(i, imgPath, res, tm, e)
 			}
-			// Graceful fallback to sequential if clone fails (e.g. VRAM pressure).
-			for i, imgPath := range imgPaths {
-				res, tm, e := p.ProcessImage(imgPath, params, rubyCfg, opts.Verbose)
-				results[i] = res
-				timings[i] = tm
-				errs[i] = e
-				if opts.OnPageDone != nil {
-					opts.OnPageDone(i, imgPath, res, tm, e)
-				}
-			}
-			return results, timings, errs
 		}
-		detSessions[s] = cl
+		return results, timings, errs
 	}
-	defer func() {
-		for s := 1; s < numDet; s++ {
-			detSessions[s].Close()
-		}
-	}()
 
 	cpuWorkers := opts.Workers
 	if cpuWorkers <= 0 {
@@ -250,11 +235,13 @@ func (p *Pipeline) ProcessBatch(imgPaths []string, params config.ParamConfig, ru
 		var encQueue []*globalChunk
 		var decQueue []*globalChunk
 		trClosed := false
+		trHeldPages := 0
 
 		enqueuePage := func(ps *pageState) {
 			n := len(ps.chunks)
 			ps.trStart = time.Now()
 			ps.remChunks.Store(int32(n))
+			trHeldPages++
 			for c := 0; c < n; c++ {
 				encQueue = append(encQueue, &globalChunk{
 					page:     ps,
@@ -296,8 +283,23 @@ func (p *Pipeline) ProcessBatch(imgPaths []string, params config.ParamConfig, ru
 				drainNonBlock()
 			}
 
-			// Encode whenever we have a full encoder batch, or decoder needs work, or draining tail.
-			for len(encQueue) >= encB || (len(encQueue) > 0 && (len(decQueue) < decB || trClosed)) {
+			// Full-batch packing: wait for more pages when both queues are under-filled and
+			// pageSem still has headroom (deadlock-free even when all remaining pages are empty).
+			canWait := !trClosed && trHeldPages < maxInFlightPages-1
+			if canWait && len(encQueue) < encB && len(decQueue) < decB {
+				ps, ok := <-trInCh
+				if !ok {
+					trClosed = true
+				} else {
+					enqueuePage(ps)
+					drainNonBlock()
+					continue
+				}
+			}
+
+			// Encode full batches whenever ready, or flush partial batch when draining / full.
+			flushPartial := trClosed || trHeldPages >= maxInFlightPages-1
+			for len(encQueue) >= encB || (len(encQueue) > 0 && flushPartial && len(decQueue) < decB) {
 				n := min(encB, len(encQueue))
 				for s := 0; s < n; s++ {
 					copy(encInBatch[s*encInElems:(s+1)*encInElems], encQueue[s].encIn)
@@ -327,6 +329,7 @@ func (p *Pipeline) ProcessBatch(imgPaths []string, params config.ParamConfig, ru
 						ps := encQueue[s].page
 						if !failed[ps] {
 							failed[ps] = true
+							trHeldPages--
 							finishPage(ps, nil, err)
 						}
 					}
@@ -344,9 +347,13 @@ func (p *Pipeline) ProcessBatch(imgPaths []string, params config.ParamConfig, ru
 				}
 				encQueue = encQueue[n:]
 				drainNonBlock()
+				flushPartial = trClosed || trHeldPages >= maxInFlightPages-1
 			}
 
 			if len(decQueue) == 0 {
+				continue
+			}
+			if !trClosed && trHeldPages < maxInFlightPages-1 && len(decQueue) < decB {
 				continue
 			}
 
@@ -377,41 +384,43 @@ func (p *Pipeline) ProcessBatch(imgPaths []string, params config.ParamConfig, ru
 				p.stageProf.Transformer.DecoderMS += decMS
 				profMu.Unlock()
 			}
-			if err != nil {
-				failed := make(map[*pageState]bool)
-				for s := 0; s < n; s++ {
-					ps := decQueue[s].page
-					if !failed[ps] {
-						failed[ps] = true
-						finishPage(ps, nil, err)
+				if err != nil {
+					failed := make(map[*pageState]bool)
+					for s := 0; s < n; s++ {
+						ps := decQueue[s].page
+						if !failed[ps] {
+							failed[ps] = true
+							trHeldPages--
+							finishPage(ps, nil, err)
+						}
 					}
+					rem := copy(decQueue, decQueue[n:])
+					decQueue = decQueue[:rem]
+					continue
 				}
-				rem := copy(decQueue, decQueue[n:])
-				decQueue = decQueue[:rem]
-				continue
-			}
 
-			tSM := time.Now()
-			tk1 := decTopK["modulo_1091"]
-			tk2 := decTopK["modulo_1093"]
-			tk3 := decTopK["modulo_1097"]
-			earlyCnt := 0
-			for s := 0; s < n; s++ {
-				gc := decQueue[s]
-				ret, early := updateChunkFromTopK(&gc.page.chunks[gc.localIdx], tk1, tk2, tk3, s, chosen, &candsBuf)
-				retired[s] = ret
-				if early {
-					earlyCnt++
-				}
-				if ret {
-					gc.encOut = nil
-					gc.keyMask = nil
-					if gc.page.remChunks.Add(-1) == 0 {
-						gc.page.trEnd = time.Now()
-						reconCh <- gc.page
+				tSM := time.Now()
+				tk1 := decTopK["modulo_1091"]
+				tk2 := decTopK["modulo_1093"]
+				tk3 := decTopK["modulo_1097"]
+				earlyCnt := 0
+				for s := 0; s < n; s++ {
+					gc := decQueue[s]
+					ret, early := updateChunkFromTopK(&gc.page.chunks[gc.localIdx], tk1, tk2, tk3, s, chosen, &candsBuf)
+					retired[s] = ret
+					if early {
+						earlyCnt++
+					}
+					if ret {
+						gc.encOut = nil
+						gc.keyMask = nil
+						if gc.page.remChunks.Add(-1) == 0 {
+							trHeldPages--
+							gc.page.trEnd = time.Now()
+							reconCh <- gc.page
+						}
 					}
 				}
-			}
 			smMS := float64(time.Since(tSM).Nanoseconds()) / 1e6
 			if p.stageProf != nil {
 				profMu.Lock()

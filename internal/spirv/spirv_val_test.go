@@ -98,6 +98,7 @@ func TestAllKernelsPassSpirvVal(t *testing.T) {
 		{"coop_gemm_fp8_sk_64", BuildCoopGEMMFP8xFP8SplitK_64x64},
 		{"fast_copy_v4", BuildFastCopyVec4},
 		{"contig_add_v4", func() []uint32 { return BuildContiguousBinOpVec4("add") }},
+		{"add_bcast_inner_v4", BuildBroadcastInnerAddVec4},
 		{"contig_mul_v4", func() []uint32 { return BuildContiguousBinOpVec4("mul") }},
 		{"channel_mul_v4", BuildChannelMulVec4},
 		{"channel_affine_v4", BuildChannelAffineVec4},

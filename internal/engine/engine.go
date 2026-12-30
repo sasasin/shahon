@@ -320,6 +320,7 @@ type Pipelines struct {
 	mulFast                      *vk.ComputePipeline
 	divFast                      *vk.ComputePipeline
 	addFastV4                    *vk.ComputePipeline
+	addBcastInnerV4              *vk.ComputePipeline
 	mulFastV4                    *vk.ComputePipeline
 	chanMul                      *vk.ComputePipeline
 	chanMulV4                    *vk.ComputePipeline
@@ -455,6 +456,7 @@ func NewPipelines(ctx *vk.Context) (*Pipelines, error) {
 		{&p.mulFast, spirv.BuildContiguousBinOp("mul"), uint32(unsafe.Sizeof(spirv.ContigBinPC{})), "mul_fast"},
 		{&p.divFast, spirv.BuildContiguousBinOp("div"), uint32(unsafe.Sizeof(spirv.ContigBinPC{})), "div_fast"},
 		{&p.addFastV4, spirv.BuildContiguousBinOpVec4("add"), uint32(unsafe.Sizeof(spirv.ContigBinPC{})), "add_fast_v4"},
+		{&p.addBcastInnerV4, spirv.BuildBroadcastInnerAddVec4(), uint32(unsafe.Sizeof(spirv.BcastInnerAddV4PC{})), "add_bcast_inner_v4"},
 		{&p.mulFastV4, spirv.BuildContiguousBinOpVec4("mul"), uint32(unsafe.Sizeof(spirv.ContigBinPC{})), "mul_fast_v4"},
 		{&p.chanMul, spirv.BuildChannelMul(), uint32(unsafe.Sizeof(spirv.ChannelMulPC{})), "chan_mul"},
 		{&p.chanMulV4, spirv.BuildChannelMulVec4(), uint32(unsafe.Sizeof(spirv.ChannelMulPC{})), "chan_mul_v4"},
@@ -757,7 +759,7 @@ func (p *Pipelines) Close() {
 	}
 	for _, pipe := range []*vk.ComputePipeline{
 		p.add, p.sub, p.mul, p.div,
-		p.addFast, p.subFast, p.mulFast, p.divFast, p.addFastV4, p.mulFastV4, p.chanMul, p.chanMulV4, p.chanMulV4F16, p.fastCopy, p.fastCopyV4,
+		p.addFast, p.subFast, p.mulFast, p.divFast, p.addFastV4, p.addBcastInnerV4, p.mulFastV4, p.chanMul, p.chanMulV4, p.chanMulV4F16, p.fastCopy, p.fastCopyV4,
 		p.less, p.where, p.sigmoid, p.silu, p.gelu, p.exp, p.erf,
 		p.gemm, p.gemmCoopF16_64, p.gemmCoopF16_128, p.gemmCoopF16_128x64, p.gemmCoopF16_64x128,
 		p.gemmCoopF16_64_F16, p.gemmCoopF16_64x128_F16, p.gemmCoopF16_128_F16,
@@ -2311,6 +2313,73 @@ func (s *Session) recordNodes(
 				beforeDispatch(reads, writes)
 				ctx.CmdBindDispatch(cb, pipe, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), gx, 1, 1)
 				continue
+			}
+
+			if n.OpType == "Add" && outN%4 == 0 && outL.bda%16 == 0 && aL.bda%16 == 0 && bL.bda%16 == 0 {
+				isInnerBcast := func(fullSh, smallSh []int64) bool {
+					if len(smallSh) == 0 || len(smallSh) > len(fullSh) {
+						return false
+					}
+					off := len(fullSh) - len(smallSh)
+					for i, sd := range smallSh {
+						if i == 0 && sd == 1 {
+							continue
+						}
+						if sd != fullSh[off+i] {
+							return false
+						}
+					}
+					sm := numElems(smallSh)
+					return sm > 0 && sm%4 == 0 && int64(outN)%sm == 0
+				}
+				// Also handle leading 1s: e.g. [1, 100, 512] into [8, 100, 512] (or [1, 1, 512]).
+				isTrailingMatch := func(fullSh, smallSh []int64) (int64, bool) {
+					if !isInnerBcast(fullSh, smallSh) {
+						// Generalize leading ones.
+						if len(smallSh) == 0 || len(smallSh) > len(fullSh) {
+							return 0, false
+						}
+						off := len(fullSh) - len(smallSh)
+						leadOnes := true
+						for i, sd := range smallSh {
+							if leadOnes && sd == 1 {
+								continue
+							}
+							leadOnes = false
+							if sd != fullSh[off+i] {
+								return 0, false
+							}
+						}
+						sm := numElems(smallSh)
+						if sm > 0 && sm%4 == 0 && int64(outN)%sm == 0 && numElems(fullSh) == int64(outN) {
+							return sm, true
+						}
+						return 0, false
+					}
+					return numElems(smallSh), numElems(fullSh) == int64(outN)
+				}
+				var fullAddr, smallAddr uint64
+				var smallElems int64
+				var okBcast bool
+				if sm, ok := isTrailingMatch(aVI.Shape, bVI.Shape); ok {
+					fullAddr, smallAddr, smallElems, okBcast = aL.bda, bL.bda, sm, true
+				} else if sm, ok := isTrailingMatch(bVI.Shape, aVI.Shape); ok {
+					fullAddr, smallAddr, smallElems, okBcast = bL.bda, aL.bda, sm, true
+				}
+				if okBcast {
+					totalV4 := outN / 4
+					innerV4 := uint32(smallElems / 4)
+					bpc := spirv.BcastInnerAddV4PC{
+						AddrA: fullAddr, AddrB: smallAddr, AddrOut: outL.bda,
+						TotalV4: totalV4, InnerV4: innerV4,
+					}
+					if prof != nil {
+						prof.SetDetail(fmt.Sprintf("add_bcast_v4[N=%d,inner=%d]", outN, smallElems), 0, uint64(outN)*8+uint64(smallElems)*4)
+					}
+					beforeDispatch(reads, writes)
+					ctx.CmdBindDispatch(cb, p.addBcastInnerV4, unsafe.Pointer(&bpc), uint32(unsafe.Sizeof(bpc)), (totalV4+255)/256, 1, 1)
+					continue
+				}
 			}
 
 			d, sa := pad4DAndStrides(aVI.Shape, outVI.Shape)

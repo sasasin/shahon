@@ -85,6 +85,46 @@ func BuildContiguousBinOpVec4(op string) []uint32 {
 	return kb.EndMain()
 }
 
+// BcastInnerAddV4PC is the push-constant layout for BuildBroadcastInnerAddVec4 (32 bytes).
+// Computes out[i] = a[i] + b[i % InnerV4] over vec4<f32> elements.
+type BcastInnerAddV4PC struct {
+	AddrA   uint64
+	AddrB   uint64
+	AddrOut uint64
+	TotalV4 uint32
+	InnerV4 uint32
+}
+
+// BuildBroadcastInnerAddVec4 adds a contiguous inner-broadcast tensor (e.g. [1, S, D] pos_emb)
+// to [B, S, D] using 128-bit LoadVec4F32/StoreVec4F32 without subgroup ops (W/SM=32).
+// Dispatch: gx = (TotalV4 + 255)/256, gy = 1, gz = 1, local_size_x = 256.
+func BuildBroadcastInnerAddVec4() []uint32 {
+	types := []uint32{PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU32, PCTypeU32}
+	offsets := []uint32{0, 8, 16, 24, 28}
+	kb := NewKernelBuilder(256, types, offsets, false)
+	kb.BeginMain(256)
+
+	aV4 := kb.U64ToBuf(kb.PtrBufVec4F32, kb.LoadPC(0, kb.TU64))
+	bV4 := kb.U64ToBuf(kb.PtrBufVec4F32, kb.LoadPC(1, kb.TU64))
+	oV4 := kb.U64ToBuf(kb.PtrBufVec4F32, kb.LoadPC(2, kb.TU64))
+	totalV4 := kb.LoadPC(3, kb.TU32)
+	innerV4 := kb.LoadPC(4, kb.TU32)
+	gid := kb.GIdX()
+
+	kb.If(kb.ULt(gid, totalV4), func() {
+		va := kb.LoadVec4F32(aV4, gid)
+		vb := kb.LoadVec4F32(bV4, kb.UMod(gid, innerV4))
+		var r [4]uint32
+		for i := uint32(0); i < 4; i++ {
+			r[i] = kb.FAdd(kb.Extract(kb.TF32, va, i), kb.Extract(kb.TF32, vb, i))
+		}
+		out := kb.M.NewID()
+		kb.M.Op(OpCompositeConstruct, kb.TVec4F32, out, r[0], r[1], r[2], r[3])
+		kb.StoreVec4F32(oV4, gid, out)
+	})
+	return kb.EndMain()
+}
+
 // ChannelMulPC is the push-constant layout for BuildChannelMul (32 bytes).
 type ChannelMulPC struct {
 	AddrX     uint64

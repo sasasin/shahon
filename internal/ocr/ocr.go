@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/sasasin/ftcn-ocr/internal/config"
@@ -176,14 +177,38 @@ type Timing struct {
 
 // Pipeline holds the Vulkan context, compiled compute pipelines, and 3 loaded ONNX sessions.
 type Pipeline struct {
-	ctx       *vk.Context
-	pipes     *engine.Pipelines
-	det       *engine.Session
-	enc       *engine.Session
-	dec       *engine.Session
-	ownsCtx   bool
-	prof      *engine.GPUProfiler
-	stageProf *OCRProfile
+	ctx        *vk.Context
+	pipes      *engine.Pipelines
+	det        *engine.Session
+	detCloneMu sync.Mutex
+	detClones  []*engine.Session
+	enc        *engine.Session
+	dec        *engine.Session
+	ownsCtx    bool
+	prof       *engine.GPUProfiler
+	stageProf  *OCRProfile
+}
+
+// ensureDetSessions returns numDet detector sessions (slot 0 = p.det, slots 1.. = cached clones).
+func (p *Pipeline) ensureDetSessions(numDet, nq int) ([]*engine.Session, error) {
+	if numDet <= 1 {
+		return []*engine.Session{p.det}, nil
+	}
+	p.detCloneMu.Lock()
+	defer p.detCloneMu.Unlock()
+	for len(p.detClones) < numDet-1 {
+		s := len(p.detClones) + 1
+		qIdx := uint32(s % nq)
+		cl, err := p.det.Clone(qIdx)
+		if err != nil {
+			return nil, err
+		}
+		p.detClones = append(p.detClones, cl)
+	}
+	out := make([]*engine.Session, numDet)
+	out[0] = p.det
+	copy(out[1:], p.detClones[:numDet-1])
+	return out, nil
 }
 
 // NewPipeline initializes Vulkan, compiles all SPIR-V kernels, and loads the 3 required ONNX models
@@ -301,6 +326,14 @@ func (p *Pipeline) Close() {
 	if p == nil {
 		return
 	}
+	p.detCloneMu.Lock()
+	for _, cl := range p.detClones {
+		if cl != nil {
+			cl.Close()
+		}
+	}
+	p.detClones = nil
+	p.detCloneMu.Unlock()
 	if p.dec != nil {
 		p.dec.Close()
 		p.dec = nil
