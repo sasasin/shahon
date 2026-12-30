@@ -657,17 +657,14 @@ func (p *Pipeline) ProcessBatch(imgPaths []string, params config.ParamConfig, ru
 				ps.lineLogit = initLogitPlane(imW * imH)
 				ps.sepLogit = initLogitPlane(imW * imH)
 
-				numTiles := 0
-				for yi := 0; yi < max(stepPixels, height); yi += stepPixels {
-					for xi := 0; xi < max(stepPixels, width); xi += stepPixels {
-						numTiles++
-					}
-				}
+				xs := tileStarts(width)
+				ys := tileStarts(height)
+				numTiles := len(xs) * len(ys)
 				ps.tm.Tiles = numTiles
 				ps.remTiles.Store(int32(numTiles))
 				ps.detStart = time.Now()
-				for yi := 0; yi < max(stepPixels, height); yi += stepPixels {
-					for xi := 0; xi < max(stepPixels, width); xi += stepPixels {
+				for _, yi := range ys {
+					for _, xi := range xs {
 						tileCh <- tileJob{page: ps, xi: xi, yi: yi}
 					}
 				}

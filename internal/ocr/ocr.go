@@ -554,6 +554,17 @@ func finalizePageResult(res *Result, origW, origH int, resize float64, rubyCfg c
 	return rubyMS
 }
 
+// tileStarts returns the minimal covering tile origin coordinates along one axis.
+// Adjacent tiles overlap by tileSize - stepPixels (262 px), and stopping once
+// origin + tileSize >= dim covers [0, dim) completely without redundant padding-heavy margin tiles.
+func tileStarts(dim int) []int {
+	starts := []int{0}
+	for starts[len(starts)-1]+tileSize < dim {
+		starts = append(starts, starts[len(starts)-1]+stepPixels)
+	}
+	return starts
+}
+
 func detectorGridSize(width, height int) (imW, imH int) {
 	imW = mapSize
 	if width >= tileSize {
@@ -649,7 +660,7 @@ func extractTilePeaks(
 		if yi > 0 && float64(y) < edgeLow {
 			continue
 		}
-		if height > tileSize && yi <= height-tileSize && float64(y) > edgeHigh {
+		if yi+tileSize < height && float64(y) > edgeHigh {
 			continue
 		}
 		yIS := yi/4 + y
@@ -661,7 +672,7 @@ func extractTilePeaks(
 			if xi > 0 && float64(x) < edgeLow {
 				continue
 			}
-			if width > tileSize && xi <= width-tileSize && float64(x) > edgeHigh {
+			if xi+tileSize < width && float64(x) > edgeHigh {
 				continue
 			}
 			j := y*mapSize + x
@@ -854,8 +865,10 @@ func (p *Pipeline) runDetector(bgr []byte, width, height int, params config.Para
 	edgeHigh := float64(mapSize) * (1.0 - (1.0-stepRatio)/2.0)
 	cutLogit, useLogitFilter := makeCutLogit(params.DetectCutOff)
 
-	for yi := 0; yi < max(stepPixels, height); yi += stepPixels {
-		for xi := 0; xi < max(stepPixels, width); xi += stepPixels {
+	xs := tileStarts(width)
+	ys := tileStarts(height)
+	for _, yi := range ys {
+		for _, xi := range xs {
 			tileCount++
 			var tTilePrep time.Time
 			if p.prof != nil || p.stageProf != nil {

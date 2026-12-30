@@ -135,3 +135,45 @@ func TestEndToEndTestdata(t *testing.T) {
 		})
 	}
 }
+
+func TestTileStartsCoverage(t *testing.T) {
+	edgeLow := float64(mapSize) * (1.0 - stepRatio) / 2.0
+	edgeHigh := float64(mapSize) * (1.0 - (1.0-stepRatio)/2.0)
+	for _, dim := range []int{1, 100, 737, 768, 769, 964, 1182, 1274, 1275, 1760, 1780, 1781, 2500} {
+		starts := tileStarts(dim)
+		if len(starts) == 0 || starts[0] != 0 {
+			t.Fatalf("dim=%d: invalid starts=%v", dim, starts)
+		}
+		last := starts[len(starts)-1]
+		if last+tileSize < dim {
+			t.Fatalf("dim=%d: last tile %d does not cover dim (starts=%v)", dim, last, starts)
+		}
+		if len(starts) >= 2 && starts[len(starts)-2]+tileSize >= dim {
+			t.Fatalf("dim=%d: redundant trailing tile in starts=%v", dim, starts)
+		}
+		// Verify every 4px grid coordinate in [0, dim) is emitted by at least one tile.
+		for px := 0; px < dim; px += 4 {
+			covered := false
+			for _, st := range starts {
+				if px < st || px >= st+tileSize {
+					continue
+				}
+				idx := (px - st) / 4
+				if idx < 0 || idx >= mapSize {
+					continue
+				}
+				if st > 0 && float64(idx) < edgeLow {
+					continue
+				}
+				if st+tileSize < dim && float64(idx) > edgeHigh {
+					continue
+				}
+				covered = true
+				break
+			}
+			if !covered {
+				t.Fatalf("dim=%d: grid pixel %d uncovered (starts=%v)", dim, px, starts)
+			}
+		}
+	}
+}
