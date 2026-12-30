@@ -35,22 +35,44 @@ func SupportsCoopFP8E4M3(ctx *vk.Context) bool {
 	return false
 }
 
-// useFP8Transformer reports whether FP8_E4M3 CoopMat should be enabled for Transformer MatMuls.
-func useFP8Transformer(ctx *vk.Context, precMode string) bool {
+// useFP8TransformerScope returns the FP8_E4M3 MatMul scope for Transformer models ("", "dec_ffn", "dec_inner", or "all").
+func useFP8TransformerScope(ctx *vk.Context, precMode string) string {
 	if precMode == PrecisionFP32 {
-		return false
+		return ""
 	}
 	if !SupportsCoopFP8E4M3(ctx) {
-		return false
+		return ""
 	}
 	raw := strings.ToLower(strings.TrimSpace(os.Getenv("FTCN_OCR_FP8_TR")))
-	if raw == "0" || raw == "false" || raw == "off" {
+	switch raw {
+	case "0", "false", "off":
+		return ""
+	case "dec_ffn", "dec_inner":
+		return raw
+	case "1", "true", "on", "all":
+		return "all"
+	default:
+		if precMode == PrecisionFP8Coop {
+			return "all"
+		}
+		return ""
+	}
+}
+
+func fp8TrMatMulEligible(scope string, isDecoder bool, K, N int) bool {
+	if scope == "" || K < 256 || N < 256 {
 		return false
 	}
-	if raw == "1" || raw == "true" || raw == "on" || precMode == PrecisionFP8Coop {
+	switch scope {
+	case "all":
 		return true
+	case "dec_ffn":
+		return isDecoder && ((K == 512 && N == 1024) || (K == 1024 && N == 512))
+	case "dec_inner":
+		return isDecoder && K >= 512 && N <= 1024
+	default:
+		return false
 	}
-	return false
 }
 
 // winograd4Scope returns the Winograd F(4x4, 3x3) scope from FTCN_OCR_WINO4.
@@ -89,7 +111,7 @@ func winograd4UseFP32M(scope string, oH, cin int) bool {
 	}
 }
 
-// useFP8DetectorScope returns the FP8_E4M3 Conv1x1 scope for TextDetector ("", "24", or "48").
+// useFP8DetectorScope returns the FP8_E4M3 Conv1x1 scope for TextDetector ("", "24", "48", "expand24", or "expand48").
 func useFP8DetectorScope(ctx *vk.Context, precMode string) string {
 	if precMode == PrecisionFP32 || !SupportsCoopFP8E4M3(ctx) {
 		return ""
@@ -98,8 +120,8 @@ func useFP8DetectorScope(ctx *vk.Context, precMode string) string {
 	switch raw {
 	case "", "0", "false", "off":
 		return ""
-	case "24":
-		return "24"
+	case "24", "expand24", "expand48":
+		return raw
 	case "48", "1", "true", "on", "all":
 		return "48"
 	default:
@@ -116,6 +138,10 @@ func fp8DetConvEligible(scope string, M, N, K int) bool {
 		return N == 576 && M >= 256
 	case "48":
 		return N <= 2304 && M >= 192
+	case "expand24":
+		return M >= 1536 && N == 576
+	case "expand48":
+		return M >= 1536 && N <= 2304
 	default:
 		return false
 	}

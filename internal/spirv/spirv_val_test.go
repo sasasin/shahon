@@ -63,6 +63,8 @@ func TestAllKernelsPassSpirvVal(t *testing.T) {
 		{"coop_gemm_f16_128", BuildCoopGEMMF16xF16_128x128},
 		{"row_gemv_f16", BuildRowGEMVF16},
 		{"gemv", BuildGEMV},
+		{"gemv_v4_f16", BuildGEMVVec4F16},
+		{"gemv_v4_w32_f16", BuildGEMVVec4Wave32F16},
 
 		// kernels_conv3x3.go
 		{"conv3x3_f16_32x128", BuildImplicitConv3x3F16_32x128},

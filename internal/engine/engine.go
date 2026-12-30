@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strings"
 	"time"
 	"unsafe"
 
@@ -140,6 +141,9 @@ func isWinogradF2x2Eligible(n *onnx.Node, xVI, wVI, outVI onnx.ValueInfo) bool {
 func chooseConv3x3Plan(cout, N, cinPad uint32) (tileMode int, splitK uint32) {
 	if cout <= 32 && N >= 128 && (N+127)/128 >= 64 {
 		return 4, 1
+	}
+	if cout >= 96 && cout < 128 && N >= 128 && ((N+127)/128)*((cout+127)/128) >= 64 {
+		return 1, 1
 	}
 	if cout >= 96 && N >= 128 && cout%96 == 0 && cout%128 != 0 {
 		wgs96 := ((N + 127) / 128) * ((cout + 95) / 96)
@@ -393,6 +397,8 @@ type Pipelines struct {
 	gemv                         *vk.ComputePipeline
 	gemvV4                       *vk.ComputePipeline
 	gemvV4W32                    *vk.ComputePipeline
+	gemvV4F16                    *vk.ComputePipeline
+	gemvV4W32F16                 *vk.ComputePipeline
 	hasCoopF16                   bool
 	hasCoopFP8                   bool
 	im2col3x3                    *vk.ComputePipeline
@@ -518,6 +524,24 @@ func NewPipelines(ctx *vk.Context) (*Pipelines, error) {
 	ctx.SetPipelineName(gemvV4W32Pipe, "gemv_v4_w32")
 	p.named = append(p.named, gemvV4W32Pipe)
 	p.gemvV4W32 = gemvV4W32Pipe
+
+	gemvV4F16Pipe, err := ctx.CreateComputePipeline(spirv.BuildGEMVVec4F16(), uint32(unsafe.Sizeof(spirv.GEMVPC{})), 32)
+	if err != nil {
+		p.Close()
+		return nil, fmt.Errorf("compile pipeline gemv_v4_f16: %w", err)
+	}
+	ctx.SetPipelineName(gemvV4F16Pipe, "gemv_v4_f16")
+	p.named = append(p.named, gemvV4F16Pipe)
+	p.gemvV4F16 = gemvV4F16Pipe
+
+	gemvV4W32F16Pipe, err := ctx.CreateComputePipeline(spirv.BuildGEMVVec4Wave32F16(), uint32(unsafe.Sizeof(spirv.GEMVPC{})), 32)
+	if err != nil {
+		p.Close()
+		return nil, fmt.Errorf("compile pipeline gemv_v4_w32_f16: %w", err)
+	}
+	ctx.SetPipelineName(gemvV4W32F16Pipe, "gemv_v4_w32_f16")
+	p.named = append(p.named, gemvV4W32F16Pipe)
+	p.gemvV4W32F16 = gemvV4W32F16Pipe
 
 	reduceMeanV4Pipe, err := ctx.CreateComputePipeline(spirv.BuildReduceMeanHWVec4(), uint32(unsafe.Sizeof(spirv.ReduceMeanHWPC{})), 32)
 	if err != nil {
@@ -729,7 +753,7 @@ func (p *Pipelines) Close() {
 		p.conv3x3F16SplitK_64, p.conv3x3F16SplitK_128, p.conv3x3F16SplitK_64x128,
 		p.conv3x3F16SplitK_64_In16, p.conv3x3F16SplitK_128_In16, p.conv3x3F16SplitK_64x128_In16,
 		p.reduceSplitK, p.reduceSplitKV4, p.reduceSplitKV4F16, p.conv3x3SmallM, p.conv3x3SmallMT16, p.conv3x3SmallMT8In16, p.castF16Pad, p.castF16PadV4, p.im2col3x3F16, p.rowGemvF16,
-		p.gemv, p.gemvV4, p.gemvV4W32, p.im2col3x3, p.dwConv3x3, p.dwConv3x3Tile16, p.dwConv3x3Tile24, p.dwConv3x3Tile24F16, p.dwConv3x3Tile24F16Mean, p.chanAffine, p.chanAffineV4, p.chanAffineV4F16, p.chanAffineV4Out16, p.reduceMean, p.reduceMeanV4, p.reduceMeanV4In16,
+		p.gemv, p.gemvV4, p.gemvV4W32, p.gemvV4F16, p.gemvV4W32F16, p.im2col3x3, p.dwConv3x3, p.dwConv3x3Tile16, p.dwConv3x3Tile24, p.dwConv3x3Tile24F16, p.dwConv3x3Tile24F16Mean, p.chanAffine, p.chanAffineV4, p.chanAffineV4F16, p.chanAffineV4Out16, p.reduceMean, p.reduceMeanV4, p.reduceMeanV4In16,
 		p.resize, p.resizeF16, p.pad2d, p.maxPool3x3, p.layerNorm, p.layerNormW32, p.layerNormV4D512W32, p.softmax, p.softmaxD128W32, p.softmaxTopK5, p.flashDiffAttn, p.flashDiffAttnCoopF16,
 		p.unpackBGRU8, p.packDetPeaks,
 		p.transpose, p.modI64, p.gatherA0, p.gatherSc,
@@ -989,12 +1013,16 @@ func LoadSessionWithBatchOnQueue(ctx *vk.Context, pipes *Pipelines, modelPath st
 	}
 
 	useCoopF16 := (precMode == PrecisionFP16Coop || precMode == PrecisionFP8Coop) && pipes.hasCoopF16
-	useFP8Tr := useFP8Transformer(ctx, precMode) && pipes.hasCoopFP8
+	fp8TrScope := ""
+	if pipes.hasCoopFP8 {
+		fp8TrScope = useFP8TransformerScope(ctx, precMode)
+	}
+	isDecoder := strings.Contains(modelPath, "Decoder")
 	fp8DetScope := ""
 	if pipes.hasCoopFP8 {
 		fp8DetScope = useFP8DetectorScope(ctx, precMode)
 	}
-	s.useFP8Tr = useFP8Tr
+	s.useFP8Tr = fp8TrScope != ""
 	wino4Scope := winograd4Scope()
 	s.wino4Scope = wino4Scope
 	fusedInScale := make(map[string]string)
@@ -1129,6 +1157,19 @@ func LoadSessionWithBatchOnQueue(ctx *vk.Context, pipes *Pipelines, modelPath st
 			group := n.AttrInt("group", 1)
 			oHW := int(outVI.Shape[2] * outVI.Shape[3])
 			kH, kW := wVI.Shape[2], wVI.Shape[3]
+			if group == 1 && oHW == 1 && kH == 1 && kW == 1 && int(xVI.Shape[1])%8 == 0 {
+				usedFP32[n.Inputs[0]] = true
+				if len(n.Inputs) >= 3 && n.Inputs[2] != "" {
+					usedFP32[n.Inputs[2]] = true
+				}
+				if len(n.Inputs) >= 4 && n.Inputs[3] != "" {
+					usedFP32[n.Inputs[3]] = true
+				}
+				M := int(wVI.Shape[0])
+				K := int(xVI.Shape[1])
+				f16Specs[n.Inputs[1]] = f16Spec{rows: M, cols: K, rowsPad: M, colsPad: K}
+				continue
+			}
 			if group == 1 && oHW > 1 && kH == 1 && kW == 1 {
 				usedFP32[n.Inputs[0]] = true
 				if len(n.Inputs) >= 3 && n.Inputs[2] != "" {
@@ -1181,7 +1222,7 @@ func LoadSessionWithBatchOnQueue(ctx *vk.Context, pipes *Pipelines, modelPath st
 					}
 					K := int(bVI.Shape[0])
 					N := int(bVI.Shape[1])
-					if useFP8Tr && K >= 256 && N >= 256 {
+					if fp8TrMatMulEligible(fp8TrScope, isDecoder, K, N) {
 						kPad := alignUpInt(K, 64)
 						nPad := alignUpInt(N, 16)
 						fp8Specs[bName] = f16Spec{rows: K, cols: N, rowsPad: kPad, colsPad: nPad}
@@ -2477,26 +2518,46 @@ func (s *Session) recordNodes(
 					resBatchBytes = batchStrideBytes(n.Inputs[3], resBatchBytes)
 				}
 				if N == 1 {
-					wL := locOf(n.Inputs[1])
-					if prof != nil {
-						flops := uint64(B) * 2 * uint64(M) * uint64(N) * uint64(K)
-						bytes := uint64(B) * 4 * (uint64(M)*uint64(K) + uint64(K)*uint64(N) + uint64(M)*uint64(N))
-						prof.SetDetail(fmt.Sprintf("conv1x1[M=%d,N=%d,K=%d]", M, N, K), flops, bytes)
-					}
-					beforeDispatch([]memRange{xR, tRange(n.Inputs[1]), biasR}, []memRange{outR})
-					for bi := uint64(0); bi < uint64(B); bi++ {
-						gpc := spirv.GEMVPC{
-							AddrA: wL.bda, AddrX: xL.bda + bi*uint64(K)*4, AddrBias: biasBDA, AddrY: outL.bda + bi*yBatchBytes,
-							M: M, K: K, HasBias: hasBias, ActMode: actMode,
+					if w16, ok16 := wtF16Locs[n.Inputs[1]]; ok16 && useCoop && K%8 == 0 && xL.bda%16 == 0 {
+						if prof != nil {
+							flops := uint64(B) * 2 * uint64(M) * uint64(N) * uint64(K)
+							bytes := uint64(B) * (2*uint64(M)*uint64(K) + 4*(uint64(K)*uint64(N)+uint64(M)*uint64(N)))
+							prof.SetDetail(fmt.Sprintf("conv1x1_f16[M=%d,N=%d,K=%d]", M, N, K), flops, bytes)
 						}
-						if K%4 == 0 && wL.bda%16 == 0 && xL.bda%16 == 0 {
-							if K <= 256 {
-								ctx.CmdBindDispatch(cb, p.gemvV4W32, unsafe.Pointer(&gpc), uint32(unsafe.Sizeof(gpc)), M, 1, 1)
-							} else {
-								ctx.CmdBindDispatch(cb, p.gemvV4, unsafe.Pointer(&gpc), uint32(unsafe.Sizeof(gpc)), M, 1, 1)
+						beforeDispatch([]memRange{xR, biasR}, []memRange{outR})
+						for bi := uint64(0); bi < uint64(B); bi++ {
+							gpc := spirv.GEMVPC{
+								AddrA: s.weightBuf.BDA + w16.offset, AddrX: xL.bda + bi*uint64(K)*4, AddrBias: biasBDA, AddrY: outL.bda + bi*yBatchBytes,
+								M: M, K: K, HasBias: hasBias, ActMode: actMode,
 							}
-						} else {
-							ctx.CmdBindDispatch(cb, p.gemv, unsafe.Pointer(&gpc), uint32(unsafe.Sizeof(gpc)), M, 1, 1)
+							if K <= 256 {
+								ctx.CmdBindDispatch(cb, p.gemvV4W32F16, unsafe.Pointer(&gpc), uint32(unsafe.Sizeof(gpc)), M, 1, 1)
+							} else {
+								ctx.CmdBindDispatch(cb, p.gemvV4F16, unsafe.Pointer(&gpc), uint32(unsafe.Sizeof(gpc)), M, 1, 1)
+							}
+						}
+					} else {
+						wL := locOf(n.Inputs[1])
+						if prof != nil {
+							flops := uint64(B) * 2 * uint64(M) * uint64(N) * uint64(K)
+							bytes := uint64(B) * 4 * (uint64(M)*uint64(K) + uint64(K)*uint64(N) + uint64(M)*uint64(N))
+							prof.SetDetail(fmt.Sprintf("conv1x1[M=%d,N=%d,K=%d]", M, N, K), flops, bytes)
+						}
+						beforeDispatch([]memRange{xR, tRange(n.Inputs[1]), biasR}, []memRange{outR})
+						for bi := uint64(0); bi < uint64(B); bi++ {
+							gpc := spirv.GEMVPC{
+								AddrA: wL.bda, AddrX: xL.bda + bi*uint64(K)*4, AddrBias: biasBDA, AddrY: outL.bda + bi*yBatchBytes,
+								M: M, K: K, HasBias: hasBias, ActMode: actMode,
+							}
+							if K%4 == 0 && wL.bda%16 == 0 && xL.bda%16 == 0 {
+								if K <= 256 {
+									ctx.CmdBindDispatch(cb, p.gemvV4W32, unsafe.Pointer(&gpc), uint32(unsafe.Sizeof(gpc)), M, 1, 1)
+								} else {
+									ctx.CmdBindDispatch(cb, p.gemvV4, unsafe.Pointer(&gpc), uint32(unsafe.Sizeof(gpc)), M, 1, 1)
+								}
+							} else {
+								ctx.CmdBindDispatch(cb, p.gemv, unsafe.Pointer(&gpc), uint32(unsafe.Sizeof(gpc)), M, 1, 1)
+							}
 						}
 					}
 				} else if w8, ok8 := s.plan.wtFP8Locs[n.Inputs[1]]; ok8 && useCoop && p.hasCoopFP8 {
