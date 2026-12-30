@@ -90,9 +90,17 @@ func TestAllKernelsPassSpirvVal(t *testing.T) {
 		{"conv3x3_f16_96x128", BuildImplicitConv3x3F16_96x128},
 		{"conv3x3_f16_sk_64x128", BuildImplicitConv3x3F16SplitK_64x128},
 		{"coop_gemm_f16_128x64", BuildCoopGEMMF16xF16_128x64},
+		{"coop_gemm_f16_64x128", BuildCoopGEMMF16xF16_64x128},
+		{"coop_gemm_f16_64_f16", BuildCoopGEMMF16xF16_64x64_OutF16},
+		{"coop_gemm_f16_64x128_f16", BuildCoopGEMMF16xF16_64x128_OutF16},
+		{"coop_gemm_f16_128_f16", BuildCoopGEMMF16xF16_128x128_OutF16},
 		{"coop_gemm_f16_sk_64", BuildCoopGEMMF16xF16SplitK_64x64},
 		{"reduce_splitk_v4", BuildReduceSplitKVec4},
 		{"gemv_v4_w32", BuildGEMVVec4Wave32},
+
+		// Winograd F(2x2, 3x3) kernels
+		{"winograd_in_f2x2", BuildWinogradInF2x2},
+		{"winograd_out_f2x2", BuildWinogradOutF2x2},
 	}
 
 	tmpDir := t.TempDir()

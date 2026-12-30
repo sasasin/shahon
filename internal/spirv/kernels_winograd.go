@@ -1,0 +1,271 @@
+package spirv
+
+// WinogradInF2x2PC is the push-constant layout for BuildWinogradInF2x2 (48 bytes).
+// Transforms a spatial tile-row chunk [TileYStart, TileYStart+TilesHChunk) of
+// [Cin, H, W] FP32 -> [16, CinPad, NumTilesPad] FP16 (u32 packed pairs).
+type WinogradInF2x2PC struct {
+	AddrX       uint64
+	AddrV       uint64
+	Cin         uint32
+	CinPad      uint32
+	H           uint32
+	W           uint32
+	TilesH      uint32 // chunk height in 2x2 output tiles
+	TilesW      uint32
+	NumTilesPad uint32 // alignUp(TilesH*TilesW, 8)
+	TileYStart  uint32
+}
+
+// WinogradOutF2x2PC is the push-constant layout for BuildWinogradOutF2x2 (64 bytes).
+// Transforms [16, Cout, NumTilesPad] FP16 (u32 packed pairs) -> spatial tile-row chunk
+// of [Cout, H, W] FP32 with optional fused bias and activation.
+type WinogradOutF2x2PC struct {
+	AddrM       uint64
+	AddrBias    uint64
+	AddrY       uint64
+	Cout        uint32
+	H           uint32
+	W           uint32
+	TilesH      uint32 // chunk height in 2x2 output tiles
+	TilesW      uint32
+	NumTilesPad uint32 // alignUp(TilesH*TilesW, 8)
+	HasBias     uint32
+	ActMode     uint32
+	TileYStart  uint32
+}
+
+// winogradBtdB computes the 16-element Winograd F(2x2, 3x3) input transform V = B^T d B.
+func (kb *KernelBuilder) winogradBtdB(d [4][4]uint32) [16]uint32 {
+	var t [4][4]uint32
+	for c := 0; c < 4; c++ {
+		t[0][c] = kb.FSub(d[0][c], d[2][c])
+		t[1][c] = kb.FAdd(d[1][c], d[2][c])
+		t[2][c] = kb.FSub(d[2][c], d[1][c])
+		t[3][c] = kb.FSub(d[1][c], d[3][c])
+	}
+	var v [16]uint32
+	for r := 0; r < 4; r++ {
+		v[r*4+0] = kb.FSub(t[r][0], t[r][2])
+		v[r*4+1] = kb.FAdd(t[r][1], t[r][2])
+		v[r*4+2] = kb.FSub(t[r][2], t[r][1])
+		v[r*4+3] = kb.FSub(t[r][1], t[r][3])
+	}
+	return v
+}
+
+// BuildWinogradInF2x2 transforms [Cin, H, W] FP32 chunk -> [16, CinPad, NumTilesPad] FP16.
+// Each thread computes 2 consecutive tiles in flattened chunk order (coalesced u32 stores).
+// Dispatch: gx = (CinPad*(NumTilesPad/2) + 255) / 256, gy = 1, gz = 1, local_size_x = 256.
+func BuildWinogradInF2x2() []uint32 {
+	types := []uint32{
+		PCTypeU64, PCTypeU64,
+		PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32,
+		PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32,
+	}
+	offsets := []uint32{0, 8, 16, 20, 24, 28, 32, 36, 40, 44}
+	kb := NewKernelBuilder(256, types, offsets, false)
+	kb.BeginMain(256)
+
+	xBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(0, kb.TU64))
+	vBuf := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(1, kb.TU64))
+	cin := kb.LoadPC(2, kb.TU32)
+	cinPad := kb.LoadPC(3, kb.TU32)
+	h := kb.LoadPC(4, kb.TU32)
+	w := kb.LoadPC(5, kb.TU32)
+	tilesH := kb.LoadPC(6, kb.TU32)
+	tilesW := kb.LoadPC(7, kb.TU32)
+	numTilesPad := kb.LoadPC(8, kb.TU32)
+	tileYStart := kb.LoadPC(9, kb.TU32)
+
+	numTiles := kb.IMul(tilesH, tilesW)
+	ntPadHalf := kb.Shr(numTilesPad, kb.C1)
+	freqStride := kb.IMul(cinPad, ntPadHalf) // u32 elements per frequency p in [0..15]
+	gid := kb.GIdX()
+
+	kb.If(kb.ULt(gid, freqStride), func() {
+		ic := kb.UDiv(gid, ntPadHalf)
+		pair := kb.UMod(gid, ntPadHalf)
+		t0 := kb.Shl(pair, kb.C1)
+		t1 := kb.IAdd(t0, kb.C1)
+
+		inC := kb.ULt(ic, cin)
+		inT0 := kb.ULt(t0, numTiles)
+		inT1 := kb.ULt(t1, numTiles)
+		active := kb.LogAnd(inC, kb.LogOr(inT0, inT1))
+
+		kb.If(active, func() {
+			hw := kb.IMul(h, w)
+			chanBase := kb.IMul(ic, hw)
+			hS := kb.S32ToS32(h)
+			wS := kb.S32ToS32(w)
+			c0s := kb.M.ConstantS32(kb.TS32, 0)
+			c1s := kb.M.ConstantS32(kb.TS32, 1)
+
+			loadTile := func(tIdx uint32) [16]uint32 {
+				ty := kb.IAdd(tileYStart, kb.UDiv(tIdx, tilesW))
+				tx := kb.UMod(tIdx, tilesW)
+				oy0 := kb.SSub(kb.S32ToS32(kb.Shl(ty, kb.C1)), c1s)
+				ox0 := kb.SSub(kb.S32ToS32(kb.Shl(tx, kb.C1)), c1s)
+				var d [4][4]uint32
+				var yValid [4]uint32
+				var yBase [4]uint32
+				for r := 0; r < 4; r++ {
+					iy := oy0
+					if r > 0 {
+						iy = kb.SAdd(oy0, kb.M.ConstantS32(kb.TS32, int32(r)))
+					}
+					yValid[r] = kb.LogAnd(kb.SGe(iy, c0s), kb.SLt(iy, hS))
+					yBase[r] = kb.IAdd(chanBase, kb.IMul(kb.UMin(kb.S32ToU32(iy), kb.ISub(h, kb.C1)), w))
+				}
+				var xValid [4]uint32
+				var xSafe [4]uint32
+				for c := 0; c < 4; c++ {
+					ix := ox0
+					if c > 0 {
+						ix = kb.SAdd(ox0, kb.M.ConstantS32(kb.TS32, int32(c)))
+					}
+					xValid[c] = kb.LogAnd(kb.SGe(ix, c0s), kb.SLt(ix, wS))
+					xSafe[c] = kb.UMin(kb.S32ToU32(ix), kb.ISub(w, kb.C1))
+				}
+				for r := 0; r < 4; r++ {
+					for c := 0; c < 4; c++ {
+						ok := kb.LogAnd(yValid[r], xValid[c])
+						val := kb.LoadF32(xBuf, kb.IAdd(yBase[r], xSafe[c]))
+						d[r][c] = kb.Select(kb.TF32, ok, val, kb.CF0)
+					}
+				}
+				return kb.winogradBtdB(d)
+			}
+
+			var v0, v1 [16]uint32
+			for p := 0; p < 16; p++ {
+				v0[p] = kb.DeclareLocal(kb.TF32)
+				v1[p] = kb.DeclareLocal(kb.TF32)
+				kb.StoreLocal(v0[p], kb.CF0)
+				kb.StoreLocal(v1[p], kb.CF0)
+			}
+			kb.If(inT0, func() {
+				vt := loadTile(t0)
+				for p := 0; p < 16; p++ {
+					kb.StoreLocal(v0[p], vt[p])
+				}
+			})
+			kb.If(inT1, func() {
+				vt := loadTile(t1)
+				for p := 0; p < 16; p++ {
+					kb.StoreLocal(v1[p], vt[p])
+				}
+			})
+			for p := 0; p < 16; p++ {
+				packed := kb.PackHalf2x16(kb.LoadLocal(kb.TF32, v0[p]), kb.LoadLocal(kb.TF32, v1[p]))
+				dstIdx := kb.IAdd(kb.IMul(kb.M.ConstantU32(kb.TU32, uint32(p)), freqStride), gid)
+				kb.StoreU32(vBuf, dstIdx, packed)
+			}
+		})
+		kb.If(kb.LogNot(active), func() {
+			for p := 0; p < 16; p++ {
+				dstIdx := kb.IAdd(kb.IMul(kb.M.ConstantU32(kb.TU32, uint32(p)), freqStride), gid)
+				kb.StoreU32(vBuf, dstIdx, kb.C0)
+			}
+		})
+	})
+	return kb.EndMain()
+}
+
+// BuildWinogradOutF2x2 transforms [16, Cout, NumTilesPad] FP16 (u32 packed pairs) ->
+// chunk of [Cout, H, W] FP32 with fused bias and activation (2 tiles per thread).
+// Dispatch: gx = (Cout*(NumTilesPad/2) + 255) / 256, gy = 1, gz = 1, local_size_x = 256.
+func BuildWinogradOutF2x2() []uint32 {
+	types := []uint32{
+		PCTypeU64, PCTypeU64, PCTypeU64,
+		PCTypeU32, PCTypeU32, PCTypeU32,
+		PCTypeU32, PCTypeU32, PCTypeU32,
+		PCTypeU32, PCTypeU32, PCTypeU32,
+	}
+	offsets := []uint32{0, 8, 16, 24, 28, 32, 36, 40, 44, 48, 52, 56}
+	kb := NewKernelBuilder(256, types, offsets, false)
+	kb.BeginMain(256)
+
+	mBuf := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(0, kb.TU64))
+	biasBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(1, kb.TU64))
+	yBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(2, kb.TU64))
+	cout := kb.LoadPC(3, kb.TU32)
+	h := kb.LoadPC(4, kb.TU32)
+	w := kb.LoadPC(5, kb.TU32)
+	tilesH := kb.LoadPC(6, kb.TU32)
+	tilesW := kb.LoadPC(7, kb.TU32)
+	numTilesPad := kb.LoadPC(8, kb.TU32)
+	hasBias := kb.LoadPC(9, kb.TU32)
+	actMode := kb.LoadPC(10, kb.TU32)
+	tileYStart := kb.LoadPC(11, kb.TU32)
+
+	numTiles := kb.IMul(tilesH, tilesW)
+	ntPadHalf := kb.Shr(numTilesPad, kb.C1)
+	freqStride := kb.IMul(cout, ntPadHalf)
+	gid := kb.GIdX()
+
+	kb.If(kb.ULt(gid, freqStride), func() {
+		oc := kb.UDiv(gid, ntPadHalf)
+		pair := kb.UMod(gid, ntPadHalf)
+		t0 := kb.Shl(pair, kb.C1)
+		t1 := kb.IAdd(t0, kb.C1)
+
+		var m0, m1 [4][4]uint32
+		for r := 0; r < 4; r++ {
+			for c := 0; c < 4; c++ {
+				p := uint32(r*4 + c)
+				packed := kb.LoadU32(mBuf, kb.IAdd(kb.IMul(kb.M.ConstantU32(kb.TU32, p), freqStride), gid))
+				m0[r][c], m1[r][c] = kb.unpackHalf2(packed)
+			}
+		}
+
+		bVar := kb.DeclareLocal(kb.TF32)
+		kb.StoreLocal(bVar, kb.CF0)
+		kb.If(kb.INe(hasBias, kb.C0), func() {
+			kb.StoreLocal(bVar, kb.LoadF32(biasBuf, oc))
+		})
+		bv := kb.LoadLocal(kb.TF32, bVar)
+		chanBase := kb.IMul(oc, kb.IMul(h, w))
+
+		emitTile := func(tIdx uint32, mv [4][4]uint32) {
+			kb.If(kb.ULt(tIdx, numTiles), func() {
+				ty := kb.IAdd(tileYStart, kb.UDiv(tIdx, tilesW))
+				tx := kb.UMod(tIdx, tilesW)
+				oh0 := kb.Shl(ty, kb.C1)
+				ow0 := kb.Shl(tx, kb.C1)
+
+				var t [2][4]uint32
+				for c := 0; c < 4; c++ {
+					t[0][c] = kb.FAdd(kb.FAdd(mv[0][c], mv[1][c]), mv[2][c])
+					t[1][c] = kb.FSub(kb.FSub(mv[1][c], mv[2][c]), mv[3][c])
+				}
+				var yv [2][2]uint32
+				for r := 0; r < 2; r++ {
+					yv[r][0] = kb.FAdd(kb.FAdd(t[r][0], t[r][1]), t[r][2])
+					yv[r][1] = kb.FSub(kb.FSub(t[r][1], t[r][2]), t[r][3])
+				}
+				for r := uint32(0); r < 2; r++ {
+					oh := oh0
+					if r == 1 {
+						oh = kb.IAdd(oh0, kb.C1)
+					}
+					inH := kb.ULt(oh, h)
+					rowBase := kb.IAdd(chanBase, kb.IMul(oh, w))
+					for c := uint32(0); c < 2; c++ {
+						ow := ow0
+						if c == 1 {
+							ow = kb.IAdd(ow0, kb.C1)
+						}
+						kb.If(kb.LogAnd(inH, kb.ULt(ow, w)), func() {
+							outVal := kb.applyActivation(kb.FAdd(yv[r][c], bv), actMode)
+							kb.StoreF32(yBuf, kb.IAdd(rowBase, ow), outVal)
+						})
+					}
+				}
+			})
+		}
+		emitTile(t0, m0)
+		emitTile(t1, m1)
+	})
+	return kb.EndMain()
+}

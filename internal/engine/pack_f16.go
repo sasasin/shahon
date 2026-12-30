@@ -90,3 +90,36 @@ func packConv3x3WeightF16(src []float32, cout, cin, cinPad int) []byte {
 	}
 	return out
 }
+
+// packConv3x3WinogradF16 transforms ONNX [cout, cin, 3, 3] FP32 weights into
+// Winograd F(2x2, 3x3) domain U = G * g * G^T stored as [16, cout, cinPad] FP16.
+func packConv3x3WinogradF16(src []float32, cout, cin, cinPad int) []byte {
+	out := make([]byte, 16*cout*cinPad*2)
+	freqStride := cout * cinPad * 2
+	for m := 0; m < cout; m++ {
+		for ic := 0; ic < cin; ic++ {
+			g := src[(m*cin+ic)*9 : (m*cin+ic)*9+9]
+			var t [4][3]float32
+			for c := 0; c < 3; c++ {
+				g0, g1, g2 := g[c], g[3+c], g[6+c]
+				t[0][c] = g0
+				t[1][c] = 0.5 * (g0 + g1 + g2)
+				t[2][c] = 0.5 * (g0 - g1 + g2)
+				t[3][c] = g2
+			}
+			colBase := (m*cinPad + ic) * 2
+			for r := 0; r < 4; r++ {
+				t0, t1, t2 := t[r][0], t[r][1], t[r][2]
+				u0 := t0
+				u1 := 0.5 * (t0 + t1 + t2)
+				u2 := 0.5 * (t0 - t1 + t2)
+				u3 := t2
+				binary.LittleEndian.PutUint16(out[(r*4+0)*freqStride+colBase:], float32ToFloat16(u0))
+				binary.LittleEndian.PutUint16(out[(r*4+1)*freqStride+colBase:], float32ToFloat16(u1))
+				binary.LittleEndian.PutUint16(out[(r*4+2)*freqStride+colBase:], float32ToFloat16(u2))
+				binary.LittleEndian.PutUint16(out[(r*4+3)*freqStride+colBase:], float32ToFloat16(u3))
+			}
+		}
+	}
+	return out
+}

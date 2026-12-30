@@ -27,6 +27,59 @@ func numElems(shape []int64) int64 {
 	return n
 }
 
+func winogradChunkRows(cout, cin, oH, oW int) (tilesH, tilesW, chunkRows int) {
+	tilesH = (oH + 1) / 2
+	tilesW = (oW + 1) / 2
+	cinPad := alignUpInt(cin, 32)
+	ntPad := alignUpInt(tilesH*tilesW, 8)
+	totalVM := uint64(16) * uint64(cinPad+cout) * uint64(ntPad) * 2
+	const l2Target = 40 << 20 // 40 MiB inside 64 MiB L2 Infinity Cache
+	if totalVM <= l2Target {
+		return tilesH, tilesW, tilesH
+	}
+	nChunks := int((totalVM + l2Target - 1) / l2Target)
+	chunkRows = (tilesH + nChunks - 1) / nChunks
+	if chunkRows < 8 {
+		chunkRows = 8
+	}
+	return tilesH, tilesW, chunkRows
+}
+
+func isWinogradF2x2Eligible(n *onnx.Node, xVI, wVI, outVI onnx.ValueInfo) bool {
+	if n.OpType != "Conv" || n.AttrInt("group", 1) != 1 {
+		return false
+	}
+	if wVI.Shape[2] != 3 || wVI.Shape[3] != 3 {
+		return false
+	}
+	strides := n.AttrInts("strides")
+	if len(strides) >= 1 && strides[0] != 1 {
+		return false
+	}
+	if len(strides) >= 2 && strides[1] != 1 {
+		return false
+	}
+	pads := n.AttrInts("pads")
+	if len(pads) != 4 || pads[0] != 1 || pads[1] != 1 || pads[2] != 1 || pads[3] != 1 {
+		return false
+	}
+	dils := n.AttrInts("dilations")
+	if len(dils) >= 1 && dils[0] != 1 {
+		return false
+	}
+	if len(dils) >= 2 && dils[1] != 1 {
+		return false
+	}
+	cout := wVI.Shape[0]
+	cin := xVI.Shape[1]
+	oH, oW := outVI.Shape[2], outVI.Shape[3]
+	if xVI.Shape[2] != oH || xVI.Shape[3] != oW {
+		return false
+	}
+	// Restrict Winograd to high-channel layers where arithmetic intensity pays off.
+	return cout >= 128 && cin >= 128 && oH >= 16 && oW >= 16
+}
+
 // chooseConv3x3Plan returns (tileMode, splitK) for implicit 3x3 FP16 CoopMat Conv.
 // tileMode: 0 = 64x64, 1 = 128x128, 2 = 64x128, 3 = 96x128.
 func chooseConv3x3Plan(cout, N, cinPad uint32) (tileMode int, splitK uint32) {
@@ -123,7 +176,13 @@ type Pipelines struct {
 	gemmCoopF16_64        *vk.ComputePipeline
 	gemmCoopF16_128       *vk.ComputePipeline
 	gemmCoopF16_128x64    *vk.ComputePipeline
+	gemmCoopF16_64x128    *vk.ComputePipeline
+	gemmCoopF16_64_F16    *vk.ComputePipeline
+	gemmCoopF16_64x128_F16 *vk.ComputePipeline
+	gemmCoopF16_128_F16   *vk.ComputePipeline
 	gemmCoopF16SplitK_64  *vk.ComputePipeline
+	winogradInF2x2        *vk.ComputePipeline
+	winogradOutF2x2       *vk.ComputePipeline
 	conv3x3F16_64         *vk.ComputePipeline
 	conv3x3F16_128        *vk.ComputePipeline
 	conv3x3F16_64x128     *vk.ComputePipeline
@@ -302,7 +361,13 @@ func NewPipelines(ctx *vk.Context) (*Pipelines, error) {
 			{&p.gemmCoopF16_64, spirv.BuildCoopGEMMF16xF16_64x64(), uint32(unsafe.Sizeof(spirv.CoopGEMMF16PC{})), 32, "gemm_coop_f16_64"},
 			{&p.gemmCoopF16_128, spirv.BuildCoopGEMMF16xF16_128x128(), uint32(unsafe.Sizeof(spirv.CoopGEMMF16PC{})), 32, "gemm_coop_f16_128"},
 			{&p.gemmCoopF16_128x64, spirv.BuildCoopGEMMF16xF16_128x64(), uint32(unsafe.Sizeof(spirv.CoopGEMMF16PC{})), 32, "gemm_coop_f16_128x64"},
+			{&p.gemmCoopF16_64x128, spirv.BuildCoopGEMMF16xF16_64x128(), uint32(unsafe.Sizeof(spirv.CoopGEMMF16PC{})), 32, "gemm_coop_f16_64x128"},
+			{&p.gemmCoopF16_64_F16, spirv.BuildCoopGEMMF16xF16_64x64_OutF16(), uint32(unsafe.Sizeof(spirv.CoopGEMMF16PC{})), 32, "gemm_coop_f16_64_f16"},
+			{&p.gemmCoopF16_64x128_F16, spirv.BuildCoopGEMMF16xF16_64x128_OutF16(), uint32(unsafe.Sizeof(spirv.CoopGEMMF16PC{})), 32, "gemm_coop_f16_64x128_f16"},
+			{&p.gemmCoopF16_128_F16, spirv.BuildCoopGEMMF16xF16_128x128_OutF16(), uint32(unsafe.Sizeof(spirv.CoopGEMMF16PC{})), 32, "gemm_coop_f16_128_f16"},
 			{&p.gemmCoopF16SplitK_64, spirv.BuildCoopGEMMF16xF16SplitK_64x64(), uint32(unsafe.Sizeof(spirv.CoopGEMMF16PC{})), 32, "gemm_coop_f16_sk_64"},
+			{&p.winogradInF2x2, spirv.BuildWinogradInF2x2(), uint32(unsafe.Sizeof(spirv.WinogradInF2x2PC{})), 0, "winograd_in_f2x2"},
+			{&p.winogradOutF2x2, spirv.BuildWinogradOutF2x2(), uint32(unsafe.Sizeof(spirv.WinogradOutF2x2PC{})), 0, "winograd_out_f2x2"},
 			{&p.conv3x3F16_64, spirv.BuildImplicitConv3x3F16_64(), uint32(unsafe.Sizeof(spirv.ImplicitConv3x3F16PC{})), 32, "conv3x3_f16_64"},
 			{&p.conv3x3F16_128, spirv.BuildImplicitConv3x3F16_128(), uint32(unsafe.Sizeof(spirv.ImplicitConv3x3F16PC{})), 32, "conv3x3_f16_128"},
 			{&p.conv3x3F16_64x128, spirv.BuildImplicitConv3x3F16_64x128(), uint32(unsafe.Sizeof(spirv.ImplicitConv3x3F16PC{})), 32, "conv3x3_f16_64x128"},
@@ -338,7 +403,7 @@ func (p *Pipelines) Close() {
 		p.add, p.sub, p.mul, p.div,
 		p.addFast, p.subFast, p.mulFast, p.divFast, p.addFastV4, p.mulFastV4, p.chanMul, p.chanMulV4, p.fastCopy, p.fastCopyV4,
 		p.less, p.where, p.sigmoid, p.silu, p.gelu, p.exp, p.erf,
-		p.gemm, p.gemmCoopF16_64, p.gemmCoopF16_128, p.gemmCoopF16_128x64, p.gemmCoopF16SplitK_64, p.conv3x3F16_64, p.conv3x3F16_128, p.conv3x3F16_64x128, p.conv3x3F16_96x128, p.conv3x3F16SplitK_64, p.conv3x3F16SplitK_128, p.conv3x3F16SplitK_64x128, p.reduceSplitK, p.reduceSplitKV4, p.conv3x3SmallM, p.conv3x3SmallMT16, p.castF16Pad, p.castF16PadV4, p.im2col3x3F16, p.rowGemvF16,
+		p.gemm, p.gemmCoopF16_64, p.gemmCoopF16_128, p.gemmCoopF16_128x64, p.gemmCoopF16_64x128, p.gemmCoopF16_64_F16, p.gemmCoopF16_64x128_F16, p.gemmCoopF16_128_F16, p.gemmCoopF16SplitK_64, p.winogradInF2x2, p.winogradOutF2x2, p.conv3x3F16_64, p.conv3x3F16_128, p.conv3x3F16_64x128, p.conv3x3F16_96x128, p.conv3x3F16SplitK_64, p.conv3x3F16SplitK_128, p.conv3x3F16SplitK_64x128, p.reduceSplitK, p.reduceSplitKV4, p.conv3x3SmallM, p.conv3x3SmallMT16, p.castF16Pad, p.castF16PadV4, p.im2col3x3F16, p.rowGemvF16,
 		p.gemv, p.gemvV4, p.gemvV4W32, p.im2col3x3, p.dwConv3x3, p.dwConv3x3Tile16, p.dwConv3x3Tile24, p.chanAffine, p.chanAffineV4, p.reduceMean, p.reduceMeanV4,
 		p.resize, p.pad2d, p.maxPool3x3, p.layerNorm, p.softmax, p.softmaxTopK5,
 		p.unpackBGRU8, p.packDetPeaks,
@@ -587,6 +652,7 @@ func LoadSessionWithBatch(ctx *vk.Context, pipes *Pipelines, modelPath string, b
 	// Identify constant weights consumed exclusively by FP16 CoopMat paths so we skip duplicate FP32 uploads.
 	type f16Spec struct {
 		isConv3x3                    bool
+		isWinograd                   bool
 		rows, cols, rowsPad, colsPad int
 		cout, cin, cinPad            int
 	}
@@ -618,7 +684,8 @@ func LoadSessionWithBatch(ctx *vk.Context, pipes *Pipelines, modelPath string, b
 				}
 				M := int(wVI.Shape[0])
 				cin := int(xVI.Shape[1])
-				f16Specs[n.Inputs[1]] = f16Spec{isConv3x3: true, cout: M, cin: cin, cinPad: alignUpInt(cin, 32)}
+				isWino := isWinogradF2x2Eligible(n, xVI, wVI, outVI)
+				f16Specs[n.Inputs[1]] = f16Spec{isConv3x3: !isWino, isWinograd: isWino, cout: M, cin: cin, cinPad: alignUpInt(cin, 32)}
 				continue
 			}
 		}
@@ -665,7 +732,9 @@ func LoadSessionWithBatch(ctx *vk.Context, pipes *Pipelines, modelPath string, b
 			}
 			if wantF16 {
 				var raw16 []byte
-				if spec.isConv3x3 {
+				if spec.isWinograd {
+					raw16 = packConv3x3WinogradF16(fs, spec.cout, spec.cin, spec.cinPad)
+				} else if spec.isConv3x3 {
 					raw16 = packConv3x3WeightF16(fs, spec.cout, spec.cin, spec.cinPad)
 				} else {
 					raw16 = packMatrixF16(fs, spec.rows, spec.cols, spec.rowsPad, spec.colsPad)
@@ -895,7 +964,18 @@ func LoadSessionWithBatch(ctx *vk.Context, pipes *Pipelines, modelPath string, b
 				} else if kH == 3 && kW == 3 {
 					cout := int(wVI.Shape[0])
 					if useCoopF16 && oHW > 1 {
-						if cout > 8 {
+						if isWinogradF2x2Eligible(n, xVI, wVI, outVI) {
+							oH := int(outVI.Shape[2])
+							oW := int(outVI.Shape[3])
+							_, tilesW, chunkRows := winogradChunkRows(cout, cin, oH, oW)
+							ntPad := alignUpInt(chunkRows*tilesW, 8)
+							cinPad := alignUpInt(cin, 32)
+							sc := alignUp(uint64(16)*uint64(cinPad)*uint64(ntPad)*2, alignBytes) +
+								alignUp(uint64(16)*uint64(cout)*uint64(ntPad)*2, alignBytes)
+							if sc > maxScratch {
+								maxScratch = sc
+							}
+						} else if cout > 8 {
 							_, splitK := chooseConv3x3Plan(uint32(cout), uint32(oHW), uint32(alignUpInt(cin, 32)))
 							if splitK > 1 {
 								sc := alignUp(uint64(splitK)*uint64(cout)*uint64(oHW)*4, alignBytes)
@@ -1395,10 +1475,14 @@ func (s *Session) recordNodes(
 			StrideA: strideA16, StrideB: strideB16, StrideC: strideC,
 			BiasMode: biasMode, ActMode: actMode,
 		}
-		if M >= 128 && N >= 64 && batch == 1 && N%128 != 0 && N%64 == 0 && ((N+63)/64)*((M+127)/128) >= 64 {
-			ctx.CmdBindDispatch(cb, p.gemmCoopF16_128x64, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), (N+63)/64, (M+127)/128, 1)
-		} else if M >= 128 && N >= 128 && batch == 1 && ((N+127)/128)*((M+127)/128) >= 64 {
-			ctx.CmdBindDispatch(cb, p.gemmCoopF16_128, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), (N+127)/128, (M+127)/128, 1)
+		if M >= 128 && N >= 128 && M%128 != 0 && M%64 == 0 && N%128 == 0 && ((N+127)/128)*((M+63)/64)*batch >= 64 {
+			ctx.CmdBindDispatch(cb, p.gemmCoopF16_64x128, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), (N+127)/128, (M+63)/64, batch)
+		} else if M >= 128 && N >= 64 && N%128 != 0 && N%64 == 0 && ((N+63)/64)*((M+127)/128)*batch >= 64 {
+			ctx.CmdBindDispatch(cb, p.gemmCoopF16_128x64, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), (N+63)/64, (M+127)/128, batch)
+		} else if M >= 128 && N >= 128 && ((N+127)/128)*((M+127)/128)*batch >= 64 {
+			ctx.CmdBindDispatch(cb, p.gemmCoopF16_128, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), (N+127)/128, (M+127)/128, batch)
+		} else if M >= 64 && N >= 128 && ((N+127)/128)*((M+63)/64)*batch >= 64 {
+			ctx.CmdBindDispatch(cb, p.gemmCoopF16_64x128, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), (N+127)/128, (M+63)/64, batch)
 		} else {
 			ctx.CmdBindDispatch(cb, p.gemmCoopF16_64, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), (N+63)/64, (M+63)/64, batch)
 		}
@@ -1771,7 +1855,70 @@ func (s *Session) recordNodes(
 				}
 			} else if group == 1 && kH == 3 && kW == 3 {
 				M, N, K := cout, oH*oW, cin*9
-				if useCoop && N > 1 {
+				if useCoop && isWinogradF2x2Eligible(n, xVI, wVI, outVI) {
+					cinPad := uint32(alignUpInt(int(cin), 32))
+					tilesH, tilesW, chunkRows := winogradChunkRows(int(cout), int(cin), int(oH), int(oW))
+					w16 := wtF16Locs[n.Inputs[1]]
+
+					for ty0 := 0; ty0 < tilesH; ty0 += chunkRows {
+						chH := min(chunkRows, tilesH-ty0)
+						numTiles := uint32(chH * tilesW)
+						ntPad := uint32(alignUpInt(int(numTiles), 8))
+						vBytes := uint64(16) * uint64(cinPad) * uint64(ntPad) * 2
+						mOff := alignUp(vBytes, alignBytes)
+						mBytes := uint64(16) * uint64(cout) * uint64(ntPad) * 2
+						scrVR := rangeFor(s.scratchBuf, 0, vBytes, false)
+						scrMR := rangeFor(s.scratchBuf, mOff, mBytes, false)
+
+						// 1. Input transform V = B^T d B -> [16, CinPad, ChunkNtPad] FP16.
+						inPC := spirv.WinogradInF2x2PC{
+							AddrX: xL.bda, AddrV: s.scratchBuf.BDA,
+							Cin: cin, CinPad: cinPad, H: iH, W: iW,
+							TilesH: uint32(chH), TilesW: uint32(tilesW), NumTilesPad: ntPad,
+							TileYStart: uint32(ty0),
+						}
+						if prof != nil {
+							prof.SetDetail(fmt.Sprintf("wino_in[C=%d,%dx%d]", cin, iH, iW), 0, uint64(cin)*uint64(chH*2)*uint64(iW)*4+vBytes)
+						}
+						beforeDispatch([]memRange{xR}, []memRange{scrVR})
+						ctx.CmdBindDispatch(cb, p.winogradInF2x2, unsafe.Pointer(&inPC), uint32(unsafe.Sizeof(inPC)), (cinPad*(ntPad/2)+255)/256, 1, 1)
+
+						// 2. 16-batch FP16 CoopMat GEMM M = U * V -> [16, Cout, ChunkNtPad] FP16.
+						if prof != nil {
+							flops := 2 * uint64(16) * uint64(cout) * uint64(numTiles) * uint64(cin)
+							bytes := uint64(16)*uint64(cout)*uint64(cinPad)*2 + vBytes + mBytes
+							prof.SetDetail(fmt.Sprintf("wino_gemm_f16[M=%d,N=%d,C=%d]", cout, numTiles, cin), flops, bytes)
+						}
+						gpc := spirv.CoopGEMMF16PC{
+							AddrA: s.weightBuf.BDA + w16.offset, AddrB: s.scratchBuf.BDA,
+							AddrBias: biasBDA, AddrC: s.scratchBuf.BDA + mOff,
+							M: cout, N: numTiles, KPad: cinPad, NPad: ntPad,
+							StrideA: cout * cinPad, StrideB: cinPad * ntPad, StrideC: cout * ntPad,
+						}
+						beforeDispatch([]memRange{scrVR}, []memRange{scrMR})
+						if cout >= 128 && numTiles >= 128 && cout%128 != 0 && cout%64 == 0 && ((numTiles+127)/128)*((cout+63)/64)*16 >= 64 {
+							ctx.CmdBindDispatch(cb, p.gemmCoopF16_64x128_F16, unsafe.Pointer(&gpc), uint32(unsafe.Sizeof(gpc)), (numTiles+127)/128, (cout+63)/64, 16)
+						} else if cout >= 128 && numTiles >= 128 && ((numTiles+127)/128)*((cout+127)/128)*16 >= 64 {
+							ctx.CmdBindDispatch(cb, p.gemmCoopF16_128_F16, unsafe.Pointer(&gpc), uint32(unsafe.Sizeof(gpc)), (numTiles+127)/128, (cout+127)/128, 16)
+						} else {
+							ctx.CmdBindDispatch(cb, p.gemmCoopF16_64_F16, unsafe.Pointer(&gpc), uint32(unsafe.Sizeof(gpc)), (numTiles+63)/64, (cout+63)/64, 16)
+						}
+
+						// 3. Output transform Y = A^T M A + bias + act -> chunk of [Cout, H, W] FP32.
+						outPC := spirv.WinogradOutF2x2PC{
+							AddrM: s.scratchBuf.BDA + mOff, AddrBias: biasBDA, AddrY: outL.bda,
+							Cout: cout, H: oH, W: oW,
+							TilesH: uint32(chH), TilesW: uint32(tilesW), NumTilesPad: ntPad,
+							HasBias: hasBias, ActMode: actMode,
+							TileYStart: uint32(ty0),
+						}
+						if prof != nil {
+							prof.SetDetail(fmt.Sprintf("wino_out_f16[M=%d,%dx%d]", cout, oH, oW), 0, mBytes+uint64(cout)*uint64(chH*2)*uint64(oW)*4)
+						}
+						beforeDispatch([]memRange{scrMR, biasR}, []memRange{outR})
+						ctx.CmdBindDispatch(cb, p.winogradOutF2x2, unsafe.Pointer(&outPC), uint32(unsafe.Sizeof(outPC)), (cout*(ntPad/2)+255)/256, 1, 1)
+					}
+				} else if useCoop && N > 1 {
 					cinPad := uint32(alignUpInt(int(cin), 32))
 					w16 := wtF16Locs[n.Inputs[1]]
 					ipc := spirv.ImplicitConv3x3F16PC{
