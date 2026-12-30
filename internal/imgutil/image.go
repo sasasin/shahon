@@ -11,6 +11,7 @@ import (
 	_ "image/png"
 	"math"
 	"os"
+	"time"
 )
 
 // LoadBGR decodes a JPEG/PNG/GIF image, applies EXIF orientation (for JPEG),
@@ -167,9 +168,14 @@ func LoadBGRWithOptions(path string, resize float64, deskew bool, deskewOpts Des
 				newH = max(1, int(float64(origH)*resize))
 			}
 			if deskew {
+				tEst := time.Now()
 				dr = estimateSkewGrayPlane(pix, src.Stride, origW, origH, deskewOpts)
+				dr.EstimateMS = float64(time.Since(tEst).Nanoseconds()) / 1e6
 				if dr.Applied {
-					return rotateGrayToBGR(pix, src.Stride, origW, origH, newW, newH, dr.Angle), newW, newH, origW, origH, dr, nil
+					tRot := time.Now()
+					bgr := rotateGrayToBGR(pix, src.Stride, origW, origH, newW, newH, dr.Angle)
+					dr.RotateMS = float64(time.Since(tRot).Nanoseconds()) / 1e6
+					return bgr, newW, newH, origW, origH, dr, nil
 				}
 			}
 			if newW == origW && newH == origH {
@@ -182,7 +188,9 @@ func LoadBGRWithOptions(path string, resize float64, deskew bool, deskewOpts Des
 			origW, origH := b.Dx(), b.Dy()
 			if deskew {
 				yOff := src.YOffset(b.Min.X, b.Min.Y)
+				tEst := time.Now()
 				dr = estimateSkewGrayPlane(src.Y[yOff:], src.YStride, origW, origH, deskewOpts)
+				dr.EstimateMS = float64(time.Since(tEst).Nanoseconds()) / 1e6
 			}
 			needResize := resize > 0 && resize != 1.0 && (max(1, int(float64(origW)*resize)) != origW || max(1, int(float64(origH)*resize)) != origH)
 			if !dr.Applied && !needResize {
@@ -190,10 +198,15 @@ func LoadBGRWithOptions(path string, resize float64, deskew bool, deskewOpts Des
 			}
 			rgba := ApplyOrientation(src, 1)
 			if dr.Applied && !needResize {
-				return rotateRGBAToBGR(rgba, dr.Angle), origW, origH, origW, origH, dr, nil
+				tRot := time.Now()
+				bgr := rotateRGBAToBGR(rgba, dr.Angle)
+				dr.RotateMS = float64(time.Since(tRot).Nanoseconds()) / 1e6
+				return bgr, origW, origH, origW, origH, dr, nil
 			}
 			if dr.Applied {
+				tRot := time.Now()
 				rgba = RotateRGBA(rgba, dr.Angle)
+				dr.RotateMS = float64(time.Since(tRot).Nanoseconds()) / 1e6
 			}
 			w, h := origW, origH
 			if needResize {
@@ -209,12 +222,19 @@ func LoadBGRWithOptions(path string, resize float64, deskew bool, deskewOpts Des
 			needResize := resize > 0 && resize != 1.0 && (max(1, int(float64(origW)*resize)) != origW || max(1, int(float64(origH)*resize)) != origH)
 			rgba := src
 			if deskew {
+				tEst := time.Now()
 				dr = EstimateSkew(rgba, deskewOpts)
+				dr.EstimateMS = float64(time.Since(tEst).Nanoseconds()) / 1e6
 				if dr.Applied && !needResize {
-					return rotateRGBAToBGR(rgba, dr.Angle), origW, origH, origW, origH, dr, nil
+					tRot := time.Now()
+					bgr := rotateRGBAToBGR(rgba, dr.Angle)
+					dr.RotateMS = float64(time.Since(tRot).Nanoseconds()) / 1e6
+					return bgr, origW, origH, origW, origH, dr, nil
 				}
 				if dr.Applied {
+					tRot := time.Now()
 					rgba = RotateRGBA(rgba, dr.Angle)
+					dr.RotateMS = float64(time.Since(tRot).Nanoseconds()) / 1e6
 				}
 			}
 			w, h := origW, origH

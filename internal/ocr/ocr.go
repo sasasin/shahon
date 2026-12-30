@@ -413,10 +413,23 @@ func (p *Pipeline) ProcessImage(imgPath string, params config.ParamConfig, rubyC
 	tm.DeskewConf = dr.Confidence
 	if p.prof != nil {
 		p.prof.RecordCPU("CPU", "LoadBGR", float64(tm.Load.Nanoseconds())/1000.0)
+		if params.Deskew {
+			p.prof.RecordCPU("CPU", "DeskewEstimate", dr.EstimateMS*1000.0)
+			if dr.Applied {
+				p.prof.RecordCPU("CPU", "DeskewRotate", dr.RotateMS*1000.0)
+			}
+		}
 	}
 	if p.stageProf != nil {
 		p.stageProf.Detector.Pages++
 		p.stageProf.Detector.ImageLoadMS += float64(tm.Load.Nanoseconds()) / 1e6
+		if params.Deskew {
+			p.stageProf.Detector.DeskewEstimateMS += dr.EstimateMS
+			p.stageProf.Detector.DeskewRotateMS += dr.RotateMS
+			if dr.Applied {
+				p.stageProf.Detector.DeskewAppliedPages++
+			}
+		}
 	}
 	if err != nil {
 		return nil, tm, err

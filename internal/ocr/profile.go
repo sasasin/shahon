@@ -7,17 +7,29 @@ import (
 
 // DetectorProfile accumulates lightweight per-stage wall-time and box counters for TextDetector.
 type DetectorProfile struct {
-	Pages         int
-	Tiles         int
-	RawBoxes      int
-	AfterBGBoxes  int
-	SelectedBoxes int
-	ImageLoadMS   float64
-	TilePrepMS    float64
-	InferMS       float64
-	PeakExtractMS float64
-	BGFilterMS    float64
-	NMSFilterMS   float64
+	Pages              int
+	Tiles              int
+	RawBoxes           int
+	AfterBGBoxes       int
+	SelectedBoxes      int
+	DeskewAppliedPages int
+	ImageLoadMS        float64
+	DeskewEstimateMS   float64
+	DeskewRotateMS     float64
+	TilePrepMS         float64
+	InferMS            float64
+	PeakExtractMS      float64
+	BGFilterMS         float64
+	NMSFilterMS        float64
+}
+
+// FolioProfile accumulates lightweight wall-time and removal counters for book-wide folio/header removal and output writes.
+type FolioProfile struct {
+	Pages      int
+	Removals   int
+	DetectMS   float64
+	ApplyMS    float64
+	WriteOutMS float64
 }
 
 // TextlineProfile accumulates lightweight wall-time and box counters for textline_detect.
@@ -47,6 +59,7 @@ type OCRProfile struct {
 	Detector    DetectorProfile
 	Textline    TextlineProfile
 	Transformer TransformerProfile
+	Folio       FolioProfile
 	TotalWallMS float64
 }
 
@@ -67,7 +80,10 @@ func (op *OCRProfile) Merge(other *OCRProfile) {
 	op.Detector.RawBoxes += other.Detector.RawBoxes
 	op.Detector.AfterBGBoxes += other.Detector.AfterBGBoxes
 	op.Detector.SelectedBoxes += other.Detector.SelectedBoxes
+	op.Detector.DeskewAppliedPages += other.Detector.DeskewAppliedPages
 	op.Detector.ImageLoadMS += other.Detector.ImageLoadMS
+	op.Detector.DeskewEstimateMS += other.Detector.DeskewEstimateMS
+	op.Detector.DeskewRotateMS += other.Detector.DeskewRotateMS
 	op.Detector.TilePrepMS += other.Detector.TilePrepMS
 	op.Detector.InferMS += other.Detector.InferMS
 	op.Detector.PeakExtractMS += other.Detector.PeakExtractMS
@@ -89,6 +105,12 @@ func (op *OCRProfile) Merge(other *OCRProfile) {
 	op.Transformer.SoftmaxTopKMS += other.Transformer.SoftmaxTopKMS
 	op.Transformer.ReconstructMS += other.Transformer.ReconstructMS
 	op.Transformer.RubyPostMS += other.Transformer.RubyPostMS
+
+	op.Folio.Pages += other.Folio.Pages
+	op.Folio.Removals += other.Folio.Removals
+	op.Folio.DetectMS += other.Folio.DetectMS
+	op.Folio.ApplyMS += other.Folio.ApplyMS
+	op.Folio.WriteOutMS += other.Folio.WriteOutMS
 }
 
 // FormatSummary renders a concise stage-level breakdown with per-page and per-tile averages.
@@ -135,6 +157,12 @@ func (op *OCRProfile) FormatSummary() string {
 		fmt.Fprintf(&b, "  %-16s %9.2f ms (%5.1f%%) | %7.2f ms/page\n", name, ms, pct(ms), ms/float64(pages))
 	}
 	row("ImageLoad", op.Detector.ImageLoadMS)
+	if op.Detector.DeskewEstimateMS > 0 || op.Detector.DeskewRotateMS > 0 {
+		row("  DeskewEst", op.Detector.DeskewEstimateMS)
+		fmt.Fprintf(&b, "  %-16s %9.2f ms (%5.1f%%) | %7.2f ms/page (applied=%d/%d)\n",
+			"  DeskewRot", op.Detector.DeskewRotateMS, pct(op.Detector.DeskewRotateMS),
+			op.Detector.DeskewRotateMS/float64(pages), op.Detector.DeskewAppliedPages, op.Detector.Pages)
+	}
 	row("TilePrep", op.Detector.TilePrepMS)
 	if tiles > 0 {
 		fmt.Fprintf(&b, "  %-16s %9.2f ms (%5.1f%%) | %7.2f ms/page | %6.2f ms/tile\n",
@@ -164,5 +192,14 @@ func (op *OCRProfile) FormatSummary() string {
 	row("SoftmaxTopK", op.Transformer.SoftmaxTopKMS)
 	row("Reconstruct", op.Transformer.ReconstructMS)
 	row("RubyPost", op.Transformer.RubyPostMS)
+
+	if op.Folio.Pages > 0 || op.Folio.WriteOutMS > 0 {
+		folioTot := op.Folio.DetectMS + op.Folio.ApplyMS + op.Folio.WriteOutMS
+		fmt.Fprintf(&b, "[Folio/Output] pages=%d removals=%d | total=%.2f ms (%.1f%%) | %.2f ms/page\n",
+			op.Folio.Pages, op.Folio.Removals, folioTot, pct(folioTot), folioTot/float64(pages))
+		row("FolioDetect", op.Folio.DetectMS)
+		row("FolioApply", op.Folio.ApplyMS)
+		row("WriteOut", op.Folio.WriteOutMS)
+	}
 	return b.String()
 }

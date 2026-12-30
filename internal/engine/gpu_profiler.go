@@ -236,6 +236,8 @@ type GPUProfiler struct {
 
 	baseGPUTick uint64
 	hasBaseTick bool
+	lastGPUTick uint64
+	hasLastTick bool
 	traceEvents []chromeTraceEvent
 }
 
@@ -308,6 +310,10 @@ func (p *GPUProfiler) Reset() {
 	p.totalGPUUS = 0
 	p.totalCBWallUS = 0
 	p.totalWallMS = 0
+	p.hasBaseTick = false
+	p.baseGPUTick = 0
+	p.hasLastTick = false
+	p.lastGPUTick = 0
 	p.totalFLOPs = 0
 	p.totalBytes = 0
 	p.totalBarriers = 0
@@ -637,6 +643,10 @@ func (p *GPUProfiler) Flush() error {
 	for _, sp := range p.cbSpans {
 		if int(sp.lastQ) < len(ts) && int(sp.firstQ) < len(ts) && ts[sp.lastQ] >= ts[sp.firstQ] {
 			p.totalCBWallUS += float64(ts[sp.lastQ]-ts[sp.firstQ]) * usPerTick
+			if !p.hasLastTick || ts[sp.lastQ] > p.lastGPUTick {
+				p.lastGPUTick = ts[sp.lastQ]
+				p.hasLastTick = true
+			}
 		}
 	}
 
@@ -743,6 +753,10 @@ func (p *GPUProfiler) FormatSummary(title string, topN int) string {
 	barriers := p.totalBarriers
 	cbs := p.totalCBs
 	ovf := p.overflowed
+	timelineMS := 0.0
+	if p.hasBaseTick && p.hasLastTick && p.lastGPUTick >= p.baseGPUTick {
+		timelineMS = float64(p.lastGPUTick-p.baseGPUTick) * (p.periodNS / 1e6)
+	}
 	p.mu.Unlock()
 
 	var b strings.Builder
@@ -757,6 +771,15 @@ func (p *GPUProfiler) FormatSummary(title string, topN int) string {
 	}
 	fmt.Fprintf(&b, "Wall=%.2f ms | GPU_DispatchSum=%.2f ms | GPU_CBWall=%.2f ms | GPU/Wall=%.1f%% | CBs=%d | Barriers=%d | GFLOPs=%.2f | Eff_TFLOPS=%.2f | Bytes=%.1f MB | Overflow=%v\n",
 		wallMS, totGPU, totCBWall, gpuUtil, cbs, barriers, float64(totFLOPs)/1e9, effTFLOPS, float64(totBytes)/1e6, ovf)
+	if timelineMS > 0 && cbs > 1 {
+		gapMS := timelineMS - totCBWall
+		if gapMS < 0 {
+			gapMS = 0
+		}
+		activePct := 100.0 * totCBWall / timelineMS
+		fmt.Fprintf(&b, "GPU_Timeline=%.2f ms | InterCB_Gap=%.2f ms (%.1f%% active) | AvgGap=%.2f ms/CB\n",
+			timelineMS, gapMS, activePct, gapMS/float64(cbs-1))
+	}
 
 	fmt.Fprintf(&b, "\n[By Scope]\n")
 	fmt.Fprintf(&b, "%-20s %7s %9s %6s %9s %8s\n", "Scope", "Disps", "GPU_ms", "Share", "GFLOPs", "TFLOPS")

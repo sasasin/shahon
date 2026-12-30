@@ -87,7 +87,11 @@ func TestBenchBookDataset(t *testing.T) {
 	if useGPUProf {
 		workers = 1
 	}
+	useDeskew := envTrue("FTCN_OCR_BENCH_DESKEW")
 	goldenDir := strings.TrimSpace(os.Getenv("FTCN_OCR_GOLDEN_DIR"))
+	if useDeskew {
+		goldenDir = ""
+	}
 	maxAllowedCER := envFloat(t, "FTCN_OCR_MAX_CER", 0.0)
 	traceOut := strings.TrimSpace(os.Getenv("FTCN_OCR_TRACE_OUT"))
 
@@ -98,6 +102,7 @@ func TestBenchBookDataset(t *testing.T) {
 	defer pipe.Close()
 
 	params := config.DefaultParamConfig()
+	params.Deskew = useDeskew
 	rubyCfg := config.DefaultRubyConfig()
 
 	// Warmup on first page so GPU clocks and caches settle.
@@ -252,13 +257,13 @@ func TestBenchBookDataset(t *testing.T) {
 	msPerPage := wallMS / float64(n)
 	pagesPerMin := float64(n) * 60000.0 / wallMS
 
-	t.Logf("[BENCH_RESULT] pages=%d workers=%d wall_ms=%.2f pages_per_min=%.2f ms_per_page=%.2f det_ms=%.2f tr_ms=%.2f line_ms=%.2f load_ms=%.2f tiles=%d boxes=%d chars=%d prof=%v",
+	t.Logf("[BENCH_RESULT] pages=%d workers=%d wall_ms=%.2f pages_per_min=%.2f ms_per_page=%.2f det_ms=%.2f tr_ms=%.2f line_ms=%.2f load_ms=%.2f tiles=%d boxes=%d chars=%d deskew=%v prof=%v",
 		n, workers, wallMS, pagesPerMin, msPerPage,
 		float64(sumDet.Microseconds())/1000.0,
 		float64(sumTr.Microseconds())/1000.0,
 		float64(sumLine.Microseconds())/1000.0,
 		float64(sumLoad.Microseconds())/1000.0,
-		totalTiles, totalBoxes, totalChars, useGPUProf)
+		totalTiles, totalBoxes, totalChars, useDeskew, useGPUProf)
 
 	t.Logf("\n%s", stageProf.FormatSummary())
 

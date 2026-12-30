@@ -4,6 +4,7 @@ import (
 	"image"
 	"math"
 	"slices"
+	"time"
 )
 
 const (
@@ -47,6 +48,8 @@ type DeskewResult struct {
 	Applied    bool    // true if rotation was applied
 	Confidence float64 // normalized projection energy peak ratio
 	InkPoints  int     // number of ink points used for estimation
+	EstimateMS float64 // time spent estimating skew angle
+	RotateMS   float64 // time spent rotating (and optional fused resize/pack)
 }
 
 type inkPointsSoA struct {
@@ -856,9 +859,14 @@ func rotateGrayToBGR(pix []uint8, stride, w, h, outW, outH int, angleDeg float64
 
 // DeskewRGBA detects skew and rotates src only if the confidence and angle guards pass.
 func DeskewRGBA(src *image.RGBA, opts DeskewOptions) (*image.RGBA, DeskewResult) {
+	t0 := time.Now()
 	dr := EstimateSkew(src, opts)
+	dr.EstimateMS = float64(time.Since(t0).Nanoseconds()) / 1e6
 	if !dr.Applied {
 		return src, dr
 	}
-	return RotateRGBA(src, dr.Angle), dr
+	t1 := time.Now()
+	out := RotateRGBA(src, dr.Angle)
+	dr.RotateMS = float64(time.Since(t1).Nanoseconds()) / 1e6
+	return out, dr
 }

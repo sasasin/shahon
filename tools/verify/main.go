@@ -440,6 +440,8 @@ func cmdGate(args []string) int {
 func cmdBench(args []string) int {
 	prof := false
 	noGolden := false
+	deskew := false
+	stripFolio := false
 	pages := 0
 	workers := 0
 	golden := ""
@@ -452,6 +454,10 @@ func cmdBench(args []string) int {
 			prof = true
 		case "--no-golden":
 			noGolden = true
+		case "--deskew":
+			deskew = true
+		case "--strip-folio":
+			stripFolio = true
 		case "--pages":
 			if i+1 < len(args) {
 				pages, _ = strconv.Atoi(args[i+1])
@@ -491,7 +497,7 @@ func cmdBench(args []string) int {
 			pages = 20
 		}
 	}
-	if golden == "" && !noGolden {
+	if golden == "" && !noGolden && !deskew {
 		if info, err := os.Stat(defaultBookGoldenDir); err == nil && info.IsDir() {
 			golden = defaultBookGoldenDir
 		}
@@ -499,6 +505,12 @@ func cmdBench(args []string) int {
 
 	env := []string{
 		fmt.Sprintf("FTCN_OCR_BENCH_PAGES=%d", pages),
+	}
+	if deskew {
+		env = append(env, "FTCN_OCR_BENCH_DESKEW=1")
+	}
+	if stripFolio {
+		env = append(env, "FTCN_OCR_BENCH_FOLIO=1")
 	}
 	if workers > 0 {
 		env = append(env, fmt.Sprintf("FTCN_OCR_WORKERS=%d", workers))
@@ -517,6 +529,9 @@ func cmdBench(args []string) int {
 	}
 	if maxCER != "" {
 		env = append(env, "FTCN_OCR_MAX_CER="+maxCER)
+	}
+	if traceOut == "" && prof {
+		traceOut = filepath.Join("verifylogs", "latest_trace.json")
 	}
 	if traceOut != "" {
 		abs, err := filepath.Abs(traceOut)
@@ -541,6 +556,13 @@ func cmdBench(args []string) int {
 		steps = []stepSpec{
 			{name: "book_bench", args: []string{"go", "test", "-v", "-count=1", "-run", "TestBenchBookDataset", "./internal/ocr/..."}, env: env},
 		}
+	}
+	if stripFolio {
+		steps = append(steps, stepSpec{
+			name: "folio_prof",
+			args: []string{"go", "test", "-v", "-count=1", "-run", "TestBenchBookFolioE2E", "./internal/folio/..."},
+			env:  env,
+		})
 	}
 	return runSteps(mode, prof, precision, steps)
 }
@@ -600,7 +622,7 @@ func cmdReport(args []string) int {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: go run ./tools/verify <gate [--fast] [--precision MODE] | bench [--prof] [--pages N] [--golden DIR] [--no-golden] [--max-cer F] [--precision MODE] [--trace FILE] | report [--diff BASE CUR]>")
+	fmt.Fprintln(os.Stderr, "usage: go run ./tools/verify <gate [--fast] [--precision MODE] | bench [--prof] [--deskew] [--strip-folio] [--pages N] [--golden DIR] [--no-golden] [--max-cer F] [--precision MODE] [--trace FILE] | report [--diff BASE CUR]>")
 }
 
 func main() {
