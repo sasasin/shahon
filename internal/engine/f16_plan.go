@@ -27,7 +27,7 @@ func tensorElemBytes(tensorF16 map[string]bool, name string, dt onnx.DataType) i
 // planTensorF16 computes the maximal safe set of intermediate FP32 tensors that can be stored
 // as packed FP16 in the activation arena (internal math in every kernel remains FP32).
 // Returns nil when useCoopF16 is false so PrecisionFP32 stays 100% untouched.
-func planTensorF16(g *onnx.Graph, si *onnx.ShapeInfo, useCoopF16 bool) map[string]bool {
+func planTensorF16(g *onnx.Graph, si *onnx.ShapeInfo, useCoopF16 bool, allowSwiGLUF16 bool) map[string]bool {
 	if !useCoopF16 {
 		return nil
 	}
@@ -45,6 +45,27 @@ func planTensorF16(g *onnx.Graph, si *onnx.ShapeInfo, useCoopF16 bool) map[strin
 	}
 
 	f16 := make(map[string]bool, len(g.Nodes))
+	// Mark SwiGLUSplit outputs as FP16 when every consumer is MatMul input[0] with K%32==0.
+	if allowSwiGLUF16 {
+		for _, n := range g.Nodes {
+			if n.OpType != "SwiGLUSplit" || len(n.Outputs) != 1 {
+				continue
+			}
+			outName := n.Outputs[0]
+			if outName == "" || isInit[outName] || graphIns[outName] || graphOuts[outName] {
+				continue
+			}
+			outVI, ok := si.Values[outName]
+			if !ok || outVI.DataType != onnx.DTypeFloat || len(outVI.Shape) < 2 {
+				continue
+			}
+			halfDim := outVI.Shape[len(outVI.Shape)-1]
+			if halfDim <= 0 || halfDim%32 != 0 {
+				continue
+			}
+			f16[outName] = true
+		}
+	}
 	// Initial optimistic marking based on producer capability.
 	for _, n := range g.Nodes {
 		if len(n.Outputs) != 1 {
@@ -324,6 +345,32 @@ func planTensorF16(g *onnx.Graph, si *onnx.ShapeInfo, useCoopF16 bool) map[strin
 							changed = true
 						}
 					}
+				}
+
+			case "SwiGLUSplit":
+				// Input is always FP32 from fused MatMul; output may be FP16 for direct MatMul handoff.
+				if clearT(n.Inputs[0]) {
+					changed = true
+				}
+
+			case "MatMul":
+				// Only input[0] may be FP16 when K % 32 == 0 (direct handoff from SwiGLUSplit).
+				for ii, inp := range n.Inputs {
+					if inp == "" {
+						continue
+					}
+					if ii == 0 {
+						aVI, okA := si.Values[inp]
+						if okA && len(aVI.Shape) >= 2 && aVI.Shape[len(aVI.Shape)-1]%32 == 0 {
+							continue
+						}
+					}
+					if clearT(inp) {
+						changed = true
+					}
+				}
+				if outName != "" && clearT(outName) {
+					changed = true
 				}
 
 			default:

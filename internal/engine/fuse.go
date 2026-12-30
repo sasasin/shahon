@@ -1402,6 +1402,9 @@ func FuseGraph(g *onnx.Graph, si *onnx.ShapeInfo) FusionStats {
 	if nFusedMM := fuseTransformerSiblingMatMuls(g, si); nFusedMM > 0 {
 		stats.RemovedNodes += nFusedMM
 	}
+	if nFusedFFN := fuseTransformerSwiGLUFFN(g, si); nFusedFFN > 0 {
+		stats.RemovedNodes += nFusedFFN
+	}
 
 	return stats
 }

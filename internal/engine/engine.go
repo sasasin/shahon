@@ -426,6 +426,8 @@ type Pipelines struct {
 	softmaxTopK5                 *vk.ComputePipeline
 	flashDiffAttn                *vk.ComputePipeline
 	flashDiffAttnCoopF16         *vk.ComputePipeline
+	swiGLUSplitV4                *vk.ComputePipeline
+	swiGLUSplitV4F16             *vk.ComputePipeline
 	unpackBGRU8                  *vk.ComputePipeline
 	packDetPeaks                 *vk.ComputePipeline
 	transpose                    *vk.ComputePipeline
@@ -606,6 +608,24 @@ func NewPipelines(ctx *vk.Context) (*Pipelines, error) {
 	p.named = append(p.named, fdaPipe)
 	p.flashDiffAttn = fdaPipe
 
+	swiPipe, err := ctx.CreateComputePipeline(spirv.BuildSwiGLUSplitVec4(false), uint32(unsafe.Sizeof(spirv.SwiGLUSplitPC{})), 0)
+	if err != nil {
+		p.Close()
+		return nil, fmt.Errorf("compile pipeline swiglu_split_v4: %w", err)
+	}
+	ctx.SetPipelineName(swiPipe, "swiglu_split_v4")
+	p.named = append(p.named, swiPipe)
+	p.swiGLUSplitV4 = swiPipe
+
+	swiF16Pipe, err := ctx.CreateComputePipeline(spirv.BuildSwiGLUSplitVec4(true), uint32(unsafe.Sizeof(spirv.SwiGLUSplitPC{})), 0)
+	if err != nil {
+		p.Close()
+		return nil, fmt.Errorf("compile pipeline swiglu_split_v4_f16: %w", err)
+	}
+	ctx.SetPipelineName(swiF16Pipe, "swiglu_split_v4_f16")
+	p.named = append(p.named, swiF16Pipe)
+	p.swiGLUSplitV4F16 = swiF16Pipe
+
 	unpackPipe, err := ctx.CreateComputePipeline(spirv.BuildUnpackBGRU8ToCHWF32(), uint32(unsafe.Sizeof(spirv.UnpackBGRU8PC{})), 0)
 	if err != nil {
 		p.Close()
@@ -754,7 +774,7 @@ func (p *Pipelines) Close() {
 		p.conv3x3F16SplitK_64_In16, p.conv3x3F16SplitK_128_In16, p.conv3x3F16SplitK_64x128_In16,
 		p.reduceSplitK, p.reduceSplitKV4, p.reduceSplitKV4F16, p.conv3x3SmallM, p.conv3x3SmallMT16, p.conv3x3SmallMT8In16, p.castF16Pad, p.castF16PadV4, p.im2col3x3F16, p.rowGemvF16,
 		p.gemv, p.gemvV4, p.gemvV4W32, p.gemvV4F16, p.gemvV4W32F16, p.im2col3x3, p.dwConv3x3, p.dwConv3x3Tile16, p.dwConv3x3Tile24, p.dwConv3x3Tile24F16, p.dwConv3x3Tile24F16Mean, p.chanAffine, p.chanAffineV4, p.chanAffineV4F16, p.chanAffineV4Out16, p.reduceMean, p.reduceMeanV4, p.reduceMeanV4In16,
-		p.resize, p.resizeF16, p.pad2d, p.maxPool3x3, p.layerNorm, p.layerNormW32, p.layerNormV4D512W32, p.softmax, p.softmaxD128W32, p.softmaxTopK5, p.flashDiffAttn, p.flashDiffAttnCoopF16,
+		p.resize, p.resizeF16, p.pad2d, p.maxPool3x3, p.layerNorm, p.layerNormW32, p.layerNormV4D512W32, p.softmax, p.softmaxD128W32, p.softmaxTopK5, p.flashDiffAttn, p.flashDiffAttnCoopF16, p.swiGLUSplitV4, p.swiGLUSplitV4F16,
 		p.unpackBGRU8, p.packDetPeaks,
 		p.transpose, p.modI64, p.gatherA0, p.gatherSc,
 	} {
@@ -1421,7 +1441,7 @@ func LoadSessionWithBatchOnQueue(ctx *vk.Context, pipes *Pipelines, modelPath st
 	}
 
 	maxScratch := uint64(0)
-	tensorF16 := planTensorF16(g, si, useCoopF16)
+	tensorF16 := planTensorF16(g, si, useCoopF16, len(wtFP8Locs) == 0)
 	for step, n := range g.Nodes {
 		stepIdx := step + 1
 		for _, inp := range n.Inputs {
@@ -3578,7 +3598,11 @@ func (s *Session) recordNodes(
 				addrA := s.scratchBuf.BDA
 				szA := uint64(batchA * M * kPad * 2)
 				scrRA := rangeFor(s.scratchBuf, 0, szA, false)
-				if !(castCache.valid && !castCache.isFP8 && castCache.srcName == n.Inputs[0] &&
+				if tensorF16 != nil && tensorF16[n.Inputs[0]] && K == kPad {
+					addrA = locOf(n.Inputs[0]).bda
+					scrRA = tRange(n.Inputs[0])
+					szA = 0
+				} else if !(castCache.valid && !castCache.isFP8 && castCache.srcName == n.Inputs[0] &&
 					castCache.rows == M && castCache.cols == K &&
 					castCache.rowsPad == M && castCache.colsPad == kPad && castCache.batch == batchA) {
 					if prof != nil {
@@ -3656,6 +3680,28 @@ func (s *Session) recordNodes(
 				}
 				emitFP32GEMM(locOf(n.Inputs[0]).bda, locOf(n.Inputs[1]).bda, biasBDA, outL.bda, resBDA, M, N, K, strideA, strideB, M*N, batch, biasMode, actMode, []memRange{tRange(n.Inputs[0]), tRange(n.Inputs[1]), biasR, resR}, []memRange{outR})
 			}
+
+		case "SwiGLUSplit":
+			halfDim := uint32(outVI.Shape[len(outVI.Shape)-1])
+			rows := outN / halfDim
+			outF16 := tensorF16 != nil && tensorF16[outName]
+			spc := spirv.SwiGLUSplitPC{
+				AddrSrc: locOf(n.Inputs[0]).bda, AddrDst: outL.bda,
+				Rows: rows, HalfDim: halfDim,
+			}
+			if prof != nil {
+				outB := uint64(outN) * 4
+				if outF16 {
+					outB = uint64(outN) * 2
+				}
+				prof.SetDetail(fmt.Sprintf("swiglu_split[R=%d,D=%d]", rows, halfDim), 0, uint64(outN)*8+outB)
+			}
+			beforeDispatch([]memRange{tRange(n.Inputs[0])}, []memRange{outR})
+			pipe := p.swiGLUSplitV4
+			if outF16 {
+				pipe = p.swiGLUSplitV4F16
+			}
+			ctx.CmdBindDispatch(cb, pipe, unsafe.Pointer(&spc), uint32(unsafe.Sizeof(spc)), (rows*(halfDim/4)+255)/256, 1, 1)
 
 		case "FlashDiffAttn":
 			B := uint32(outVI.Shape[0])

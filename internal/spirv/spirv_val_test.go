@@ -84,6 +84,8 @@ func TestAllKernelsPassSpirvVal(t *testing.T) {
 		{"gemv_v4", BuildGEMVVec4},
 		{"flash_diff_attn", BuildFlashDiffAttn},
 		{"flash_diff_attn_coop_f16", BuildFlashDiffAttnCoopF16},
+		{"swiglu_split_v4", func() []uint32 { return BuildSwiGLUSplitVec4(false) }},
+		{"swiglu_split_v4_f16", func() []uint32 { return BuildSwiGLUSplitVec4(true) }},
 		{"cast_f32_to_fp8_row", BuildCastF32ToFP8PerRow},
 		{"cast_f16_mul_to_fp8_col", BuildCastF16MulToFP8PerCol},
 		{"cast_f32_mul_to_fp8_col", BuildCastF32MulToFP8PerCol},
