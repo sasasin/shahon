@@ -106,9 +106,11 @@ func buildCoopGEMMFP8xFP8(tileMode int, splitK, outF16Epi bool) []uint32 {
 	tMatC := kb.M.TypeCoopMatrix(kb.TF32, kb.CScopeSub, c16, c16, cUseC)
 	cNullC := kb.M.ConstantNull(tMatC)
 
-	smALen := max(tileMSize*20, subCount*256)
-	smemA, ptrSA := kb.DeclareWorkgroupU32(smALen)
-	smemB, ptrSB := kb.DeclareWorkgroupU32(64 * smBStride)
+	smALen := tileMSize * 20
+	smBLen := 64 * smBStride
+	smLen := max(smALen+smBLen, subCount*256)
+	smem, ptrS := kb.DeclareWorkgroupU32(smLen)
+	smBOff := kb.M.ConstantU32(kb.TU32, smALen)
 
 	kb.BeginMain(localX)
 
@@ -230,7 +232,7 @@ func buildCoopGEMMFP8xFP8(tileMode int, splitK, outF16Epi bool) []uint32 {
 	var smBBase [2]uint32
 	for r := uint32(0); r < bLoads; r++ {
 		rLoc := kb.IAdd(ldBRow0, kb.M.ConstantU32(kb.TU32, r*bStepRows))
-		smBBase[r] = kb.IAdd(kb.IMul(rLoc, cSmBStride), ldBColU32)
+		smBBase[r] = kb.IAdd(smBOff, kb.IAdd(kb.IMul(rLoc, cSmBStride), ldBColU32))
 	}
 	bRow0OffV4 := kb.IMul(ldBRow0, nPadDiv16)
 	bStepV4 := kb.IMul(kb.M.ConstantU32(kb.TU32, bStepRows), nPadDiv16)
@@ -241,7 +243,7 @@ func buildCoopGEMMFP8xFP8(tileMode int, splitK, outF16Epi bool) []uint32 {
 		mOff := kb.IMul(kb.IAdd(subMInWG, kb.M.ConstantU32(kb.TU32, hm*16)), c20)
 		for ks := uint32(0); ks < 4; ks++ {
 			ptrA[hm][ks] = kb.M.NewID()
-			kb.M.Op(OpAccessChain, ptrSA, ptrA[hm][ks], smemA, kb.IAdd(mOff, kb.M.ConstantU32(kb.TU32, ks*4)))
+			kb.M.Op(OpAccessChain, ptrS, ptrA[hm][ks], smem, kb.IAdd(mOff, kb.M.ConstantU32(kb.TU32, ks*4)))
 		}
 	}
 	ptrB := make([][4]uint32, hnCount)
@@ -249,7 +251,7 @@ func buildCoopGEMMFP8xFP8(tileMode int, splitK, outF16Epi bool) []uint32 {
 		nColU32 := kb.IAdd(kb.Shr(subNInWG, kb.C2), kb.M.ConstantU32(kb.TU32, hn*4)) // 16 fp8 = 4 u32
 		for ks := uint32(0); ks < 4; ks++ {
 			ptrB[hn][ks] = kb.M.NewID()
-			kb.M.Op(OpAccessChain, ptrSB, ptrB[hn][ks], smemB, kb.IAdd(kb.IMul(kb.M.ConstantU32(kb.TU32, ks*16), cSmBStride), nColU32))
+			kb.M.Op(OpAccessChain, ptrS, ptrB[hn][ks], smem, kb.IAdd(smBOff, kb.IAdd(kb.IMul(kb.M.ConstantU32(kb.TU32, ks*16), cSmBStride), nColU32)))
 		}
 	}
 
@@ -296,11 +298,11 @@ func buildCoopGEMMFP8xFP8(tileMode int, splitK, outF16Epi bool) []uint32 {
 		kStartV4 := kb.Shr(kStart, kb.C4)
 		bBaseStart := kb.IAdd(kb.IMul(kStart, nPadDiv16), bRow0OffV4)
 		for r := uint32(0); r < aLoads; r++ {
-			kb.storeV4U32ToLDS(smemA, ptrSA, smABase[r], kb.LoadVec4U32(aRowBuf[r], kStartV4))
+			kb.storeV4U32ToLDS(smem, ptrS, smABase[r], kb.LoadVec4U32(aRowBuf[r], kStartV4))
 		}
-		kb.storeV4U32ToLDS(smemB, ptrSB, smBBase[0], kb.LoadVec4U32(bColBuf, bBaseStart))
+		kb.storeV4U32ToLDS(smem, ptrS, smBBase[0], kb.LoadVec4U32(bColBuf, bBaseStart))
 		if bLoads == 2 {
-			kb.storeV4U32ToLDS(smemB, ptrSB, smBBase[1], kb.LoadVec4U32(bColBuf, kb.IAdd(bBaseStart, bStepV4)))
+			kb.storeV4U32ToLDS(smem, ptrS, smBBase[1], kb.LoadVec4U32(bColBuf, kb.IAdd(bBaseStart, bStepV4)))
 		}
 		kb.WorkgroupBarrier()
 
@@ -320,13 +322,13 @@ func buildCoopGEMMFP8xFP8(tileMode int, splitK, outF16Epi bool) []uint32 {
 			}
 			emitWMMA()
 			kb.WorkgroupBarrier()
-			kb.storeV4U32ToLDS(smemA, ptrSA, smABase[0], pA0)
+			kb.storeV4U32ToLDS(smem, ptrS, smABase[0], pA0)
 			if aLoads == 2 {
-				kb.storeV4U32ToLDS(smemA, ptrSA, smABase[1], pA1)
+				kb.storeV4U32ToLDS(smem, ptrS, smABase[1], pA1)
 			}
-			kb.storeV4U32ToLDS(smemB, ptrSB, smBBase[0], pB0)
+			kb.storeV4U32ToLDS(smem, ptrS, smBBase[0], pB0)
 			if bLoads == 2 {
-				kb.storeV4U32ToLDS(smemB, ptrSB, smBBase[1], pB1)
+				kb.storeV4U32ToLDS(smem, ptrS, smBBase[1], pB1)
 			}
 			kb.WorkgroupBarrier()
 		})
@@ -334,10 +336,10 @@ func buildCoopGEMMFP8xFP8(tileMode int, splitK, outF16Epi bool) []uint32 {
 	})
 	kb.WorkgroupBarrier()
 
-	// Epilogue aliasing smemC onto smemA.
+	// Epilogue aliasing smemC onto smem[0 .. subCount*256).
 	subCBase := kb.IMul(subID, c256)
 	ptrSubC := kb.M.NewID()
-	kb.M.Op(OpAccessChain, ptrSA, ptrSubC, smemA, subCBase)
+	kb.M.Op(OpAccessChain, ptrS, ptrSubC, smem, subCBase)
 
 	for hm := uint32(0); hm < hmCount; hm++ {
 		for hn := uint32(0); hn < hnCount; hn++ {
@@ -363,8 +365,8 @@ func buildCoopGEMMFP8xFP8(tileMode int, splitK, outF16Epi bool) []uint32 {
 					nGlob1 := kb.IAdd(nGlob0, kb.C1)
 					kb.If(kb.LogAnd(kb.ULt(mGlob, M), kb.ULt(nGlob0, NPad)), func() {
 						ldsIdx := kb.IAdd(subCBase, kb.Shl(pairIdx, kb.C1))
-						a0 := kb.U32BitsToF32(kb.LoadSharedU32(smemA, ptrSA, ldsIdx))
-						a1 := kb.U32BitsToF32(kb.LoadSharedU32(smemA, ptrSA, kb.IAdd(ldsIdx, kb.C1)))
+						a0 := kb.U32BitsToF32(kb.LoadSharedU32(smem, ptrS, ldsIdx))
+						a1 := kb.U32BitsToF32(kb.LoadSharedU32(smem, ptrS, kb.IAdd(ldsIdx, kb.C1)))
 						sA := kb.DeclareLocal(kb.TF32)
 						kb.StoreLocal(sA, scaleScalar)
 						kb.If(hasScaleA, func() {
@@ -425,7 +427,7 @@ func buildCoopGEMMFP8xFP8(tileMode int, splitK, outF16Epi bool) []uint32 {
 					nGlob := kb.IAdd(tileN, kb.IAdd(subNInWG, kb.IAdd(kb.M.ConstantU32(kb.TU32, hn*16), lc)))
 					kb.If(kb.LogAnd(kb.ULt(mGlob, M), kb.ULt(nGlob, N)), func() {
 						acc := kb.DeclareLocal(kb.TF32)
-						kb.StoreLocal(acc, kb.U32BitsToF32(kb.LoadSharedU32(smemA, ptrSA, kb.IAdd(subCBase, idx256))))
+						kb.StoreLocal(acc, kb.U32BitsToF32(kb.LoadSharedU32(smem, ptrS, kb.IAdd(subCBase, idx256))))
 						sVal := kb.DeclareLocal(kb.TF32)
 						kb.StoreLocal(sVal, scaleScalar)
 						kb.If(hasScaleA, func() {

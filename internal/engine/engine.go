@@ -2651,7 +2651,7 @@ func (s *Session) recordNodes(
 							StrideA: cout * cinPad, StrideB: cinPad * ntPadTotal, StrideC: cout * ntPadTotal,
 						}
 						beforeDispatch([]memRange{scrVR}, []memRange{scrMR})
-						if cout >= 128 && gemmN >= 128 && cout%128 != 0 && cout%64 == 0 && ((gemmN+127)/128)*((cout+63)/64)*16 >= 64 {
+						if cout >= 64 && gemmN >= 128 && cout%64 == 0 && ((gemmN+127)/128)*((cout+63)/64)*16 >= 64 {
 							ctx.CmdBindDispatch(cb, p.gemmCoopF16_64x128_F16, unsafe.Pointer(&gpc), uint32(unsafe.Sizeof(gpc)), (gemmN+127)/128, (cout+63)/64, 16)
 						} else if cout >= 128 && gemmN >= 128 && ((gemmN+127)/128)*((cout+127)/128)*16 >= 64 {
 							ctx.CmdBindDispatch(cb, p.gemmCoopF16_128_F16, unsafe.Pointer(&gpc), uint32(unsafe.Sizeof(gpc)), (gemmN+127)/128, (cout+127)/128, 16)
