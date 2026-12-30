@@ -107,6 +107,7 @@ func TestAllKernelsPassSpirvVal(t *testing.T) {
 		{"coop_gemm_f16_64x128_f16", BuildCoopGEMMF16xF16_64x128_OutF16},
 		{"coop_gemm_f16_128_f16", BuildCoopGEMMF16xF16_128x128_OutF16},
 		{"coop_gemm_f16_sk_64", BuildCoopGEMMF16xF16SplitK_64x64},
+		{"coop_gemm_f16_sk_64_inscale", BuildCoopGEMMF16xF16SplitK_64x64_InScale},
 		{"reduce_splitk_v4", BuildReduceSplitKVec4},
 		{"gemv_v4_w32", BuildGEMVVec4Wave32},
 
@@ -131,6 +132,7 @@ func TestAllKernelsPassSpirvVal(t *testing.T) {
 		{"conv3x3_f16_sk_64x128_in16", BuildImplicitConv3x3F16SplitK_64x128_InF16},
 		{"reduce_splitk_v4_f16", BuildReduceSplitKVec4F16},
 		{"dw_conv3x3_t24_f16", BuildDepthwiseConv3x3Tile24F16},
+		{"dw_conv3x3_t24_f16_mean", BuildDepthwiseConv3x3Tile24F16Mean},
 		{"conv3x3_smallm_t16_in16", BuildDirectConv3x3SmallMTile16InF16},
 		{"conv3x3_smallm_t8_in16", BuildDirectConv3x3SmallMTile8InF16},
 		{"channel_mul_v4_f16", BuildChannelMulVec4F16},

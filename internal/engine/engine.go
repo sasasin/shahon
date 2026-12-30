@@ -287,6 +287,7 @@ type Pipelines struct {
 	gemmCoopF16_128x64_F16Epi *vk.ComputePipeline
 	gemmCoopF16_64x128_F16Epi *vk.ComputePipeline
 	gemmCoopF16SplitK_64  *vk.ComputePipeline
+	gemmCoopF16SplitK_64_InScale *vk.ComputePipeline
 	castF32ToFP8Row       *vk.ComputePipeline
 	castF16MulToFP8Col    *vk.ComputePipeline
 	castF32MulToFP8Col    *vk.ComputePipeline
@@ -335,7 +336,8 @@ type Pipelines struct {
 	dwConv3x3             *vk.ComputePipeline
 	dwConv3x3Tile16       *vk.ComputePipeline
 	dwConv3x3Tile24       *vk.ComputePipeline
-	dwConv3x3Tile24F16    *vk.ComputePipeline
+	dwConv3x3Tile24F16     *vk.ComputePipeline
+	dwConv3x3Tile24F16Mean *vk.ComputePipeline
 	chanAffine            *vk.ComputePipeline
 	chanAffineV4          *vk.ComputePipeline
 	chanAffineV4F16       *vk.ComputePipeline
@@ -558,7 +560,9 @@ func NewPipelines(ctx *vk.Context) (*Pipelines, error) {
 			{&p.gemmCoopF16_128_F16Epi, spirv.BuildCoopGEMMF16xF16_128x128_OutF16Epi(), uint32(unsafe.Sizeof(spirv.CoopGEMMF16PC{})), 32, "gemm_coop_f16_128_f16_epi"},
 			{&p.gemmCoopF16_128x64_F16Epi, spirv.BuildCoopGEMMF16xF16_128x64_OutF16Epi(), uint32(unsafe.Sizeof(spirv.CoopGEMMF16PC{})), 32, "gemm_coop_f16_128x64_f16_epi"},
 			{&p.gemmCoopF16_64x128_F16Epi, spirv.BuildCoopGEMMF16xF16_64x128_OutF16Epi(), uint32(unsafe.Sizeof(spirv.CoopGEMMF16PC{})), 32, "gemm_coop_f16_64x128_f16_epi"},
+			{&p.dwConv3x3Tile24F16Mean, spirv.BuildDepthwiseConv3x3Tile24F16Mean(), uint32(unsafe.Sizeof(spirv.DepthwiseConv3x3MeanPC{})), 32, "dw_conv3x3_t24_f16_mean"},
 			{&p.gemmCoopF16SplitK_64, spirv.BuildCoopGEMMF16xF16SplitK_64x64(), uint32(unsafe.Sizeof(spirv.CoopGEMMF16PC{})), 32, "gemm_coop_f16_sk_64"},
+			{&p.gemmCoopF16SplitK_64_InScale, spirv.BuildCoopGEMMF16xF16SplitK_64x64_InScale(), uint32(unsafe.Sizeof(spirv.CoopGEMMF16PC{})), 32, "gemm_coop_f16_sk_64_inscale"},
 			{&p.winogradInF2x2, spirv.BuildWinogradInF2x2(), uint32(unsafe.Sizeof(spirv.WinogradInF2x2PC{})), 0, "winograd_in_f2x2"},
 			{&p.winogradInF2x2In16, spirv.BuildWinogradInF2x2InF16(), uint32(unsafe.Sizeof(spirv.WinogradInF2x2PC{})), 0, "winograd_in_f2x2_in16"},
 			{&p.winogradOutF2x2, spirv.BuildWinogradOutF2x2(), uint32(unsafe.Sizeof(spirv.WinogradOutF2x2PC{})), 0, "winograd_out_f2x2"},
@@ -643,7 +647,7 @@ func (p *Pipelines) Close() {
 		p.gemm, p.gemmCoopF16_64, p.gemmCoopF16_128, p.gemmCoopF16_128x64, p.gemmCoopF16_64x128,
 		p.gemmCoopF16_64_F16, p.gemmCoopF16_64x128_F16, p.gemmCoopF16_128_F16,
 		p.gemmCoopF16_64_F16Epi, p.gemmCoopF16_128_F16Epi, p.gemmCoopF16_128x64_F16Epi, p.gemmCoopF16_64x128_F16Epi,
-		p.gemmCoopF16SplitK_64, p.castF32ToFP8Row, p.castF16MulToFP8Col, p.castF32MulToFP8Col,
+		p.gemmCoopF16SplitK_64, p.gemmCoopF16SplitK_64_InScale, p.castF32ToFP8Row, p.castF16MulToFP8Col, p.castF32MulToFP8Col,
 		p.gemmCoopFP8_64, p.gemmCoopFP8_128x64, p.gemmCoopFP8_64x128,
 		p.gemmCoopFP8_64_F16Epi, p.gemmCoopFP8_128x64_F16Epi, p.gemmCoopFP8_64x128_F16Epi, p.gemmCoopFP8SplitK_64,
 		p.winogradInF2x2, p.winogradInF2x2In16, p.winogradOutF2x2, p.winogradOutF2x2Out16,
@@ -652,7 +656,7 @@ func (p *Pipelines) Close() {
 		p.conv3x3F16SplitK_64, p.conv3x3F16SplitK_128, p.conv3x3F16SplitK_64x128,
 		p.conv3x3F16SplitK_64_In16, p.conv3x3F16SplitK_128_In16, p.conv3x3F16SplitK_64x128_In16,
 		p.reduceSplitK, p.reduceSplitKV4, p.reduceSplitKV4F16, p.conv3x3SmallM, p.conv3x3SmallMT16, p.conv3x3SmallMT8In16, p.castF16Pad, p.castF16PadV4, p.im2col3x3F16, p.rowGemvF16,
-		p.gemv, p.gemvV4, p.gemvV4W32, p.im2col3x3, p.dwConv3x3, p.dwConv3x3Tile16, p.dwConv3x3Tile24, p.dwConv3x3Tile24F16, p.chanAffine, p.chanAffineV4, p.chanAffineV4F16, p.chanAffineV4Out16, p.reduceMean, p.reduceMeanV4, p.reduceMeanV4In16,
+		p.gemv, p.gemvV4, p.gemvV4W32, p.im2col3x3, p.dwConv3x3, p.dwConv3x3Tile16, p.dwConv3x3Tile24, p.dwConv3x3Tile24F16, p.dwConv3x3Tile24F16Mean, p.chanAffine, p.chanAffineV4, p.chanAffineV4F16, p.chanAffineV4Out16, p.reduceMean, p.reduceMeanV4, p.reduceMeanV4In16,
 		p.resize, p.resizeF16, p.pad2d, p.maxPool3x3, p.layerNorm, p.layerNormW32, p.layerNormV4D512W32, p.softmax, p.softmaxD128W32, p.softmaxTopK5, p.flashDiffAttn, p.flashDiffAttnCoopF16,
 		p.unpackBGRU8, p.packDetPeaks,
 		p.transpose, p.modI64, p.gatherA0, p.gatherSc,
@@ -709,6 +713,7 @@ type sessionPlan struct {
 	wtFP8Locs     map[string]tensorLoc
 	wtFP8ScaleLoc map[string]tensorLoc
 	fusedInScale  map[string]string // convOutName -> scaleK tensor name (fused SE ChanMul)
+	fusedMeanOut  map[string]string // dwOutName -> meanOutName (fused 24x24 DWConv3x3 + ReduceMean)
 	bnScaleLoc    map[string]tensorLoc
 	bnBiasLoc     map[string]tensorLoc
 	tensorF16     map[string]bool
@@ -915,12 +920,13 @@ func LoadSessionWithBatchOnQueue(ctx *vk.Context, pipes *Pipelines, modelPath st
 	}
 	s.useFP8Tr = useFP8Tr
 	fusedInScale := make(map[string]string)
-	if fp8DetScope != "" && useCoopF16 {
-		// Dynamically fuse SE ChanMul(x, s) -> FP8-eligible Conv1x1 without modifying FP32 path.
+	fusedMeanOut := make(map[string]string)
+	if useCoopF16 {
 		uses := buildUseCounts(g)
-		byOut, consumers := buildNodeIndex(g)
+		byOut, _ := buildNodeIndex(g)
 		removed := make([]bool, len(g.Nodes))
-		for i, n := range g.Nodes {
+		// 1. Dynamically fuse SE ChanMul(x, s) -> FP8 Conv1x1 or FP16 Split-K Conv1x1.
+		for _, n := range g.Nodes {
 			if n.OpType != "Conv" || len(n.Outputs) != 1 || len(n.Inputs) < 2 {
 				continue
 			}
@@ -933,7 +939,9 @@ func LoadSessionWithBatchOnQueue(ctx *vk.Context, pipes *Pipelines, modelPath st
 			M := int(wVI.Shape[0])
 			K := int(xVI.Shape[1])
 			N := int(outVI.Shape[2] * outVI.Shape[3])
-			if !fp8DetConvEligible(fp8DetScope, M, N, K) {
+			fp8Elig := fp8DetConvEligible(fp8DetScope, M, N, K)
+			fp16SK := !fp8Elig && K%32 == 0 && N%8 == 0 && chooseConv1x1SplitK(uint32(M), uint32(N), uint32(K)) > 1
+			if !fp8Elig && !fp16SK {
 				continue
 			}
 			mulIdx, ok := byOut[n.Inputs[0]]
@@ -945,15 +953,80 @@ func LoadSessionWithBatchOnQueue(ctx *vk.Context, pipes *Pipelines, modelPath st
 				continue
 			}
 			if _, _, swap, isCM := isChanMulShape(si.Values[mn.Inputs[0]].Shape, si.Values[mn.Inputs[1]].Shape); isCM {
-				_ = consumers
-				_ = i
 				xName, sName := mn.Inputs[0], mn.Inputs[1]
 				if swap {
 					xName, sName = mn.Inputs[1], mn.Inputs[0]
 				}
+				// For FP16 Split-K InScale, require producer to stay FP16 (DWConv3x3 24x24/48x48).
+				if fp16SK {
+					pIdx, hasP := byOut[xName]
+					if !hasP {
+						continue
+					}
+					pn := g.Nodes[pIdx]
+					if pn.OpType != "Conv" || len(pn.Inputs) < 2 {
+						continue
+					}
+					pxVI := si.Values[pn.Inputs[0]]
+					pwVI := si.Values[pn.Inputs[1]]
+					poVI := si.Values[pn.Outputs[0]]
+					if pn.AttrInt("group", 1) != pxVI.Shape[1] || pxVI.Shape[1] != pwVI.Shape[0] || pwVI.Shape[2] != 3 || pwVI.Shape[3] != 3 {
+						continue
+					}
+					psH := int64(1)
+					if st := pn.AttrInts("strides"); len(st) >= 1 {
+						psH = st[0]
+					}
+					ppT := int64(0)
+					if pd := pn.AttrInts("pads"); len(pd) >= 1 {
+						ppT = pd[0]
+					}
+					if psH != 1 || ppT != 1 || poVI.Shape[2] != pxVI.Shape[2] || poVI.Shape[3] != pxVI.Shape[3] ||
+						pxVI.Shape[2] < 24 || pxVI.Shape[3] < 24 || pxVI.Shape[3]%2 != 0 || (poVI.Shape[2]*poVI.Shape[3])%8 != 0 {
+						continue
+					}
+				}
 				n.Inputs[0] = xName
 				fusedInScale[n.Outputs[0]] = sName
 				removed[mulIdx] = true
+			}
+		}
+		// 2. Dynamically fuse DWConv3x3(24x24, s=1, p=1) -> ReduceMean(HW).
+		for i, n := range g.Nodes {
+			if removed[i] || n.OpType != "ReduceMean" || len(n.Outputs) != 1 || len(n.Inputs) < 1 {
+				continue
+			}
+			inName := n.Inputs[0]
+			inVI := si.Values[inName]
+			if len(inVI.Shape) != 4 || inVI.Shape[2] != 24 || inVI.Shape[3] != 24 {
+				continue
+			}
+			dwIdx, ok := byOut[inName]
+			if !ok || removed[dwIdx] {
+				continue
+			}
+			dn := g.Nodes[dwIdx]
+			if dn.OpType != "Conv" || len(dn.Outputs) != 1 || len(dn.Inputs) < 2 {
+				continue
+			}
+			if _, already := fusedMeanOut[inName]; already {
+				continue
+			}
+			xVI := si.Values[dn.Inputs[0]]
+			wVI := si.Values[dn.Inputs[1]]
+			cin := xVI.Shape[1]
+			sH := dn.AttrInt("strides", 1)
+			if st := dn.AttrInts("strides"); len(st) >= 1 {
+				sH = st[0]
+			}
+			pT := int64(0)
+			if pd := dn.AttrInts("pads"); len(pd) >= 1 {
+				pT = pd[0]
+			}
+			if dn.AttrInt("group", 1) == cin && cin == wVI.Shape[0] && wVI.Shape[2] == 3 && wVI.Shape[3] == 3 &&
+				sH == 1 && pT == 1 && xVI.Shape[2] == 24 && xVI.Shape[3] == 24 {
+				fusedMeanOut[inName] = n.Outputs[0]
+				removed[i] = true
 			}
 		}
 		compactNodes(g, removed)
@@ -1312,6 +1385,11 @@ func LoadSessionWithBatchOnQueue(ctx *vk.Context, pipes *Pipelines, modelPath st
 			cin := int(xVI.Shape[1])
 			bSize := max(1, int(xVI.Shape[0]))
 			oHW := int(outVI.Shape[2] * outVI.Shape[3])
+			if meanName, ok := fusedMeanOut[outName]; ok {
+				if mVI, okM := si.Values[meanName]; okM {
+					ensureAlloc(meanName, uint64(numElems(mVI.Shape)*tensorElemBytes(tensorF16, meanName, mVI.DataType)), stepIdx)
+				}
+			}
 			if group == 1 {
 				if kH == 1 && kW == 1 {
 					if useCoopF16 && oHW > 1 {
@@ -1536,6 +1614,7 @@ func LoadSessionWithBatchOnQueue(ctx *vk.Context, pipes *Pipelines, modelPath st
 		wtFP8Locs:     wtFP8Locs,
 		wtFP8ScaleLoc: wtFP8ScaleLoc,
 		fusedInScale:  fusedInScale,
+		fusedMeanOut:  fusedMeanOut,
 		bnScaleLoc:    bnScaleLoc,
 		bnBiasLoc:     bnBiasLoc,
 		tensorF16:     tensorF16,
@@ -2498,10 +2577,22 @@ func (s *Session) recordNodes(
 						sk = chooseConv1x1SplitK(M, N, kPad)
 					}
 					if sk > 1 {
+						skName := s.plan.fusedInScale[outName]
 						partStride := sk * M * N
 						partBytes := uint64(B) * uint64(partStride) * 4
 						partAddr := s.scratchBuf.BDA + castSz
 						partR := rangeFor(s.scratchBuf, castSz, partBytes, false)
+						var skAddr uint64
+						reads := []memRange{bReadR}
+						pipeSK := p.gemmCoopF16SplitK_64
+						if skName != "" {
+							if !directF16 {
+								return fmt.Errorf("fusedInScale on FP16 SplitK Conv1x1 requires directF16 for %q", outName)
+							}
+							skAddr = locOf(skName).bda
+							reads = append(reads, tRange(skName))
+							pipeSK = p.gemmCoopF16SplitK_64_InScale
+						}
 						if prof != nil {
 							flops := uint64(B) * 2 * uint64(M) * uint64(N) * uint64(K)
 							bytes := 2*uint64(M)*uint64(kPad) + uint64(B)*2*uint64(kPad)*uint64(nPad) + partBytes
@@ -2521,9 +2612,10 @@ func (s *Session) recordNodes(
 							M: M, N: N, KPad: kPad, NPad: nPad,
 							StrideA: 0, StrideB: pcStrideB, StrideC: pcStrideC,
 							BiasMode: hasBias, ActMode: actMode, SplitK: pcSplitK,
+							AddrRes: skAddr,
 						}
-						beforeDispatch([]memRange{bReadR}, []memRange{partR})
-						ctx.CmdBindDispatch(cb, p.gemmCoopF16SplitK_64, unsafe.Pointer(&gpc), uint32(unsafe.Sizeof(gpc)), (N+63)/64, (M+63)/64, sk*B)
+						beforeDispatch(reads, []memRange{partR})
+						ctx.CmdBindDispatch(cb, pipeSK, unsafe.Pointer(&gpc), uint32(unsafe.Sizeof(gpc)), (N+63)/64, (M+63)/64, sk*B)
 						for bi := uint64(0); bi < uint64(B); bi++ {
 							yOffI := bi * yBatchBytes
 							yAddrI := outL.bda + yOffI
@@ -2561,6 +2653,32 @@ func (s *Session) recordNodes(
 				tot := cout * oH * oW
 				xBatchBytes := batchStrideBytes(n.Inputs[0], uint64(cin)*uint64(iH)*uint64(iW)*inElemB)
 				yBatchBytes := batchStrideBytes(outName, uint64(cout)*uint64(oH)*uint64(oW)*outElemB)
+				meanName := s.plan.fusedMeanOut[outName]
+				if meanName != "" && inF16 && outF16 && sH == 1 && pT == 1 && oH == 24 && oW == 24 && iH == 24 && iW == 24 {
+					meanL := locOf(meanName)
+					if prof != nil {
+						flops := uint64(B) * 2 * uint64(cin) * 9 * uint64(oH) * uint64(oW)
+						bytes := uint64(B)*inElemB*uint64(cin)*uint64(iH)*uint64(iW) + 4*uint64(cin)*9 + uint64(B)*outElemB*uint64(cin)*uint64(oH)*uint64(oW) + uint64(B)*uint64(cin)*4
+						prof.SetDetail(fmt.Sprintf("dw3x3_mean[C=%d,24x24]", cin), flops, bytes)
+					}
+					beforeDispatch([]memRange{xR, tRange(n.Inputs[1]), biasR}, []memRange{outR, tRange(meanName)})
+					for bi := uint64(0); bi < uint64(B); bi++ {
+						pc := spirv.DepthwiseConv3x3MeanPC{
+							DepthwiseConv3x3PC: spirv.DepthwiseConv3x3PC{
+								AddrX: xL.bda + bi*xBatchBytes,
+								AddrW: wL.bda, AddrBias: biasBDA,
+								AddrY: outL.bda + bi*yBatchBytes,
+								C: cin, IH: iH, IW: iW, OH: oH, OW: oW, Stride: sH, Pad: pT, HasBias: hasBias, ActMode: actMode,
+							},
+							AddrMean: meanL.bda + bi*uint64(cin)*4,
+						}
+						ctx.CmdBindDispatch(cb, p.dwConv3x3Tile24F16Mean, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), 1, 1, cin)
+					}
+					continue
+				}
+				if meanName != "" {
+					return fmt.Errorf("fusedMeanOut requires FP16 24x24 DWConv3x3 for %q (inF16=%v outF16=%v)", outName, inF16, outF16)
+				}
 				if prof != nil {
 					flops := uint64(B) * 2 * uint64(cin) * 9 * uint64(oH) * uint64(oW)
 					bytes := uint64(B)*inElemB*uint64(cin)*uint64(iH)*uint64(iW) + 4*uint64(cin)*9 + uint64(B)*outElemB*uint64(cin)*uint64(oH)*uint64(oW)

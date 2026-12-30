@@ -777,8 +777,14 @@ func BuildReduceSplitKVec4F16() []uint32 {
 	return kb.EndMain()
 }
 
+// DepthwiseConv3x3MeanPC extends DepthwiseConv3x3PC with an optional [C] FP32 ReduceMean output buffer (80 bytes).
+type DepthwiseConv3x3MeanPC struct {
+	DepthwiseConv3x3PC
+	AddrMean uint64
+}
+
 // BuildDepthwiseConv3x3Tile24F16 is the FP16 I/O variant of BuildDepthwiseConv3x3Tile24.
-// Requires even OW and 4B-aligned Y. Computes 2 horizontal pixels per thread with packed u32 stores.
+// Requires even OW and 4B-aligned X/Y. Loads interior 24x24 pairs with LoadU32 and computes 2 horizontal pixels/thread.
 // Dispatch: gx = (OW+23)/24, gy = (OH+23)/24, gz = C, local_size_x = 256.
 func BuildDepthwiseConv3x3Tile24F16() []uint32 {
 	types := []uint32{
@@ -790,7 +796,9 @@ func BuildDepthwiseConv3x3Tile24F16() []uint32 {
 	smemX, ptrSX := kb.DeclareWorkgroupF32(26 * 26)
 	kb.BeginMain(256)
 
-	xBufU16 := kb.U64ToBuf(kb.PtrBufU16, kb.LoadPC(0, kb.TU64))
+	xAddr := kb.LoadPC(0, kb.TU64)
+	xBufU16 := kb.U64ToBuf(kb.PtrBufU16, xAddr)
+	xBufU32 := kb.U64ToBuf(kb.PtrBufU32, xAddr)
 	wBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(1, kb.TU64))
 	bBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(2, kb.TU64))
 	yBufU32 := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(3, kb.TU64))
@@ -800,12 +808,12 @@ func BuildDepthwiseConv3x3Tile24F16() []uint32 {
 	actMode := kb.LoadPC(12, kb.TU32)
 
 	c12 := kb.M.ConstantU32(kb.TU32, 12)
-	c26 := kb.M.ConstantU32(kb.TU32, 26)
 	c24 := kb.M.ConstantU32(kb.TU32, 24)
+	c25 := kb.M.ConstantU32(kb.TU32, 25)
+	c26 := kb.M.ConstantU32(kb.TU32, 26)
 	c256 := kb.M.ConstantU32(kb.TU32, 256)
 	c288 := kb.M.ConstantU32(kb.TU32, 288)
-	c512 := kb.M.ConstantU32(kb.TU32, 512)
-	c676 := kb.M.ConstantU32(kb.TU32, 676)
+	c100 := kb.M.ConstantU32(kb.TU32, 100)
 	c0s := kb.M.ConstantS32(kb.TS32, 0)
 	c1s := kb.M.ConstantS32(kb.TS32, 1)
 	iHS := kb.S32ToS32(iH)
@@ -818,14 +826,60 @@ func BuildDepthwiseConv3x3Tile24F16() []uint32 {
 	iHW := kb.IMul(iH, iW)
 	iWHalf := kb.Shr(iW, kb.C1)
 	xBase := kb.IMul(c, iHW)
-	yBase := kb.IMul(c, kb.IMul(iH, iWHalf))
+	xBaseU32 := kb.IMul(c, kb.IMul(iH, iWHalf))
+	yBase := xBaseU32
 	wBase := kb.IMul(c, kb.M.ConstantU32(kb.TU32, 9))
 
-	loadHalo := func(idx uint32) {
-		sy := kb.UDiv(idx, c26)
-		sx := kb.UMod(idx, c26)
-		ihS := kb.SSub(kb.S32ToS32(kb.IAdd(tileY, sy)), c1s)
-		iwS := kb.SSub(kb.S32ToS32(kb.IAdd(tileX, sx)), c1s)
+	// Vectorized LoadU32 for 288 interior FP16 pairs (tileX is always even, IW is even).
+	loadInterior := func(p uint32) {
+		iy := kb.UDiv(p, c12)
+		ixPair := kb.UMod(p, c12)
+		ih := kb.IAdd(tileY, iy)
+		iw0 := kb.IAdd(tileX, kb.Shl(ixPair, kb.C1))
+		v0 := kb.DeclareLocal(kb.TF32)
+		v1 := kb.DeclareLocal(kb.TF32)
+		kb.StoreLocal(v0, kb.CF0)
+		kb.StoreLocal(v1, kb.CF0)
+		kb.If(kb.LogAnd(kb.ULt(ih, iH), kb.ULt(iw0, iW)), func() {
+			word := kb.LoadU32(xBufU32, kb.IAdd(xBaseU32, kb.IAdd(kb.IMul(ih, iWHalf), kb.Shr(iw0, kb.C1))))
+			lo, hi := kb.unpackHalf2(word)
+			kb.StoreLocal(v0, lo)
+			kb.StoreLocal(v1, hi)
+		})
+		dstBase := kb.IAdd(kb.IMul(kb.IAdd(iy, kb.C1), c26), kb.IAdd(kb.Shl(ixPair, kb.C1), kb.C1))
+		kb.StoreSharedF32(smemX, ptrSX, dstBase, kb.LoadLocal(kb.TF32, v0))
+		kb.StoreSharedF32(smemX, ptrSX, kb.IAdd(dstBase, kb.C1), kb.LoadLocal(kb.TF32, v1))
+	}
+	loadInterior(lid)
+	p2i := kb.IAdd(lid, c256)
+	kb.If(kb.ULt(p2i, c288), func() {
+		loadInterior(p2i)
+	})
+
+	// 100 halo border elements: 0..25 top, 26..51 bottom, 52..75 left, 76..99 right.
+	kb.If(kb.ULt(lid, c100), func() {
+		sy := kb.DeclareLocal(kb.TU32)
+		sx := kb.DeclareLocal(kb.TU32)
+		kb.If(kb.ULt(lid, c26), func() {
+			kb.StoreLocal(sy, kb.C0)
+			kb.StoreLocal(sx, lid)
+		})
+		kb.If(kb.LogAnd(kb.UGe(lid, c26), kb.ULt(lid, kb.M.ConstantU32(kb.TU32, 52))), func() {
+			kb.StoreLocal(sy, c25)
+			kb.StoreLocal(sx, kb.ISub(lid, c26))
+		})
+		kb.If(kb.LogAnd(kb.UGe(lid, kb.M.ConstantU32(kb.TU32, 52)), kb.ULt(lid, kb.M.ConstantU32(kb.TU32, 76))), func() {
+			kb.StoreLocal(sy, kb.IAdd(kb.ISub(lid, kb.M.ConstantU32(kb.TU32, 52)), kb.C1))
+			kb.StoreLocal(sx, kb.C0)
+		})
+		kb.If(kb.UGe(lid, kb.M.ConstantU32(kb.TU32, 76)), func() {
+			kb.StoreLocal(sy, kb.IAdd(kb.ISub(lid, kb.M.ConstantU32(kb.TU32, 76)), kb.C1))
+			kb.StoreLocal(sx, c25)
+		})
+		syV := kb.LoadLocal(kb.TU32, sy)
+		sxV := kb.LoadLocal(kb.TU32, sx)
+		ihS := kb.SSub(kb.S32ToS32(kb.IAdd(tileY, syV)), c1s)
+		iwS := kb.SSub(kb.S32ToS32(kb.IAdd(tileX, sxV)), c1s)
 		inB := kb.LogAnd(
 			kb.LogAnd(kb.SGe(ihS, c0s), kb.SLt(ihS, iHS)),
 			kb.LogAnd(kb.SGe(iwS, c0s), kb.SLt(iwS, iWS)),
@@ -836,14 +890,7 @@ func BuildDepthwiseConv3x3Tile24F16() []uint32 {
 			u16 := kb.LoadU16AsU32(xBufU16, kb.IAdd(xBase, kb.IAdd(kb.IMul(kb.S32ToU32(ihS), iW), kb.S32ToU32(iwS))))
 			kb.StoreLocal(val, kb.UnpackFP16Low(u16))
 		})
-		kb.StoreSharedF32(smemX, ptrSX, idx, kb.LoadLocal(kb.TF32, val))
-	}
-
-	loadHalo(lid)
-	loadHalo(kb.IAdd(lid, c256))
-	idx3 := kb.IAdd(lid, c512)
-	kb.If(kb.ULt(idx3, c676), func() {
-		loadHalo(idx3)
+		kb.StoreSharedF32(smemX, ptrSX, kb.IAdd(kb.IMul(syV, c26), sxV), kb.LoadLocal(kb.TF32, val))
 	})
 	kb.WorkgroupBarrier()
 
@@ -869,7 +916,6 @@ func BuildDepthwiseConv3x3Tile24F16() []uint32 {
 			acc1 := bLoaded
 			for kh := uint32(0); kh < 3; kh++ {
 				sRow := kb.IMul(kb.IAdd(ty, kb.M.ConstantU32(kb.TU32, kh)), c26)
-				// Load the 4 contiguous values tx0..tx0+3 for both pixels.
 				xv0 := kb.LoadSharedF32(smemX, ptrSX, kb.IAdd(sRow, tx0))
 				xv1 := kb.LoadSharedF32(smemX, ptrSX, kb.IAdd(sRow, kb.IAdd(tx0, kb.C1)))
 				xv2 := kb.LoadSharedF32(smemX, ptrSX, kb.IAdd(sRow, kb.IAdd(tx0, kb.C2)))
@@ -892,6 +938,140 @@ func BuildDepthwiseConv3x3Tile24F16() []uint32 {
 	p2 := kb.IAdd(lid, c256)
 	kb.If(kb.ULt(p2, c288), func() {
 		evalPair(p2)
+	})
+	return kb.EndMain()
+}
+
+// BuildDepthwiseConv3x3Tile24F16Mean computes 3x3 depthwise conv (FP16 I/O, Stride=1, Pad=1)
+// specialized for 24x24 feature maps AND fuses ReduceMean(HW) -> AddrMean[c] (FP32) in 1 pass.
+// Dispatch: gx = 1, gy = 1, gz = C, local_size_x = 256, reqSubgroupSize = 32.
+func BuildDepthwiseConv3x3Tile24F16Mean() []uint32 {
+	types := []uint32{
+		PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64,
+		PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32,
+		PCTypeU64,
+	}
+	offsets := []uint32{0, 8, 16, 24, 32, 36, 40, 44, 48, 52, 56, 60, 64, 68, 72}
+	kb := NewKernelBuilder(256, types, offsets, true)
+	smemX, ptrSX := kb.DeclareWorkgroupF32(26 * 26)
+	smSum, ptrSum := kb.DeclareWorkgroupF32(8)
+	kb.BeginMain(256)
+
+	xBufU32 := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(0, kb.TU64))
+	wBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(1, kb.TU64))
+	bBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(2, kb.TU64))
+	yBufU32 := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(3, kb.TU64))
+	hasBias := kb.LoadPC(11, kb.TU32)
+	actMode := kb.LoadPC(12, kb.TU32)
+	meanBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(14, kb.TU64))
+
+	c12 := kb.M.ConstantU32(kb.TU32, 12)
+	c25 := kb.M.ConstantU32(kb.TU32, 25)
+	c26 := kb.M.ConstantU32(kb.TU32, 26)
+	c100 := kb.M.ConstantU32(kb.TU32, 100)
+	c256 := kb.M.ConstantU32(kb.TU32, 256)
+	c288 := kb.M.ConstantU32(kb.TU32, 288)
+	inv576 := kb.M.ConstantF32(kb.TF32, 1.0/576.0)
+
+	c := kb.WGIdZ()
+	lid := kb.LocalIdx()
+	planeU32 := kb.IMul(c, c288)
+	wBase := kb.IMul(c, kb.M.ConstantU32(kb.TU32, 9))
+
+	// Load all 288 interior FP16 pairs (24x24) with LoadU32 directly into smemX[1..24, 1..24].
+	loadPair := func(p uint32) {
+		iy := kb.UDiv(p, c12)
+		ixPair := kb.UMod(p, c12)
+		word := kb.LoadU32(xBufU32, kb.IAdd(planeU32, p))
+		lo, hi := kb.unpackHalf2(word)
+		dstBase := kb.IAdd(kb.IMul(kb.IAdd(iy, kb.C1), c26), kb.IAdd(kb.Shl(ixPair, kb.C1), kb.C1))
+		kb.StoreSharedF32(smemX, ptrSX, dstBase, lo)
+		kb.StoreSharedF32(smemX, ptrSX, kb.IAdd(dstBase, kb.C1), hi)
+	}
+	loadPair(lid)
+	p2i := kb.IAdd(lid, c256)
+	kb.If(kb.ULt(p2i, c288), func() {
+		loadPair(p2i)
+	})
+	// Zero the 100 halo border slots.
+	kb.If(kb.ULt(lid, c100), func() {
+		sy := kb.DeclareLocal(kb.TU32)
+		sx := kb.DeclareLocal(kb.TU32)
+		kb.If(kb.ULt(lid, c26), func() {
+			kb.StoreLocal(sy, kb.C0)
+			kb.StoreLocal(sx, lid)
+		})
+		kb.If(kb.LogAnd(kb.UGe(lid, c26), kb.ULt(lid, kb.M.ConstantU32(kb.TU32, 52))), func() {
+			kb.StoreLocal(sy, c25)
+			kb.StoreLocal(sx, kb.ISub(lid, c26))
+		})
+		kb.If(kb.LogAnd(kb.UGe(lid, kb.M.ConstantU32(kb.TU32, 52)), kb.ULt(lid, kb.M.ConstantU32(kb.TU32, 76))), func() {
+			kb.StoreLocal(sy, kb.IAdd(kb.ISub(lid, kb.M.ConstantU32(kb.TU32, 52)), kb.C1))
+			kb.StoreLocal(sx, kb.C0)
+		})
+		kb.If(kb.UGe(lid, kb.M.ConstantU32(kb.TU32, 76)), func() {
+			kb.StoreLocal(sy, kb.IAdd(kb.ISub(lid, kb.M.ConstantU32(kb.TU32, 76)), kb.C1))
+			kb.StoreLocal(sx, c25)
+		})
+		kb.StoreSharedF32(smemX, ptrSX, kb.IAdd(kb.IMul(kb.LoadLocal(kb.TU32, sy), c26), kb.LoadLocal(kb.TU32, sx)), kb.CF0)
+	})
+	kb.WorkgroupBarrier()
+
+	var w [9]uint32
+	for k := uint32(0); k < 9; k++ {
+		w[k] = kb.LoadF32(wBuf, kb.IAdd(wBase, kb.M.ConstantU32(kb.TU32, k)))
+	}
+	biasVal := kb.DeclareLocal(kb.TF32)
+	kb.StoreLocal(biasVal, kb.CF0)
+	kb.If(kb.INe(hasBias, kb.C0), func() {
+		kb.StoreLocal(biasVal, kb.LoadF32(bBuf, c))
+	})
+	bLoaded := kb.LoadLocal(kb.TF32, biasVal)
+
+	threadSum := kb.DeclareLocal(kb.TF32)
+	kb.StoreLocal(threadSum, kb.CF0)
+	evalPair := func(p uint32) {
+		ty := kb.UDiv(p, c12)
+		txPair := kb.UMod(p, c12)
+		tx0 := kb.Shl(txPair, kb.C1)
+		acc0 := bLoaded
+		acc1 := bLoaded
+		for kh := uint32(0); kh < 3; kh++ {
+			sRow := kb.IMul(kb.IAdd(ty, kb.M.ConstantU32(kb.TU32, kh)), c26)
+			xv0 := kb.LoadSharedF32(smemX, ptrSX, kb.IAdd(sRow, tx0))
+			xv1 := kb.LoadSharedF32(smemX, ptrSX, kb.IAdd(sRow, kb.IAdd(tx0, kb.C1)))
+			xv2 := kb.LoadSharedF32(smemX, ptrSX, kb.IAdd(sRow, kb.IAdd(tx0, kb.C2)))
+			xv3 := kb.LoadSharedF32(smemX, ptrSX, kb.IAdd(sRow, kb.IAdd(tx0, kb.C3)))
+			acc0 = kb.FMA(xv0, w[kh*3+0], acc0)
+			acc0 = kb.FMA(xv1, w[kh*3+1], acc0)
+			acc0 = kb.FMA(xv2, w[kh*3+2], acc0)
+			acc1 = kb.FMA(xv1, w[kh*3+0], acc1)
+			acc1 = kb.FMA(xv2, w[kh*3+1], acc1)
+			acc1 = kb.FMA(xv3, w[kh*3+2], acc1)
+		}
+		o0 := kb.applyActivation(acc0, actMode)
+		o1 := kb.applyActivation(acc1, actMode)
+		kb.StoreU32(yBufU32, kb.IAdd(planeU32, p), kb.PackHalf2x16(o0, o1))
+		kb.StoreLocal(threadSum, kb.FAdd(kb.LoadLocal(kb.TF32, threadSum), kb.FAdd(o0, o1)))
+	}
+	evalPair(lid)
+	p2 := kb.IAdd(lid, c256)
+	kb.If(kb.ULt(p2, c288), func() {
+		evalPair(p2)
+	})
+
+	waveSum := kb.SubgroupFAdd(kb.LoadLocal(kb.TF32, threadSum))
+	waveID := kb.Shr(lid, kb.C5)
+	lane := kb.SubLane()
+	kb.If(kb.IEq(lane, kb.C0), func() {
+		kb.StoreSharedF32(smSum, ptrSum, waveID, waveSum)
+	})
+	kb.WorkgroupBarrier()
+	kb.If(kb.IEq(lid, kb.C0), func() {
+		tot := kb.ForU32Accum(kb.C0, kb.C8, kb.C1, kb.CF0, func(i, acc uint32) uint32 {
+			return kb.FAdd(acc, kb.LoadSharedF32(smSum, ptrSum, i))
+		})
+		kb.StoreF32(meanBuf, c, kb.FMul(tot, inv576))
 	})
 	return kb.EndMain()
 }
