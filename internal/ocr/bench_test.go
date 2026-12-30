@@ -16,10 +16,30 @@ import (
 )
 
 const (
-	defaultBenchDir      = "/home/sasasin/src/github.com/sasasin/bunkoOCR-models/9784480093523"
-	defaultModelsDir     = "/home/sasasin/src/github.com/sasasin/bunkoOCR-models"
 	defaultRealGoldenDir = "../../verifylogs/golden/real_png"
 )
+
+func requireBenchDir(t *testing.T) string {
+	t.Helper()
+	dir := strings.TrimSpace(os.Getenv("FTCN_OCR_BENCH_DIR"))
+	if dir == "" {
+		t.Skip("set FTCN_OCR_BENCH_DIR to run book dataset tests")
+	}
+	return dir
+}
+
+func requireRealPages(t *testing.T) []string {
+	t.Helper()
+	dir := strings.TrimSpace(os.Getenv("FTCN_OCR_REAL_PAGES_DIR"))
+	if dir == "" {
+		t.Skip("set FTCN_OCR_REAL_PAGES_DIR to run real-page tests")
+	}
+	imgs, err := listBenchImages(dir)
+	if err != nil || len(imgs) == 0 {
+		t.Skipf("no real-page images found in %s: %v", dir, err)
+	}
+	return imgs
+}
 
 func envTrue(name string) bool {
 	v := strings.ToLower(strings.TrimSpace(os.Getenv(name)))
@@ -62,14 +82,12 @@ func TestBenchBookDataset(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping GPU book benchmark in -short mode")
 	}
-	benchDir := os.Getenv("FTCN_OCR_BENCH_DIR")
-	if benchDir == "" {
-		benchDir = defaultBenchDir
-	}
+	benchDir := requireBenchDir(t)
 	imgs, err := listBenchImages(benchDir)
 	if err != nil || len(imgs) == 0 {
 		t.Skipf("benchmark dataset not present at %s: %v", benchDir, err)
 	}
+	mDir := requireModelDir(t)
 
 	pages := 20
 	if v := strings.TrimSpace(os.Getenv("FTCN_OCR_BENCH_PAGES")); v != "" {
@@ -95,7 +113,7 @@ func TestBenchBookDataset(t *testing.T) {
 	maxAllowedCER := envFloat(t, "FTCN_OCR_MAX_CER", 0.0)
 	traceOut := strings.TrimSpace(os.Getenv("FTCN_OCR_TRACE_OUT"))
 
-	pipe, err := NewPipeline(modelDir())
+	pipe, err := NewPipeline(mDir)
 	if err != nil {
 		t.Fatalf("NewPipeline: %v", err)
 	}
@@ -261,19 +279,8 @@ func TestRealPagesExactMatch(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping GPU real-page golden test in -short mode")
 	}
-	paths := []string{
-		filepath.Join(defaultModelsDir, "貼り付けられた画像.png"),
-		filepath.Join(defaultModelsDir, "貼り付けられた画像 (2).png"),
-	}
-	var existing []string
-	for _, p := range paths {
-		if _, err := os.Stat(p); err == nil {
-			existing = append(existing, p)
-		}
-	}
-	if len(existing) == 0 {
-		t.Skip("real page PNGs not present")
-	}
+	existing := requireRealPages(t)
+	mDir := requireModelDir(t)
 
 	goldenDir := strings.TrimSpace(os.Getenv("FTCN_OCR_REAL_GOLDEN_DIR"))
 	if goldenDir == "" {
@@ -281,7 +288,7 @@ func TestRealPagesExactMatch(t *testing.T) {
 	}
 	maxCER := envFloat(t, "FTCN_OCR_REAL_MAX_CER", 0.0)
 
-	pipe, err := NewPipeline(modelDir())
+	pipe, err := NewPipeline(mDir)
 	if err != nil {
 		t.Fatalf("NewPipeline: %v", err)
 	}
@@ -317,16 +324,13 @@ func TestMultiQueueConcurrentDeterminism(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping multi-queue concurrency test in -short mode")
 	}
-	paths := []string{
-		filepath.Join(defaultModelsDir, "貼り付けられた画像.png"),
-		filepath.Join(defaultModelsDir, "貼り付けられた画像 (2).png"),
+	paths := requireRealPages(t)
+	if len(paths) < 2 {
+		t.Skip("need at least 2 images in FTCN_OCR_REAL_PAGES_DIR")
 	}
-	for _, p := range paths {
-		if _, err := os.Stat(p); err != nil {
-			t.Skipf("real page PNG missing: %s", p)
-		}
-	}
-	pipe, err := NewPipeline(modelDir())
+	paths = paths[:2]
+	mDir := requireModelDir(t)
+	pipe, err := NewPipeline(mDir)
 	if err != nil {
 		t.Fatalf("NewPipeline: %v", err)
 	}
@@ -409,17 +413,25 @@ func TestMultiQueueConcurrentDeterminism(t *testing.T) {
 	}
 }
 
-// TestDetectorRepeatDeterminism verifies 10 consecutive runs on 9784480093523-011.jpg
+// TestDetectorRepeatDeterminism verifies 10 consecutive runs on a benchmark image
 // produce identical box counts and byte-for-byte identical OCR text.
 func TestDetectorRepeatDeterminism(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping repeat determinism test in -short mode")
 	}
-	imgPath := filepath.Join(defaultBenchDir, "9784480093523-011.jpg")
-	if _, err := os.Stat(imgPath); err != nil {
+	imgPath := strings.TrimSpace(os.Getenv("FTCN_OCR_BENCH_IMAGE"))
+	if imgPath == "" {
+		benchDir := requireBenchDir(t)
+		imgs, err := listBenchImages(benchDir)
+		if err != nil || len(imgs) == 0 {
+			t.Skipf("no images found in %s: %v", benchDir, err)
+		}
+		imgPath = imgs[0]
+	} else if _, err := os.Stat(imgPath); err != nil {
 		t.Skipf("target image missing: %s", imgPath)
 	}
-	pipe, err := NewPipeline(modelDir())
+	mDir := requireModelDir(t)
+	pipe, err := NewPipeline(mDir)
 	if err != nil {
 		t.Fatalf("NewPipeline: %v", err)
 	}

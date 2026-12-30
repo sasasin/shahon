@@ -9,13 +9,18 @@ import (
 	"testing"
 )
 
-const defaultModelDir = "/home/sasasin/src/github.com/sasasin/bunkoOCR-models/bunkoOCR_20250314/bin"
-
-func modelDir() string {
-	if d := os.Getenv("FTCN_OCR_MODEL_DIR"); d != "" {
-		return d
+func requireModelDir(t *testing.T) string {
+	t.Helper()
+	dir := os.Getenv("FTCN_OCR_MODEL_DIR")
+	if dir == "" {
+		dir = filepath.Join("..", "..", "models")
 	}
-	return defaultModelDir
+	for _, f := range []string{"TextDetector.onnx", "TransformerEncoder.onnx", "TransformerDecoder.onnx"} {
+		if _, err := os.Stat(filepath.Join(dir, f)); err != nil {
+			t.Skipf("real ONNX models not found (checked %s); set FTCN_OCR_MODEL_DIR to run", dir)
+		}
+	}
+	return dir
 }
 
 func encVarint(v uint64) []byte {
@@ -196,7 +201,7 @@ func TestRealModelsParseAndInferShapes(t *testing.T) {
 		},
 	}
 
-	dir := modelDir()
+	dir := requireModelDir(t)
 	for _, s := range specs {
 		t.Run(s.file, func(t *testing.T) {
 			path := filepath.Join(dir, s.file)
@@ -269,6 +274,9 @@ func TestRealModelsParseAndInferShapes(t *testing.T) {
 }
 
 func TestSetBatchSizeTransformers(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real ONNX model test in -short mode")
+	}
 	const batch int64 = 8
 	specs := []struct {
 		file    string
@@ -287,7 +295,7 @@ func TestSetBatchSizeTransformers(t *testing.T) {
 		},
 	}
 
-	dir := modelDir()
+	dir := requireModelDir(t)
 	for _, s := range specs {
 		t.Run(s.file, func(t *testing.T) {
 			m, err := LoadFile(filepath.Join(dir, s.file))

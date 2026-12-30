@@ -96,6 +96,7 @@ func TestDetectorConcurrentDiag(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping GPU diagnostic test in -short mode")
 	}
+	mDir := requireModelDir(t)
 	ctx, err := vk.NewContext()
 	if err != nil {
 		t.Fatalf("vk.NewContext: %v", err)
@@ -106,7 +107,7 @@ func TestDetectorConcurrentDiag(t *testing.T) {
 		t.Fatalf("NewPipelines: %v", err)
 	}
 	defer pipes.Close()
-	det0, err := LoadSession(ctx, pipes, filepath.Join(modelDir(), "TextDetector.onnx"))
+	det0, err := LoadSession(ctx, pipes, filepath.Join(mDir, "TextDetector.onnx"))
 	if err != nil {
 		t.Fatalf("LoadSession: %v", err)
 	}

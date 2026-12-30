@@ -11,14 +11,14 @@ func TestProcessBatchDeterminism(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping GPU batch determinism test in -short mode")
 	}
-	benchDir := defaultBenchDir
+	benchDir := requireBenchDir(t)
 	imgs, err := listBenchImages(benchDir)
 	if err != nil || len(imgs) < 5 {
 		t.Skipf("benchmark dataset not present at %s: %v", benchDir, err)
 	}
 	targets := imgs[1:5]
 
-	pipe, err := NewPipeline(modelDir())
+	pipe, err := NewPipeline(requireModelDir(t))
 	if err != nil {
 		t.Fatalf("NewPipeline: %v", err)
 	}

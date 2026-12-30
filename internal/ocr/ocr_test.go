@@ -12,24 +12,40 @@ import (
 	"github.com/sasasin/ftcn-ocr/internal/config"
 )
 
-const (
-	defaultModelDir    = "/home/sasasin/src/github.com/sasasin/bunkoOCR-models/bunkoOCR_20250314/bin"
-	defaultTestdataDir = "/home/sasasin/src/github.com/sasasin/bunkoOCR-models/bunkoOCR_20250314/testdata"
-)
-
-func modelDir() string {
-	if d := os.Getenv("FTCN_OCR_MODEL_DIR"); d != "" {
-		return d
+func requireModelDir(t *testing.T) string {
+	t.Helper()
+	dir := os.Getenv("FTCN_OCR_MODEL_DIR")
+	if dir == "" {
+		dir = filepath.Join("..", "..", "models")
 	}
-	return defaultModelDir
+	for _, f := range []string{"TextDetector.onnx", "TransformerEncoder.onnx", "TransformerDecoder.onnx"} {
+		if _, err := os.Stat(filepath.Join(dir, f)); err != nil {
+			t.Skipf("real ONNX models not found (checked %s); set FTCN_OCR_MODEL_DIR to run", dir)
+		}
+	}
+	return dir
+}
+
+func requireTestdataDir(t *testing.T, modelDir string) string {
+	t.Helper()
+	dir := strings.TrimSpace(os.Getenv("FTCN_OCR_TESTDATA_DIR"))
+	if dir == "" {
+		dir = filepath.Join(modelDir, "..", "testdata")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "test1.png")); err != nil {
+		t.Skipf("testdata not found (checked %s); set FTCN_OCR_TESTDATA_DIR to run", dir)
+	}
+	return dir
 }
 
 func TestEndToEndTestdata(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping GPU end-to-end OCR test in -short mode")
 	}
+	mDir := requireModelDir(t)
+	tdDir := requireTestdataDir(t, mDir)
 
-	pipe, err := NewPipeline(modelDir())
+	pipe, err := NewPipeline(mDir)
 	if err != nil {
 		t.Fatalf("NewPipeline: %v", err)
 	}
@@ -40,7 +56,7 @@ func TestEndToEndTestdata(t *testing.T) {
 
 	for _, name := range []string{"test1.png", "test2.png", "test3.png"} {
 		t.Run(name, func(t *testing.T) {
-			imgPath := filepath.Join(defaultTestdataDir, name)
+			imgPath := filepath.Join(tdDir, name)
 			expTxtBytes, err := os.ReadFile(imgPath + ".txt")
 			if err != nil {
 				t.Fatalf("read expected txt: %v", err)

@@ -14,6 +14,7 @@ func TestDetectorBatch2MatchesBatch1(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping GPU test in short mode")
 	}
+	path := filepath.Join(requireModelDir(t), "TextDetector.onnx")
 	ctx, err := vk.NewContext()
 	if err != nil {
 		t.Fatalf("vk.NewContext: %v", err)
@@ -26,7 +27,6 @@ func TestDetectorBatch2MatchesBatch1(t *testing.T) {
 	}
 	defer pipes.Close()
 
-	path := filepath.Join(modelDir(), "TextDetector.onnx")
 	s1, err := LoadSessionWithBatch(ctx, pipes, path, 1)
 	if err != nil {
 		t.Fatalf("LoadSession B=1: %v", err)

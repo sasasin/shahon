@@ -15,9 +15,9 @@ func TestBenchBookFolioE2E(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping book folio benchmark in -short mode")
 	}
-	dir := os.Getenv("FTCN_OCR_BENCH_DIR")
+	dir := strings.TrimSpace(os.Getenv("FTCN_OCR_BENCH_DIR"))
 	if dir == "" {
-		dir = "/home/sasasin/src/github.com/sasasin/bunkoOCR-models/9784480093523"
+		t.Skip("set FTCN_OCR_BENCH_DIR to run book folio benchmark")
 	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {

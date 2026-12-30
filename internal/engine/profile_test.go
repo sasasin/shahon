@@ -79,6 +79,7 @@ func TestProfileModelsGPU(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping GPU model profiling test in -short mode")
 	}
+	dir := requireModelDir(t)
 	ctx, err := vk.NewContext()
 	if err != nil {
 		t.Fatalf("vk.NewContext: %v", err)
@@ -97,7 +98,6 @@ func TestProfileModelsGPU(t *testing.T) {
 	}
 	defer gp.Close()
 
-	dir := modelDir()
 	cases := []struct {
 		file  string
 		scope string

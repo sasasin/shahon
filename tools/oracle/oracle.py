@@ -8,7 +8,7 @@ CPU oracle for ftcn-ocr using ONNX Runtime (CPUExecutionProvider).
 
 Subcommands:
   dump  Dump deterministic input/output reference tensors for a single ONNX model
-        as raw little-endian binary files + manifest.json (for Milestone 2 diff tests).
+        as raw little-endian binary files + manifest.json (for GPU-vs-CPU diff tests).
   ocr   Run end-to-end OCR on image files (requires a built textline_detect binary)
         and optionally compare against expected .txt files.
 """
@@ -27,7 +27,7 @@ import numpy as np
 import onnxruntime as ort
 from PIL import Image, ImageOps
 
-DEFAULT_MODEL_DIR = "/home/sasasin/src/github.com/sasasin/bunkoOCR-models/bunkoOCR_20250314/bin"
+DEFAULT_MODEL_DIR = "./models"
 MODULO_LIST = (1091, 1093, 1097)
 MOD_PROD = 1091 * 1093 * 1097
 MOD_INV_0_1 = pow(1091, -1, 1093)

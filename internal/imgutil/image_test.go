@@ -7,6 +7,8 @@ import (
 	"image/png"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 	"testing"
 )
 
@@ -92,10 +94,42 @@ func TestOrientationAndEXIF(t *testing.T) {
 	}
 }
 
+func findBenchImage() string {
+	if p := strings.TrimSpace(os.Getenv("FTCN_OCR_BENCH_IMAGE")); p != "" {
+		if _, err := os.Stat(p); err == nil {
+			return p
+		}
+		return ""
+	}
+	dir := strings.TrimSpace(os.Getenv("FTCN_OCR_BENCH_DIR"))
+	if dir == "" {
+		return ""
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return ""
+	}
+	var names []string
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		ext := strings.ToLower(filepath.Ext(e.Name()))
+		if ext == ".jpg" || ext == ".jpeg" || ext == ".png" || ext == ".gif" {
+			names = append(names, e.Name())
+		}
+	}
+	if len(names) == 0 {
+		return ""
+	}
+	sort.Strings(names)
+	return filepath.Join(dir, names[0])
+}
+
 func BenchmarkLoadBGR(b *testing.B) {
-	p := "/home/sasasin/src/github.com/sasasin/bunkoOCR-models/9784480093523/9784480093523-004.jpg"
-	if _, err := os.Stat(p); err != nil {
-		b.Skip("benchmark JPEG not present")
+	p := findBenchImage()
+	if p == "" {
+		b.Skip("set FTCN_OCR_BENCH_IMAGE or FTCN_OCR_BENCH_DIR to run BenchmarkLoadBGR")
 	}
 	b.Run("Plain", func(b *testing.B) {
 		for i := 0; i < b.N; i++ {

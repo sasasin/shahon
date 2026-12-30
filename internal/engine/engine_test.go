@@ -13,13 +13,18 @@ import (
 	"github.com/sasasin/ftcn-ocr/internal/vk"
 )
 
-const defaultModelDir = "/home/sasasin/src/github.com/sasasin/bunkoOCR-models/bunkoOCR_20250314/bin"
-
-func modelDir() string {
-	if d := os.Getenv("FTCN_OCR_MODEL_DIR"); d != "" {
-		return d
+func requireModelDir(t *testing.T) string {
+	t.Helper()
+	dir := os.Getenv("FTCN_OCR_MODEL_DIR")
+	if dir == "" {
+		dir = filepath.Join("..", "..", "models")
 	}
-	return defaultModelDir
+	for _, f := range []string{"TextDetector.onnx", "TransformerEncoder.onnx", "TransformerDecoder.onnx"} {
+		if _, err := os.Stat(filepath.Join(dir, f)); err != nil {
+			t.Skipf("real ONNX models not found (checked %s); set FTCN_OCR_MODEL_DIR to run", dir)
+		}
+	}
+	return dir
 }
 
 type oracleManifest struct {
@@ -143,6 +148,7 @@ func compareOracleOutput(t *testing.T, mode, model, name string, actual, want []
 
 func runOracleSuite(t *testing.T, maxAbsTol, maxRMSETol, minCos float64) {
 	t.Helper()
+	dir := requireModelDir(t)
 	ctx, err := vk.NewContext()
 	if err != nil {
 		t.Fatalf("vk.NewContext: %v", err)
@@ -157,7 +163,6 @@ func runOracleSuite(t *testing.T, maxAbsTol, maxRMSETol, minCos float64) {
 
 	oracleScript := filepath.Join("..", "..", "tools", "oracle", "oracle.py")
 	tmpRoot := t.TempDir()
-	dir := modelDir()
 
 	// Order: smallest to largest.
 	models := []string{
@@ -234,7 +239,6 @@ func TestRealModelsMatchCPUOracleFP32(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping GPU/model oracle test in -short mode")
 	}
-	t.Setenv("FTCN_OCR_FP32", "")
 	t.Setenv("FTCN_OCR_PRECISION", PrecisionFP32)
 	runOracleSuite(t, 1e-3, 1e-4, 0.999999)
 }
@@ -279,7 +283,7 @@ func TestSessionCloneAndTopK5GPU(t *testing.T) {
 	}
 	defer pipes.Close()
 
-	dir := modelDir()
+	dir := requireModelDir(t)
 
 	// 1. Verify Session.Clone(1) matches parent on TransformerEncoder.onnx.
 	enc, err := LoadSession(ctx, pipes, filepath.Join(dir, "TransformerEncoder.onnx"))
@@ -419,7 +423,7 @@ func TestBatchedTransformerMatchesB1GPU(t *testing.T) {
 		t.Fatalf("NewPipelines: %v", err)
 	}
 	defer pipes.Close()
-	dir := modelDir()
+	dir := requireModelDir(t)
 
 	// 1. Encoder B=8 vs B=1.
 	enc1, err := LoadSession(ctx, pipes, filepath.Join(dir, "TransformerEncoder.onnx"))
@@ -569,7 +573,7 @@ func TestDetectorCompactMatchesRunViewGPU(t *testing.T) {
 	}
 	defer pipes.Close()
 
-	det, err := LoadSession(ctx, pipes, filepath.Join(modelDir(), "TextDetector.onnx"))
+	det, err := LoadSession(ctx, pipes, filepath.Join(requireModelDir(t), "TextDetector.onnx"))
 	if err != nil {
 		t.Fatalf("LoadSession det: %v", err)
 	}

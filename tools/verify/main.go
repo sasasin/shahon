@@ -78,12 +78,38 @@ var (
 	reOverflow      = regexp.MustCompile(`Overflow=(true|false)`)
 )
 
-const defaultBookGoldenDir = "verifylogs/golden/9784480093523"
+const defaultBookGoldenDir = "verifylogs/golden/book"
+
+func loadDotEnv(path string) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	for _, rawLine := range strings.Split(string(data), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		line = strings.TrimPrefix(line, "export ")
+		key, val, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		key = strings.TrimSpace(key)
+		val = strings.TrimSpace(val)
+		if key == "" {
+			continue
+		}
+		if len(val) >= 2 && ((val[0] == '"' && val[len(val)-1] == '"') || (val[0] == '\'' && val[len(val)-1] == '\'')) {
+			val = val[1 : len(val)-1]
+		}
+		if _, exists := os.LookupEnv(key); !exists {
+			_ = os.Setenv(key, val)
+		}
+	}
+}
 
 func resolvePrecisionEnv() string {
-	if strings.TrimSpace(os.Getenv("FTCN_OCR_FP32")) == "1" {
-		return "fp32"
-	}
 	raw := strings.ToLower(strings.TrimSpace(os.Getenv("FTCN_OCR_PRECISION")))
 	if raw == "" {
 		return "auto"
@@ -498,7 +524,11 @@ func cmdBench(args []string) int {
 		}
 	}
 	if golden == "" && !noGolden && !deskew {
-		if info, err := os.Stat(defaultBookGoldenDir); err == nil && info.IsDir() {
+		if envG := strings.TrimSpace(os.Getenv("FTCN_OCR_GOLDEN_DIR")); envG != "" {
+			if info, err := os.Stat(envG); err == nil && info.IsDir() {
+				golden = envG
+			}
+		} else if info, err := os.Stat(defaultBookGoldenDir); err == nil && info.IsDir() {
 			golden = defaultBookGoldenDir
 		}
 	}
@@ -626,6 +656,7 @@ func usage() {
 }
 
 func main() {
+	loadDotEnv(".env")
 	if len(os.Args) < 2 {
 		usage()
 		os.Exit(2)
