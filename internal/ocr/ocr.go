@@ -103,6 +103,7 @@ type BlockInfo struct {
 	X2       float32 `json:"x2"`
 	Y1       float32 `json:"y1"`
 	Y2       float32 `json:"y2"`
+	Folio    string  `json:"folio,omitempty"`
 }
 
 // LineInfo matches bunkoOCR JSON output schema for line[].
@@ -115,6 +116,7 @@ type LineInfo struct {
 	X2       float32 `json:"x2"`
 	Y1       float32 `json:"y1"`
 	Y2       float32 `json:"y2"`
+	Folio    string  `json:"folio,omitempty"`
 }
 
 // BoxInfo matches bunkoOCR JSON output schema for box[].
@@ -131,26 +133,32 @@ type BoxInfo struct {
 	Ruby     int     `json:"ruby"`
 	RubyBase int     `json:"rubybase"`
 	Emphasis int     `json:"emphasis"`
+	Folio    string  `json:"folio,omitempty"`
 }
 
 // Result matches the top-level bunkoOCR JSON output schema.
 type Result struct {
-	Block []BlockInfo `json:"block"`
-	Box   []BoxInfo   `json:"box"`
-	Line  []LineInfo  `json:"line"`
-	Text  string      `json:"text"`
+	Block       []BlockInfo `json:"block"`
+	Box         []BoxInfo   `json:"box"`
+	Line        []LineInfo  `json:"line"`
+	Text        string      `json:"text"`
+	ImageWidth  int         `json:"-"`
+	ImageHeight int         `json:"-"`
 }
 
 // Timing records per-stage latencies for one processed image.
 type Timing struct {
-	Load        time.Duration
-	Detect      time.Duration
-	LineDetect  time.Duration
-	Transformer time.Duration
-	Total       time.Duration
-	Tiles       int
-	BoxesRaw    int
-	BoxesLine   int
+	Load          time.Duration
+	Detect        time.Duration
+	LineDetect    time.Duration
+	Transformer   time.Duration
+	Total         time.Duration
+	Tiles         int
+	BoxesRaw      int
+	BoxesLine     int
+	DeskewAngle   float64
+	DeskewApplied bool
+	DeskewConf    float64
 }
 
 // Pipeline holds the Vulkan context, compiled compute pipelines, and 3 loaded ONNX sessions.
@@ -398,8 +406,11 @@ func (p *Pipeline) ProcessImage(imgPath string, params config.ParamConfig, rubyC
 	}
 
 	t0 := time.Now()
-	bgr, width, height, err := imgutil.LoadBGR(imgPath, resize)
+	bgr, width, height, origW, origH, dr, err := imgutil.LoadBGRWithOptions(imgPath, resize, params.Deskew, imgutil.DeskewOptions{MaxAngle: params.DeskewMaxAngle})
 	tm.Load = time.Since(t0)
+	tm.DeskewAngle = dr.Angle
+	tm.DeskewApplied = dr.Applied
+	tm.DeskewConf = dr.Confidence
 	if p.prof != nil {
 		p.prof.RecordCPU("CPU", "LoadBGR", float64(tm.Load.Nanoseconds())/1000.0)
 	}
@@ -515,6 +526,8 @@ func (p *Pipeline) ProcessImage(imgPath string, params config.ParamConfig, rubyC
 		}
 	}
 
+	res.ImageWidth = origW
+	res.ImageHeight = origH
 	tm.Total = time.Since(tAll)
 	if p.stageProf != nil {
 		p.stageProf.TotalWallMS += float64(tm.Total.Nanoseconds()) / 1e6
@@ -1553,6 +1566,19 @@ func (p *Pipeline) runTransformer(features []float32, detBoxes []detBox, featIdx
 		}
 	}
 	return res, nil
+}
+
+// ReadJSON reads an OCR Result from a UTF-8 JSON file.
+func ReadJSON(path string) (*Result, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var res Result
+	if err := json.Unmarshal(data, &res); err != nil {
+		return nil, fmt.Errorf("decode json %s: %w", path, err)
+	}
+	return &res, nil
 }
 
 // WriteJSON writes res as formatted UTF-8 JSON without HTML escaping.

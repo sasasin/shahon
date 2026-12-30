@@ -1,8 +1,16 @@
 package main
 
 import (
+	"fmt"
+	"os"
+	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
+	"unicode"
+
+	"github.com/sasasin/ftcn-ocr/internal/folio"
+	"github.com/sasasin/ftcn-ocr/internal/ocr"
 )
 
 func TestParseArgsMixedOrder(t *testing.T) {
@@ -36,5 +44,205 @@ func TestParseArgsMixedOrder(t *testing.T) {
 		!opts.resizeSet || opts.resize != 1.25 || !opts.detectCutSet || opts.detectCutOff != 0.4 ||
 		!opts.blankCutSet || opts.blankCutoff != 15 || opts.workers != 4 || opts.restartAfter != 50 {
 		t.Fatalf("unexpected opts: %+v", opts)
+	}
+}
+
+func TestParseDeskewArgs(t *testing.T) {
+	opts, help, err := parseArgs([]string{"--deskew", "page1.jpg"})
+	if err != nil || help || !opts.deskew || opts.deskewMaxAngleSet {
+		t.Fatalf("unexpected opts=%+v err=%v help=%v", opts, err, help)
+	}
+	opts, help, err = parseArgs([]string{"--deskew-max-angle=12.5", "page1.jpg"})
+	if err != nil || help || !opts.deskew || !opts.deskewMaxAngleSet || opts.deskewMaxAngle != 12.5 {
+		t.Fatalf("unexpected max-angle opts=%+v err=%v help=%v", opts, err, help)
+	}
+	for _, bad := range [][]string{
+		{"--deskew-max-angle", "0"},
+		{"--deskew-max-angle", "30"},
+		{"--deskew-max-angle", "abc"},
+	} {
+		if _, _, err := parseArgs(bad); err == nil {
+			t.Fatalf("expected error for %v", bad)
+		}
+	}
+}
+
+func TestParseFolioArgs(t *testing.T) {
+	opts, help, err := parseArgs([]string{
+		"--strip-folio",
+		"--strip-folio-mode=folio",
+		"--strip-margin", "top=6,bottom=8",
+		"--folio-json=mark",
+		"--folio-suffix=.clean",
+		"--folio-min-pages", "4",
+		"--folio-report", "rep.txt",
+		"--merge-text=book.txt",
+		"--page-sep", `\n---\n`,
+		"--dry-run",
+		"p1.json",
+	})
+	if err != nil || help {
+		t.Fatalf("unexpected err=%v help=%v", err, help)
+	}
+	if !opts.stripFolio || !opts.stripFolioModeSet || opts.stripFolioMode != folio.ModeFolio ||
+		!opts.stripMarginSet || opts.stripMargin.Top != 0.06 || opts.stripMargin.Bottom != 0.08 ||
+		!opts.folioJSONSet || opts.folioJSON != folio.JSONMark ||
+		opts.folioSuffix != ".clean" || opts.folioMinPages != 4 ||
+		opts.folioReport != "rep.txt" || opts.mergeText != "book.txt" ||
+		!opts.pageSepSet || opts.pageSep != `\n---\n` || !opts.dryRun {
+		t.Fatalf("unexpected folio opts: %+v", opts)
+	}
+
+	for _, bad := range [][]string{
+		{"--strip-folio-mode", "invalid"},
+		{"--folio-json", "invalid"},
+		{"--strip-margin", "99"},
+		{"--folio-min-pages", "-1"},
+	} {
+		if _, _, err := parseArgs(bad); err == nil {
+			t.Fatalf("expected parse error for %v", bad)
+		}
+	}
+}
+
+func writeSyntheticBookJSONs(t *testing.T, dir string, count int) []string {
+	t.Helper()
+	var paths []string
+	for i := 0; i < count; i++ {
+		res := &ocr.Result{}
+		for l := 0; l < 5; l++ {
+			x2 := float32(1050 - l*160)
+			txt := fmt.Sprintf("本文の文章です。ページ%dの%d行目。", i+1, l+1)
+			res.Line = append(res.Line, ocr.LineInfo{
+				BlockIdx: 0, LineIdx: l, Text: txt, Vertical: 1,
+				X1: x2 - 36, Y1: 180, X2: x2, Y2: 1480,
+			})
+			var rs []rune
+			for _, r := range txt {
+				if !unicode.IsSpace(r) {
+					rs = append(rs, r)
+				}
+			}
+			for si, r := range rs {
+				h := float32(1300) / float32(len(rs))
+				res.Box = append(res.Box, ocr.BoxInfo{
+					BlockIdx: 0, LineIdx: l, SubIdx: si, Text: string(r), Vertical: 1,
+					CX: x2 - 18, CY: 180 + h*(float32(si)+0.5), W: 36, H: h,
+				})
+			}
+		}
+		num := 17 + i
+		folioText := fmt.Sprintf("%03d", num)
+		x1, x2 := float32(940), float32(1060)
+		if i%2 == 0 {
+			folioText = fmt.Sprintf("%03d 献 辞", num)
+			x1, x2 = 90, 260
+		}
+		res.Line = append(res.Line, ocr.LineInfo{
+			BlockIdx: 1, LineIdx: 0, Text: folioText, Vertical: 0,
+			X1: x1, Y1: 1610, X2: x2, Y2: 1645,
+		})
+		var rs []rune
+		for _, r := range folioText {
+			if !unicode.IsSpace(r) {
+				rs = append(rs, r)
+			}
+		}
+		for si, r := range rs {
+			w := (x2 - x1) / float32(len(rs))
+			res.Box = append(res.Box, ocr.BoxInfo{
+				BlockIdx: 1, LineIdx: 0, SubIdx: si, Text: string(r), Vertical: 0,
+				CX: x1 + w*(float32(si)+0.5), CY: 1627.5, W: w, H: 35,
+			})
+		}
+		res.Block = []ocr.BlockInfo{
+			{BlockIdx: 0, Text: "本文\n", Vertical: 1, X1: 374, Y1: 180, X2: 1050, Y2: 1480},
+			{BlockIdx: 1, Text: folioText + "\n", Vertical: 0, X1: x1, Y1: 1610, X2: x2, Y2: 1645},
+		}
+		res.Text = "本文\n\n" + folioText
+
+		p := filepath.Join(dir, fmt.Sprintf("page-%03d.jpg.json", i+1))
+		if err := ocr.WriteJSON(p, res); err != nil {
+			t.Fatal(err)
+		}
+		paths = append(paths, p)
+	}
+	return paths
+}
+
+func TestJSONDirectModeE2E(t *testing.T) {
+	inDir := t.TempDir()
+	outDir := t.TempDir()
+	jsonPaths := writeSyntheticBookJSONs(t, inDir, 6)
+
+	// 1. Mixed image + JSON rejected.
+	if code := run([]string{"--strip-folio", jsonPaths[0], "other.jpg"}); code != 2 {
+		t.Fatalf("mixed inputs exit code got %d, want 2", code)
+	}
+
+	// 2. Dry-run writes report and no output files.
+	repPath := filepath.Join(outDir, "dry.report.txt")
+	args := append([]string{"--strip-folio", "--dry-run", "--folio-report", repPath, "--output-dir", outDir}, jsonPaths...)
+	if code := run(args); code != 0 {
+		t.Fatalf("dry-run failed: code=%d", code)
+	}
+	repBytes, err := os.ReadFile(repPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(repBytes), "除去件数: 6") {
+		t.Fatalf("unexpected dry-run report:\n%s", repBytes)
+	}
+	if _, err := os.Stat(filepath.Join(outDir, "page-001.jpg.json")); !os.IsNotExist(err) {
+		t.Fatalf("dry-run should not write output json")
+	}
+
+	// 3. Full remove + suffix + merge-text.
+	mergedPath := filepath.Join(outDir, "book.txt")
+	args = append([]string{
+		"--strip-folio",
+		"--folio-suffix", ".clean",
+		"--output-dir", outDir,
+		"--merge-text", mergedPath,
+		"--page-sep", `\n===\n`,
+	}, jsonPaths...)
+	if code := run(args); code != 0 {
+		t.Fatalf("strip-folio run failed: code=%d", code)
+	}
+	cleanedJSON := filepath.Join(outDir, "page-001.jpg.clean.json")
+	cr, err := ocr.ReadJSON(cleanedJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cr.Block) != 1 || strings.Contains(cr.Text, "献 辞") || strings.Contains(cr.Text, "017") {
+		t.Fatalf("cleaned json unexpected: %+v", cr.Text)
+	}
+	merged, err := os.ReadFile(mergedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(merged), "献 辞") || !strings.Contains(string(merged), "\n===\n") {
+		t.Fatalf("unexpected merged text: %q", merged)
+	}
+
+	// 4. Folio-only mode with JSON mark.
+	markDir := t.TempDir()
+	args = append([]string{
+		"--strip-folio-mode", "folio",
+		"--folio-json", "mark",
+		"--output-dir", markDir,
+	}, jsonPaths...)
+	if code := run(args); code != 0 {
+		t.Fatalf("folio mark run failed: code=%d", code)
+	}
+	mr, err := ocr.ReadJSON(filepath.Join(markDir, "page-001.jpg.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(mr.Text, "献 辞") || strings.Contains(mr.Text, "017") {
+		t.Fatalf("folio-only mark text unexpected: %q", mr.Text)
+	}
+	if mr.Line[len(mr.Line)-1].Folio != "folio" {
+		t.Fatalf("folio-only mark line tag missing: %+v", mr.Line[len(mr.Line)-1])
 	}
 }

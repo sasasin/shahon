@@ -22,6 +22,8 @@ type ParamConfig struct {
 	AllowWidthNext float64
 	Resize         float64
 	SleepWait      float64
+	Deskew         bool
+	DeskewMaxAngle float64
 
 	// IgnoredKeys records Windows/GUI-only keys encountered in param.config.
 	IgnoredKeys []string
@@ -68,6 +70,8 @@ func DefaultParamConfig() ParamConfig {
 		AllowWidthNext: 1.0,
 		Resize:         1.0,
 		SleepWait:      0.0,
+		Deskew:         false,
+		DeskewMaxAngle: 10.0,
 	}
 }
 
@@ -147,6 +151,12 @@ func LoadParamConfig(configDir string) ParamConfig {
 			if f >= 0 {
 				cfg.SleepWait = f
 			}
+		case "deskew":
+			cfg.Deskew = f != 0
+		case "deskew_max_angle":
+			if f > 0 && f <= 25 {
+				cfg.DeskewMaxAngle = f
+			}
 		}
 	}
 	return cfg
@@ -190,17 +200,29 @@ func LoadPathConfig(configDir string) PathConfig {
 
 // ResolveOutputPath determines the output .json file path with bunkoOCR-py collision numbering.
 func ResolveOutputPath(inputPath, outputDir string, override bool) (string, error) {
+	return ResolveOutputPathWithSuffix(inputPath, outputDir, "", override)
+}
+
+// ResolveOutputPathWithSuffix determines the output .json file path with an optional suffix
+// before ".json" and bunkoOCR-py collision numbering. If inputPath ends in ".json", that trailing
+// extension is stripped first to avoid generating ".json.json".
+func ResolveOutputPathWithSuffix(inputPath, outputDir, suffix string, override bool) (string, error) {
+	baseName := filepath.Base(inputPath)
+	if strings.HasSuffix(strings.ToLower(baseName), ".json") {
+		baseName = baseName[:len(baseName)-5]
+	}
+
 	var base string
 	if outputDir != "" {
 		if err := os.MkdirAll(outputDir, 0o755); err != nil {
 			return "", err
 		}
-		base = filepath.Join(outputDir, filepath.Base(inputPath))
+		base = filepath.Join(outputDir, baseName)
 	} else {
-		base = inputPath
+		base = filepath.Join(filepath.Dir(inputPath), baseName)
 	}
 
-	cand := base + ".json"
+	cand := base + suffix + ".json"
 	if override {
 		return cand, nil
 	}
@@ -208,7 +230,7 @@ func ResolveOutputPath(inputPath, outputDir string, override bool) (string, erro
 		if _, err := os.Stat(cand); os.IsNotExist(err) {
 			return cand, nil
 		}
-		cand = filepath.Join(filepath.Dir(base), filepath.Base(base)+"."+strconv.Itoa(n)+".json")
+		cand = base + suffix + "." + strconv.Itoa(n) + ".json"
 	}
 }
 

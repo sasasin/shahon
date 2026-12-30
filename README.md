@@ -82,6 +82,13 @@ ftcn-ocr --raw-output page001.png
 
 # 入力画像を縮小し、検出閾値・裏写り除去閾値を調整し、処理時間の詳細を表示する
 ftcn-ocr --resize 0.8 --detect-cut-off 0.4 --blank-cutoff 15.0 -v page001.png
+
+# 書籍 1 冊分を傾き補正しつつ OCR し、ノンブル・柱を自動除去して連結テキストも出力する
+ftcn-ocr --deskew --strip-folio --output-dir ./out --merge-text ./out/book.txt --folio-report - page*.jpg
+
+# 既存の出力 JSON を使って GPU を起動せずにドライラン・モード切替を行う
+ftcn-ocr --strip-folio --dry-run ./out/*.json
+ftcn-ocr --strip-folio-mode folio --folio-json mark --folio-suffix .clean ./out/*.json
 ```
 
 ### オプション一覧
@@ -96,13 +103,27 @@ ftcn-ocr --resize 0.8 --detect-cut-off 0.4 --blank-cutoff 15.0 -v page001.png
 | `--resize FLOAT` | 入力画像の拡大縮小倍率（既定: `param.config` または `1.0`） |
 | `--detect-cut-off FLOAT` | 文字検出の閾値（既定: `param.config` または `0.35`） |
 | `--blank-cutoff FLOAT` | 裏写り除去の閾値（既定: `param.config` または `20.0`） |
+| `--deskew` | OCR 前に画像の傾きを自動検知・補正する |
+| `--deskew-max-angle FLOAT` | 自動傾き補正の最大検知角度（度、`0.5`〜`25.0`、既定: `10.0`） |
 | `--no-ruby` | ルビ文字列を出力しない（`output_ruby:0` と同じ） |
 | `--raw-output` | ルビ制御文字（`U+FFF9`〜`U+FFFB`）をそのまま出力 |
 | `--no-text` | `.txt` ファイルを出力しない（`output_text:0` と同じ） |
+| `--strip-folio` | 全ページ横断でノンブル・柱を自動除去する（既定モード: `both`） |
+| `--strip-folio-mode MODE` | 除去対象モード（`both` / `folio` / `head` / `margin`） |
+| `--strip-margin SPEC` | 強制除外マージン（% 指定。例: `top=6,bottom=8`、`6,0,8,0`） |
+| `--folio-json MODE` | 除去結果の JSON 反映方法（`remove` / `mark` / `keep`、既定: `remove`） |
+| `--folio-suffix STR` | 出力ファイル名の拡張子前に付けるサフィックス（例: `.clean`） |
+| `--folio-min-pages N` | 自動判定の最小出現ページ数（`0` で自動） |
+| `--folio-report PATH` | 除去レポートの出力先（`-` で標準出力） |
+| `--merge-text PATH` | 全ページのテキストをページ順に連結して 1 ファイルに出力 |
+| `--page-sep STR` | `--merge-text` のページ区切り（既定: `\n\n`、`\n`/`\t`/`\f` に対応） |
+| `--dry-run` | ファイルを書き出さず、除去レポートのみ表示 |
 | `-v`, `--verbose` | 各段の処理時間などの詳細ログを stderr に表示 |
-| `-j N`, `--workers N` | 互換オプション（単一 GPU キューで逐次実行） |
+| `-j N`, `--workers N` | 並列ワーカー数（既定: `1`） |
 | `--restart-after N` | 互換オプション（無視） |
 | `--doctor` | Vulkan デバイスと必須モデルの存在を確認 |
+
+位置引数がすべて `.json` ファイルの場合は、GPU を起動せず既存の OCR 出力 JSON を直接読み込んでノンブル・柱除去およびテキスト連結を行います。隣接する同名の元画像ファイルがあれば、画像寸法を自動取得して正規化座標の計算に使用します。
 
 ## 設定ファイル（任意）
 

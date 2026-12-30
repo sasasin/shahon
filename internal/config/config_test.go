@@ -83,3 +83,34 @@ func TestResolveOutputPathCollision(t *testing.T) {
 		t.Fatalf("override got %s", pOver)
 	}
 }
+
+func TestResolveOutputPathWithSuffixAndJSONInput(t *testing.T) {
+	dir := t.TempDir()
+	inJSON := filepath.Join(dir, "page001.jpg.json")
+	p0, err := ResolveOutputPathWithSuffix(inJSON, dir, ".clean", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want0 := filepath.Join(dir, "page001.jpg.clean.json")
+	if p0 != want0 {
+		t.Fatalf("got %s, want %s", p0, want0)
+	}
+	if err := os.WriteFile(p0, []byte("{}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	p1, err := ResolveOutputPathWithSuffix(inJSON, dir, ".clean", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want1 := filepath.Join(dir, "page001.jpg.clean.1.json")
+	if p1 != want1 {
+		t.Fatalf("collision got %s, want %s", p1, want1)
+	}
+	pOver, err := ResolveOutputPathWithSuffix(inJSON, "", "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pOver != inJSON {
+		t.Fatalf("override json input got %s, want %s", pOver, inJSON)
+	}
+}

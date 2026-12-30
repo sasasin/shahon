@@ -16,13 +16,30 @@ import (
 // optionally rescales by resize, and returns packed 24-bit BGR bytes matching
 // Windows GDI+ PixelFormat24bppRGB byte order.
 func LoadBGR(path string, resize float64) ([]byte, int, int, error) {
+	bgr, w, h, _, _, err := LoadBGRWithOrigSize(path, resize)
+	return bgr, w, h, err
+}
+
+// LoadBGRWithOrigSize decodes a JPEG/PNG/GIF image, applies EXIF orientation (for JPEG),
+// optionally rescales by resize, and returns packed 24-bit BGR bytes along with both
+// the resized dimensions and the oriented pre-resize dimensions.
+func LoadBGRWithOrigSize(path string, resize float64) ([]byte, int, int, int, int, error) {
+	bgr, w, h, origW, origH, _, err := LoadBGRWithOptions(path, resize, false, DeskewOptions{})
+	return bgr, w, h, origW, origH, err
+}
+
+// LoadBGRWithOptions decodes a JPEG/PNG/GIF image, applies EXIF orientation (for JPEG),
+// optionally deskews before resizing, rescales by resize, and returns packed 24-bit BGR bytes
+// along with resized/oriented dimensions and deskew metadata.
+func LoadBGRWithOptions(path string, resize float64, deskew bool, deskewOpts DeskewOptions) ([]byte, int, int, int, int, DeskewResult, error) {
+	var dr DeskewResult
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return nil, 0, 0, err
+		return nil, 0, 0, 0, 0, dr, err
 	}
 	img, format, err := image.Decode(bytes.NewReader(data))
 	if err != nil {
-		return nil, 0, 0, fmt.Errorf("decode image %s: %w", path, err)
+		return nil, 0, 0, 0, 0, dr, fmt.Errorf("decode image %s: %w", path, err)
 	}
 	orient := 1
 	if format == "jpeg" {
@@ -30,7 +47,11 @@ func LoadBGR(path string, resize float64) ([]byte, int, int, error) {
 	}
 
 	rgba := ApplyOrientation(img, orient)
-	w, h := rgba.Bounds().Dx(), rgba.Bounds().Dy()
+	if deskew {
+		rgba, dr = DeskewRGBA(rgba, deskewOpts)
+	}
+	origW, origH := rgba.Bounds().Dx(), rgba.Bounds().Dy()
+	w, h := origW, origH
 	if resize > 0 && resize != 1.0 {
 		newW := max(1, int(float64(w)*resize))
 		newH := max(1, int(float64(h)*resize))
@@ -54,7 +75,30 @@ func LoadBGR(path string, resize float64) ([]byte, int, int, error) {
 			bgr[dstOff+x*3+2] = r
 		}
 	}
-	return bgr, w, h, nil
+	return bgr, w, h, origW, origH, dr, nil
+}
+
+// ReadImageSize reads the oriented image dimensions without full pixel decoding.
+func ReadImageSize(path string) (int, int, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer f.Close()
+
+	cfg, format, err := image.DecodeConfig(f)
+	if err != nil {
+		return 0, 0, fmt.Errorf("decode image config %s: %w", path, err)
+	}
+	w, h := cfg.Width, cfg.Height
+	if format == "jpeg" {
+		if _, err := f.Seek(0, 0); err == nil {
+			if orient := ReadJPEGOrientation(f); orient >= 5 && orient <= 8 {
+				w, h = h, w
+			}
+		}
+	}
+	return w, h, nil
 }
 
 // ApplyOrientation converts img to *image.RGBA and applies EXIF orientation (1..8).

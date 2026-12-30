@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/sasasin/ftcn-ocr/internal/config"
+	"github.com/sasasin/ftcn-ocr/internal/folio"
+	"github.com/sasasin/ftcn-ocr/internal/imgutil"
 	"github.com/sasasin/ftcn-ocr/internal/ocr"
 	"github.com/sasasin/ftcn-ocr/internal/vk"
 )
@@ -35,11 +37,28 @@ type cliOpts struct {
 	noRuby        bool
 	rawOutput     bool
 	noText        bool
-	detectCutSet  bool
-	detectCutOff  float64
-	blankCutSet   bool
-	blankCutoff   float64
-	images        []string
+	detectCutSet      bool
+	detectCutOff      float64
+	blankCutSet       bool
+	blankCutoff       float64
+	deskew            bool
+	deskewMaxAngleSet bool
+	deskewMaxAngle    float64
+	stripFolio        bool
+	stripFolioModeSet bool
+	stripFolioMode    folio.Mode
+	stripMarginSet    bool
+	stripMargin       folio.MarginSpec
+	folioJSONSet      bool
+	folioJSON         folio.JSONMode
+	folioSuffix       string
+	folioMinPages     int
+	folioReport       string
+	mergeText         string
+	pageSepSet        bool
+	pageSep           string
+	dryRun            bool
+	images            []string
 }
 
 func defaultModelDir() string {
@@ -75,9 +94,24 @@ func printUsage() {
   --resize FLOAT           入力画像の拡大縮小倍率（既定: param.config または 1.0）
   --detect-cut-off FLOAT   文字検出の閾値（既定: param.config または 0.35）
   --blank-cutoff FLOAT     裏写り除去の閾値（既定: param.config または 20.0）
+  --deskew                 OCR 前に画像の傾きを自動検知・補正する
+  --deskew-max-angle FLOAT 自動傾き補正の最大検知角度（度、0.5〜25.0、既定: 10.0）
   --no-ruby                ルビ文字列を出力しない（output_ruby:0 と同じ）
   --raw-output             ルビ制御文字（U+FFF9〜U+FFFB）をそのまま出力する
   --no-text                .txt ファイルを出力しない（output_text:0 と同じ）
+
+ノンブル・柱除去 / 書籍後処理オプション:
+  --strip-folio            全ページ横断でノンブル・柱を自動除去する（既定モード: both）
+  --strip-folio-mode MODE  除去対象モード: both | folio | head | margin
+  --strip-margin SPEC      強制除外マージン（%% 指定、例: top=6,bottom=8 または 6,0,8,0）
+  --folio-json MODE        JSON 出力への反映方法: remove（既定）| mark | keep
+  --folio-suffix STR       出力ファイル名の末尾（拡張子前）に付けるサフィックス（例: .clean）
+  --folio-min-pages N      自動判定の最小出現ページ数（0=自動）
+  --folio-report PATH      除去レポートの出力先（"-" で標準出力）
+  --merge-text PATH        全ページのテキストをページ順に連結して 1 ファイルに出力する
+  --page-sep STR           --merge-text のページ区切り（既定: "\n\n"、\n/\t/\f 解釈あり）
+  --dry-run                ファイルを書き出さず、除去レポートのみ表示する
+  （位置引数がすべて .json の場合は GPU を使わず JSON を直接再処理します）
 `)
 }
 
@@ -206,6 +240,93 @@ func parseArgs(args []string) (cliOpts, bool, error) {
 			}
 			opts.blankCutoff = f
 			opts.blankCutSet = true
+		case "--deskew":
+			opts.deskew = true
+		case "--deskew-max-angle":
+			v, err := getVal()
+			if err != nil {
+				return opts, false, err
+			}
+			f, err := strconv.ParseFloat(v, 64)
+			if err != nil || f < 0.5 || f > 25.0 {
+				return opts, false, fmt.Errorf("不正な deskew-max-angle 値: %s (0.5〜25.0)", v)
+			}
+			opts.deskewMaxAngle = f
+			opts.deskewMaxAngleSet = true
+			opts.deskew = true
+		case "--strip-folio":
+			opts.stripFolio = true
+		case "--strip-folio-mode":
+			v, err := getVal()
+			if err != nil {
+				return opts, false, err
+			}
+			m, err := folio.ParseMode(v)
+			if err != nil {
+				return opts, false, err
+			}
+			opts.stripFolioMode = m
+			opts.stripFolioModeSet = true
+			opts.stripFolio = true
+		case "--strip-margin":
+			v, err := getVal()
+			if err != nil {
+				return opts, false, err
+			}
+			ms, err := folio.ParseMarginSpec(v)
+			if err != nil {
+				return opts, false, err
+			}
+			opts.stripMargin = ms
+			opts.stripMarginSet = true
+		case "--folio-json":
+			v, err := getVal()
+			if err != nil {
+				return opts, false, err
+			}
+			jm, err := folio.ParseJSONMode(v)
+			if err != nil {
+				return opts, false, err
+			}
+			opts.folioJSON = jm
+			opts.folioJSONSet = true
+		case "--folio-suffix":
+			v, err := getVal()
+			if err != nil {
+				return opts, false, err
+			}
+			opts.folioSuffix = v
+		case "--folio-min-pages":
+			v, err := getVal()
+			if err != nil {
+				return opts, false, err
+			}
+			n, err := strconv.Atoi(v)
+			if err != nil || n < 0 {
+				return opts, false, fmt.Errorf("不正な folio-min-pages 値: %s", v)
+			}
+			opts.folioMinPages = n
+		case "--folio-report":
+			v, err := getVal()
+			if err != nil {
+				return opts, false, err
+			}
+			opts.folioReport = v
+		case "--merge-text":
+			v, err := getVal()
+			if err != nil {
+				return opts, false, err
+			}
+			opts.mergeText = v
+		case "--page-sep":
+			v, err := getVal()
+			if err != nil {
+				return opts, false, err
+			}
+			opts.pageSep = v
+			opts.pageSepSet = true
+		case "--dry-run":
+			opts.dryRun = true
 		default:
 			return opts, false, fmt.Errorf("不明なオプション: %s", name)
 		}
@@ -259,6 +380,161 @@ func runDoctor(modelDir, configDir string) int {
 	return 1
 }
 
+func isJSONPath(p string) bool {
+	return strings.HasSuffix(strings.ToLower(p), ".json")
+}
+
+func unescapeSep(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) {
+			switch s[i+1] {
+			case 'n':
+				b.WriteByte('\n')
+				i++
+				continue
+			case 'r':
+				b.WriteByte('\r')
+				i++
+				continue
+			case 't':
+				b.WriteByte('\t')
+				i++
+				continue
+			case 'f':
+				b.WriteByte('\f')
+				i++
+				continue
+			case '\\':
+				b.WriteByte('\\')
+				i++
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+func writeReport(reportPath string, text string, showOnStderr bool) error {
+	if reportPath == "-" {
+		_, err := fmt.Fprint(os.Stdout, text)
+		return err
+	}
+	if reportPath != "" {
+		if dir := filepath.Dir(reportPath); dir != "" && dir != "." {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				return err
+			}
+		}
+		if err := os.WriteFile(reportPath, []byte(text), 0o644); err != nil {
+			return err
+		}
+		if showOnStderr {
+			fmt.Fprint(os.Stderr, text)
+		}
+		return nil
+	}
+	if showOnStderr {
+		fmt.Fprint(os.Stderr, text)
+	}
+	return nil
+}
+
+func writeBatchOutputs(
+	inputPaths []string,
+	results []*ocr.Result,
+	reports []folio.PageReport,
+	folioEnabled bool,
+	folioOpts folio.Options,
+	opts cliOpts,
+	outputDir string,
+	override bool,
+	rubyCfg config.RubyConfig,
+) int {
+	errCount := 0
+	if folioEnabled {
+		repText := folio.FormatReport(reports)
+		if err := writeReport(opts.folioReport, repText, opts.dryRun || opts.verbose); err != nil {
+			fmt.Fprintf(os.Stderr, "ERROR: レポート書き込み失敗: %v\n", err)
+			return 1
+		}
+	}
+
+	if !opts.dryRun {
+		total := len(inputPaths)
+		for i, srcPath := range inputPaths {
+			res := results[i]
+			if res == nil {
+				errCount++
+				continue
+			}
+			outJSON, err := config.ResolveOutputPathWithSuffix(srcPath, outputDir, opts.folioSuffix, override)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "[%d/%d] ERROR: 出力先作成に失敗 (%s): %v\n", i+1, total, srcPath, err)
+				errCount++
+				continue
+			}
+			if err := ocr.WriteJSON(outJSON, res); err != nil {
+				fmt.Fprintf(os.Stderr, "[%d/%d] ERROR: JSON 書き込み失敗 (%s): %v\n", i+1, total, outJSON, err)
+				errCount++
+				continue
+			}
+			outTXT := ""
+			var txtErr error
+			if rubyCfg.OutputText {
+				txt := res.Text
+				if folioEnabled && folioOpts.JSONMode == folio.JSONKeep {
+					txt = reports[i].CleanText
+				}
+				outTXT = strings.TrimSuffix(outJSON, ".json") + ".txt"
+				txtErr = os.WriteFile(outTXT, []byte(txt), 0o644)
+			}
+			fmt.Fprintf(os.Stderr, "[%d/%d] 完了: %s\n", i+1, total, srcPath)
+			if rubyCfg.OutputText {
+				if txtErr != nil {
+					fmt.Fprintf(os.Stderr, "WARNING: TXT 書き込み失敗 (%s): %v\n", outTXT, txtErr)
+				} else {
+					fmt.Fprintf(os.Stderr, "  → %s\n", outTXT)
+				}
+			}
+			fmt.Fprintf(os.Stderr, "  → %s\n", outJSON)
+		}
+
+		if opts.mergeText != "" {
+			sep := "\n\n"
+			if opts.pageSepSet {
+				sep = unescapeSep(opts.pageSep)
+			}
+			texts := make([]string, len(inputPaths))
+			for i := range inputPaths {
+				if results[i] == nil {
+					continue
+				}
+				if folioEnabled && folioOpts.JSONMode == folio.JSONKeep {
+					texts[i] = reports[i].CleanText
+				} else {
+					texts[i] = results[i].Text
+				}
+			}
+			merged := folio.MergeTexts(texts, sep)
+			if dir := filepath.Dir(opts.mergeText); dir != "" && dir != "." {
+				if err := os.MkdirAll(dir, 0o755); err != nil {
+					fmt.Fprintf(os.Stderr, "ERROR: 連結テキスト出力先作成失敗 (%s): %v\n", opts.mergeText, err)
+					return errCount + 1
+				}
+			}
+			if err := os.WriteFile(opts.mergeText, []byte(merged), 0o644); err != nil {
+				fmt.Fprintf(os.Stderr, "ERROR: 連結テキスト書き込み失敗 (%s): %v\n", opts.mergeText, err)
+				return errCount + 1
+			}
+			fmt.Fprintf(os.Stderr, "連結テキスト → %s\n", opts.mergeText)
+		}
+	}
+	return errCount
+}
+
 func run(args []string) int {
 	opts, showHelp, err := parseArgs(args)
 	if err != nil {
@@ -289,6 +565,36 @@ func run(args []string) int {
 		return 2
 	}
 
+	folioEnabled := opts.stripFolio || opts.stripFolioModeSet || opts.stripMarginSet
+	folioOpts := folio.Options{
+		Mode:     folio.ModeBoth,
+		Margin:   opts.stripMargin,
+		JSONMode: folio.JSONRemove,
+		MinPages: opts.folioMinPages,
+	}
+	if opts.stripFolioModeSet {
+		folioOpts.Mode = opts.stripFolioMode
+	}
+	if opts.folioJSONSet {
+		folioOpts.JSONMode = opts.folioJSON
+	}
+	if opts.stripFolioMode == folio.ModeMargin && opts.stripMargin.IsZero() {
+		fmt.Fprintln(os.Stderr, "ERROR: --strip-folio-mode=margin には --strip-margin の指定が必要です")
+		return 2
+	}
+
+	jsonCount := 0
+	for _, p := range opts.images {
+		if isJSONPath(p) {
+			jsonCount++
+		}
+	}
+	if jsonCount > 0 && jsonCount < len(opts.images) {
+		fmt.Fprintln(os.Stderr, "ERROR: 画像ファイルと .json ファイルを混在して指定することはできません")
+		return 2
+	}
+	jsonInputMode := jsonCount == len(opts.images)
+
 	if opts.workers < 1 {
 		opts.workers = 1
 	}
@@ -309,6 +615,12 @@ func run(args []string) int {
 	if opts.blankCutSet {
 		params.BlankCutoff = opts.blankCutoff
 	}
+	if opts.deskew {
+		params.Deskew = true
+	}
+	if opts.deskewMaxAngleSet {
+		params.DeskewMaxAngle = opts.deskewMaxAngle
+	}
 
 	rubyCfg := config.LoadRubyConfig(configDir)
 	if opts.noRuby {
@@ -328,23 +640,81 @@ func run(args []string) int {
 	}
 	override := pathCfg.Override || opts.override
 
-	var validImages []string
-	for _, img := range opts.images {
-		abs, err := filepath.Abs(img)
+	var validInputs []string
+	for _, inp := range opts.images {
+		abs, err := filepath.Abs(inp)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "WARNING: パス解決に失敗しました、スキップします: %s (%v)\n", img, err)
+			fmt.Fprintf(os.Stderr, "WARNING: パス解決に失敗しました、スキップします: %s (%v)\n", inp, err)
 			continue
 		}
 		if _, err := os.Stat(abs); err != nil {
-			fmt.Fprintf(os.Stderr, "WARNING: ファイルが見つかりません、スキップします: %s\n", img)
+			fmt.Fprintf(os.Stderr, "WARNING: ファイルが見つかりません、スキップします: %s\n", inp)
 			continue
 		}
-		validImages = append(validImages, abs)
+		validInputs = append(validInputs, abs)
 	}
-	if len(validImages) == 0 {
-		fmt.Fprintln(os.Stderr, "処理対象の画像ファイルがありません。")
+	if len(validInputs) == 0 {
+		fmt.Fprintln(os.Stderr, "処理対象のファイルがありません。")
 		return 1
 	}
+
+	// JSON direct reprocessing path (no GPU / ONNX initialization).
+	if jsonInputMode {
+		pages := make([]folio.PageInput, 0, len(validInputs))
+		keptPaths := make([]string, 0, len(validInputs))
+		errCount := 0
+		for _, jp := range validInputs {
+			res, err := ocr.ReadJSON(jp)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "ERROR: JSON 読み込み失敗 (%s): %v\n", jp, err)
+				errCount++
+				continue
+			}
+			var w, h float32
+			imgCand := jp[:len(jp)-5] // strip trailing ".json"
+			if st, err := os.Stat(imgCand); err == nil && !st.IsDir() {
+				if iw, ih, err := imgutil.ReadImageSize(imgCand); err == nil {
+					w, h = float32(iw), float32(ih)
+				}
+			}
+			pages = append(pages, folio.PageInput{
+				Index:  len(pages),
+				Name:   filepath.Base(jp),
+				Width:  w,
+				Height: h,
+				Result: res,
+			})
+			keptPaths = append(keptPaths, jp)
+		}
+		if len(pages) == 0 {
+			return 1
+		}
+		var outResults []*ocr.Result
+		var reports []folio.PageReport
+		if folioEnabled {
+			outResults, reports = folio.ProcessPages(pages, folioOpts)
+		} else {
+			outResults = make([]*ocr.Result, len(pages))
+			reports = make([]folio.PageReport, len(pages))
+			for i, pg := range pages {
+				outResults[i] = pg.Result
+				reports[i] = folio.PageReport{PageIndex: pg.Index, PageName: pg.Name, CleanText: pg.Result.Text}
+			}
+		}
+		wErr := writeBatchOutputs(keptPaths, outResults, reports, folioEnabled, folioOpts, opts, outputDir, override, rubyCfg)
+		errCount += wErr
+		okCount := len(keptPaths) - wErr
+		if okCount < 0 {
+			okCount = 0
+		}
+		fmt.Fprintf(os.Stderr, "完了: %d 件成功、%d 件失敗\n", okCount, errCount)
+		if errCount > 0 {
+			return 1
+		}
+		return 0
+	}
+
+	batchPost := folioEnabled || opts.mergeText != "" || opts.dryRun
 
 	fmt.Fprintln(os.Stderr, "OCR エンジンを初期化しています...")
 	tInit := time.Now()
@@ -359,16 +729,83 @@ func run(args []string) int {
 	}
 
 	okCount, errCount := 0, 0
-	total := len(validImages)
+	total := len(validInputs)
+	var batchResults []*ocr.Result
+	if batchPost {
+		batchResults = make([]*ocr.Result, total)
+	}
+
 	processOne := func(p *ocr.Pipeline, i int, imgPath string, mu *sync.Mutex) bool {
-		outJSON, err := config.ResolveOutputPath(imgPath, outputDir, override)
-		if err != nil {
+		if !batchPost {
+			outJSON, err := config.ResolveOutputPathWithSuffix(imgPath, outputDir, opts.folioSuffix, override)
+			if err != nil {
+				if mu != nil {
+					mu.Lock()
+					defer mu.Unlock()
+				}
+				fmt.Fprintf(os.Stderr, "[%d/%d] ERROR: 出力先作成に失敗 (%s): %v\n", i+1, total, imgPath, err)
+				return false
+			}
+
+			res, tm, err := p.ProcessImage(imgPath, params, rubyCfg, opts.verbose)
+			if err != nil {
+				if mu != nil {
+					mu.Lock()
+					defer mu.Unlock()
+				}
+				fmt.Fprintf(os.Stderr, "[%d/%d] ERROR: %s: %v\n", i+1, total, imgPath, err)
+				return false
+			}
+
+			if err := ocr.WriteJSON(outJSON, res); err != nil {
+				if mu != nil {
+					mu.Lock()
+					defer mu.Unlock()
+				}
+				fmt.Fprintf(os.Stderr, "[%d/%d] ERROR: JSON 書き込み失敗 (%s): %v\n", i+1, total, outJSON, err)
+				return false
+			}
+			var txtErr error
+			outTXT := ""
+			if rubyCfg.OutputText {
+				outTXT = strings.TrimSuffix(outJSON, ".json") + ".txt"
+				txtErr = os.WriteFile(outTXT, []byte(res.Text), 0o644)
+			}
 			if mu != nil {
 				mu.Lock()
-				defer mu.Unlock()
 			}
-			fmt.Fprintf(os.Stderr, "[%d/%d] ERROR: 出力先作成に失敗 (%s): %v\n", i+1, total, imgPath, err)
-			return false
+			fmt.Fprintf(os.Stderr, "[%d/%d] 完了: %s\n", i+1, total, imgPath)
+			if opts.verbose {
+				fmt.Fprintf(os.Stderr, "  timing: total=%.1fms (load=%.1f det=%.1f line=%.1f tr=%.1f) boxes=%d->%d\n",
+					float64(tm.Total.Microseconds())/1000,
+					float64(tm.Load.Microseconds())/1000,
+					float64(tm.Detect.Microseconds())/1000,
+					float64(tm.LineDetect.Microseconds())/1000,
+					float64(tm.Transformer.Microseconds())/1000,
+					tm.BoxesRaw, tm.BoxesLine)
+			}
+			if params.Deskew || (opts.verbose && tm.DeskewConf > 0) {
+				if tm.DeskewApplied {
+					fmt.Fprintf(os.Stderr, "  deskew=%+.2fdeg (conf=%.2f)\n", tm.DeskewAngle, tm.DeskewConf)
+				} else {
+					fmt.Fprintf(os.Stderr, "  deskew=%+.2fdeg(skip, conf=%.2f)\n", tm.DeskewAngle, tm.DeskewConf)
+				}
+			}
+			if rubyCfg.OutputText {
+				if txtErr != nil {
+					fmt.Fprintf(os.Stderr, "WARNING: TXT 書き込み失敗 (%s): %v\n", outTXT, txtErr)
+				} else {
+					fmt.Fprintf(os.Stderr, "  → %s\n", outTXT)
+				}
+			}
+			fmt.Fprintf(os.Stderr, "  → %s\n", outJSON)
+			if mu != nil {
+				mu.Unlock()
+			}
+			if params.SleepWait > 0 && i < total-1 {
+				time.Sleep(time.Duration(params.SleepWait * float64(time.Second)))
+			}
+			return true
 		}
 
 		res, tm, err := p.ProcessImage(imgPath, params, rubyCfg, opts.verbose)
@@ -380,25 +817,11 @@ func run(args []string) int {
 			fmt.Fprintf(os.Stderr, "[%d/%d] ERROR: %s: %v\n", i+1, total, imgPath, err)
 			return false
 		}
-
-		if err := ocr.WriteJSON(outJSON, res); err != nil {
-			if mu != nil {
-				mu.Lock()
-				defer mu.Unlock()
-			}
-			fmt.Fprintf(os.Stderr, "[%d/%d] ERROR: JSON 書き込み失敗 (%s): %v\n", i+1, total, outJSON, err)
-			return false
-		}
-		var txtErr error
-		outTXT := ""
-		if rubyCfg.OutputText {
-			outTXT = strings.TrimSuffix(outJSON, ".json") + ".txt"
-			txtErr = os.WriteFile(outTXT, []byte(res.Text), 0o644)
-		}
+		batchResults[i] = res
 		if mu != nil {
 			mu.Lock()
 		}
-		fmt.Fprintf(os.Stderr, "[%d/%d] 完了: %s\n", i+1, total, imgPath)
+		fmt.Fprintf(os.Stderr, "[%d/%d] OCR完了: %s\n", i+1, total, imgPath)
 		if opts.verbose {
 			fmt.Fprintf(os.Stderr, "  timing: total=%.1fms (load=%.1f det=%.1f line=%.1f tr=%.1f) boxes=%d->%d\n",
 				float64(tm.Total.Microseconds())/1000,
@@ -408,14 +831,13 @@ func run(args []string) int {
 				float64(tm.Transformer.Microseconds())/1000,
 				tm.BoxesRaw, tm.BoxesLine)
 		}
-		if rubyCfg.OutputText {
-			if txtErr != nil {
-				fmt.Fprintf(os.Stderr, "WARNING: TXT 書き込み失敗 (%s): %v\n", outTXT, txtErr)
+		if params.Deskew || (opts.verbose && tm.DeskewConf > 0) {
+			if tm.DeskewApplied {
+				fmt.Fprintf(os.Stderr, "  deskew=%+.2fdeg (conf=%.2f)\n", tm.DeskewAngle, tm.DeskewConf)
 			} else {
-				fmt.Fprintf(os.Stderr, "  → %s\n", outTXT)
+				fmt.Fprintf(os.Stderr, "  deskew=%+.2fdeg(skip, conf=%.2f)\n", tm.DeskewAngle, tm.DeskewConf)
 			}
 		}
-		fmt.Fprintf(os.Stderr, "  → %s\n", outJSON)
 		if mu != nil {
 			mu.Unlock()
 		}
@@ -462,7 +884,7 @@ func run(args []string) int {
 			go func(wp *ocr.Pipeline) {
 				defer wg.Done()
 				for idx := range jobs {
-					ok := processOne(wp, idx, validImages[idx], &outMu)
+					ok := processOne(wp, idx, validInputs[idx], &outMu)
 					cntMu.Lock()
 					if ok {
 						okCount++
@@ -475,12 +897,51 @@ func run(args []string) int {
 		}
 		wg.Wait()
 	} else {
-		for i, imgPath := range validImages {
+		for i, imgPath := range validInputs {
 			if processOne(pipe, i, imgPath, nil) {
 				okCount++
 			} else {
 				errCount++
 			}
+		}
+	}
+
+	if batchPost {
+		pages := make([]folio.PageInput, total)
+		for i, imgPath := range validInputs {
+			var w, h float32
+			if batchResults[i] != nil {
+				w = float32(batchResults[i].ImageWidth)
+				h = float32(batchResults[i].ImageHeight)
+			}
+			pages[i] = folio.PageInput{
+				Index:  i,
+				Name:   filepath.Base(imgPath),
+				Width:  w,
+				Height: h,
+				Result: batchResults[i],
+			}
+		}
+		var outResults []*ocr.Result
+		var reports []folio.PageReport
+		if folioEnabled {
+			outResults, reports = folio.ProcessPages(pages, folioOpts)
+		} else {
+			outResults = batchResults
+			reports = make([]folio.PageReport, total)
+			for i, pg := range pages {
+				ct := ""
+				if pg.Result != nil {
+					ct = pg.Result.Text
+				}
+				reports[i] = folio.PageReport{PageIndex: i, PageName: pg.Name, CleanText: ct}
+			}
+		}
+		wErr := writeBatchOutputs(validInputs, outResults, reports, folioEnabled, folioOpts, opts, outputDir, override, rubyCfg)
+		errCount += wErr
+		okCount = total - errCount
+		if okCount < 0 {
+			okCount = 0
 		}
 	}
 

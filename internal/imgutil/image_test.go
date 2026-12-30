@@ -48,6 +48,22 @@ func TestLoadBGRAndResize(t *testing.T) {
 	if rw != 8 || rh != 4 {
 		t.Fatalf("resized got %dx%d, want 8x4", rw, rh)
 	}
+
+	_, rw2, rh2, ow, oh, err := LoadBGRWithOrigSize(p, 2.0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rw2 != 8 || rh2 != 4 || ow != 4 || oh != 2 {
+		t.Fatalf("LoadBGRWithOrigSize got resized=%dx%d orig=%dx%d, want 8x4 / 4x2", rw2, rh2, ow, oh)
+	}
+
+	sw, sh, err := ReadImageSize(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sw != 4 || sh != 2 {
+		t.Fatalf("ReadImageSize got %dx%d, want 4x2", sw, sh)
+	}
 }
 
 func TestOrientationAndEXIF(t *testing.T) {
