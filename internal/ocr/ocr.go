@@ -219,7 +219,12 @@ func NewPipeline(modelDir string) (*Pipeline, error) {
 
 // NewPipelineWithOptions is like NewPipeline and optionally enables RADV pipeline executable statistics.
 func NewPipelineWithOptions(modelDir string, capturePipeStats bool) (*Pipeline, error) {
-	ctx, err := vk.NewContext()
+	return NewPipelineWithGPU(modelDir, os.Getenv("FTCN_OCR_GPU"), capturePipeStats)
+}
+
+// NewPipelineWithGPU is like NewPipelineWithOptions and selects the Vulkan GPU by gpuSpec (empty=auto).
+func NewPipelineWithGPU(modelDir string, gpuSpec string, capturePipeStats bool) (*Pipeline, error) {
+	ctx, err := vk.NewContextWithGPU(gpuSpec)
 	if err != nil {
 		return nil, err
 	}

@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime/debug"
 	"strings"
 	"testing"
 	"unicode"
@@ -18,6 +19,7 @@ func TestParseArgsMixedOrder(t *testing.T) {
 		"a.png",
 		"--output-dir", "/tmp/out",
 		"--engine-dir=/opt/models",
+		"--gpu", "R9700",
 		"--override",
 		"--no-ruby",
 		"--no-text",
@@ -39,7 +41,7 @@ func TestParseArgsMixedOrder(t *testing.T) {
 	if !reflect.DeepEqual(opts.images, wantImgs) {
 		t.Fatalf("images got %v, want %v", opts.images, wantImgs)
 	}
-	if opts.modelDir != "/opt/models" || opts.outputDir != "/tmp/out" || !opts.outputDirSet ||
+	if opts.modelDir != "/opt/models" || opts.gpu != "R9700" || opts.outputDir != "/tmp/out" || !opts.outputDirSet ||
 		!opts.override || !opts.noRuby || !opts.noText || !opts.rawOutput || !opts.verbose ||
 		!opts.resizeSet || opts.resize != 1.25 || !opts.detectCutSet || opts.detectCutOff != 0.4 ||
 		!opts.blankCutSet || opts.blankCutoff != 15 || opts.workers != 4 || opts.restartAfter != 50 {
@@ -262,5 +264,85 @@ func TestJSONDirectModeE2E(t *testing.T) {
 	}
 	if mr.Line[len(mr.Line)-1].Folio != "folio" {
 		t.Fatalf("folio-only mark line tag missing: %+v", mr.Line[len(mr.Line)-1])
+	}
+}
+
+func TestParseVersionArg(t *testing.T) {
+	opts, help, err := parseArgs([]string{"--version"})
+	if err != nil || help || !opts.version {
+		t.Fatalf("unexpected opts=%+v help=%v err=%v", opts, help, err)
+	}
+	if code := run([]string{"--version"}); code != 0 {
+		t.Fatalf("run(--version) exit code got %d, want 0", code)
+	}
+}
+
+func TestFormatVersion(t *testing.T) {
+	cases := []struct {
+		name     string
+		explicit string
+		bi       *debug.BuildInfo
+		want     string
+	}{
+		{
+			name:     "explicit ldflags",
+			explicit: "v0.1.0",
+			bi: &debug.BuildInfo{
+				GoVersion: "go1.27.5",
+				Main:      debug.Module{Version: "(devel)"},
+			},
+			want: "ftcn-ocr v0.1.0 (go1.27.5 linux/amd64)",
+		},
+		{
+			name: "module version tag",
+			bi: &debug.BuildInfo{
+				GoVersion: "go1.26.0",
+				Main:      debug.Module{Version: "v0.2.3"},
+			},
+			want: "ftcn-ocr v0.2.3 (go1.26.0 linux/amd64)",
+		},
+		{
+			name: "devel clean vcs",
+			bi: &debug.BuildInfo{
+				GoVersion: "go1.27.5",
+				Main:      debug.Module{Version: "(devel)"},
+				Settings: []debug.BuildSetting{
+					{Key: "vcs.revision", Value: "9ed9faf1234567890abcdef"},
+					{Key: "vcs.modified", Value: "false"},
+				},
+			},
+			want: "ftcn-ocr dev (9ed9faf, go1.27.5 linux/amd64)",
+		},
+		{
+			name: "devel dirty vcs",
+			bi: &debug.BuildInfo{
+				GoVersion: "go1.27.5",
+				Main:      debug.Module{Version: "(devel)"},
+				Settings: []debug.BuildSetting{
+					{Key: "vcs.revision", Value: "9ed9faf1234567890abcdef"},
+					{Key: "vcs.modified", Value: "true"},
+				},
+			},
+			want: "ftcn-ocr dev (9ed9faf+dirty, go1.27.5 linux/amd64)",
+		},
+		{
+			name: "nil build info",
+			bi:   nil,
+			want: "ftcn-ocr dev (",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := formatVersion(tc.explicit, tc.bi, "linux", "amd64")
+			if tc.bi == nil {
+				if !strings.HasPrefix(got, tc.want) || !strings.HasSuffix(got, " linux/amd64)") {
+					t.Fatalf("got %q, want prefix %q", got, tc.want)
+				}
+				return
+			}
+			if got != tc.want {
+				t.Fatalf("got %q, want %q", got, tc.want)
+			}
+		})
 	}
 }

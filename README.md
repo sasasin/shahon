@@ -7,7 +7,10 @@
 ## 動作要件
 
 - Linux（x86-64）および動作する Vulkan 1.3 以上対応ドライバ（`libvulkan.so.1`）
-- ビルド時：Go 1.27.5 以上、C コンパイラ（`gcc` 等、`libvulkan.so.1` 動的ロード用の CGo に使用）
+- Subgroup Size 32（Wave32 / Warp 32）および Buffer Device Address / Vulkan Memory Model / Synchronization2 等に対応した GPU（非対応環境では起動時に不足機能を表示して終了）
+  - `VK_KHR_cooperative_matrix`（FP16 `16×16×16 → FP32`）対応 GPU では FP16 経路を自動選択し、非対応 GPU では自動で FP32 経路へフォールバック
+  - 一次検証環境：AMD Radeon AI PRO R9700（RDNA 4）＋ Mesa RADV
+- ビルド時：Go 1.22 以上、C コンパイラ（`gcc` 等、`libvulkan.so.1` 動的ロード用の CGo に使用）
 - モデル取得時：`uv`（`uvx hf download` を使用する場合）
 
 対応する入力画像形式は JPEG / PNG / GIF（JPEG の EXIF Orientation に対応）です。
@@ -98,6 +101,7 @@ ftcn-ocr --strip-folio-mode folio --folio-json mark --folio-suffix .clean ./out/
 | `--model-dir PATH` | ONNX モデルのあるディレクトリ（既定: `FTCN_OCR_MODEL_DIR` または実行ファイルと同ディレクトリ） |
 | `--engine-dir PATH` | `--model-dir` のエイリアス |
 | `--config-dir PATH` | `*.config` のあるディレクトリ（既定: `--model-dir` と同じ） |
+| `--gpu SPEC` | 使用する Vulkan GPU（デバイス番号または名称の部分一致。既定: `FTCN_OCR_GPU` または自動選択） |
 | `--output-dir PATH` | 出力ディレクトリ（`path.config` より優先） |
 | `--override` | 既存の出力ファイルを上書き（`path.config` より優先） |
 | `--resize FLOAT` | 入力画像の拡大縮小倍率（既定: `param.config` または `1.0`） |
@@ -122,8 +126,17 @@ ftcn-ocr --strip-folio-mode folio --folio-json mark --folio-suffix .clean ./out/
 | `-j N`, `--workers N` | 実行モード／CPU ワーカー数（既定: `0` 自動ストリーミング並列、`1` 逐次・省メモリ、`N>=2` CPU ワーカー上限） |
 | `--restart-after N` | 互換オプション（無視） |
 | `--doctor` | Vulkan デバイスと必須モデルの存在を確認 |
+| `--version` | バージョン情報を表示 |
 
 位置引数がすべて `.json` ファイルの場合は、GPU を起動せず既存の OCR 出力 JSON を直接読み込んでノンブル・柱除去およびテキスト連結を行います。隣接する同名の元画像ファイルがあれば、画像寸法を自動取得して正規化座標の計算に使用します。
+
+### 環境変数
+
+| 環境変数 | 説明 |
+| --- | --- |
+| `FTCN_OCR_MODEL_DIR` | ONNX モデルのあるディレクトリ（`--model-dir` 未指定時に参照） |
+| `FTCN_OCR_GPU` | 使用する Vulkan GPU の番号または名称の部分一致（`--gpu` 未指定時に参照） |
+| `FTCN_OCR_PRECISION` | 計算精度モード（`auto`（既定） / `fp32` / `fp16_coop` / `fp8_coop`） |
 
 ## 設定ファイル（任意）
 

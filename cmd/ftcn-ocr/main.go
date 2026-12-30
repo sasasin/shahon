@@ -5,17 +5,22 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/sasasin/ftcn-ocr/internal/config"
+	"github.com/sasasin/ftcn-ocr/internal/engine"
 	"github.com/sasasin/ftcn-ocr/internal/folio"
 	"github.com/sasasin/ftcn-ocr/internal/imgutil"
 	"github.com/sasasin/ftcn-ocr/internal/ocr"
 	"github.com/sasasin/ftcn-ocr/internal/vk"
 )
+
+// version is optionally set at link time via -ldflags "-X main.version=v0.1.0".
+var version = ""
 
 var requiredModels = []string{
 	"TextDetector.onnx",
@@ -26,6 +31,7 @@ var requiredModels = []string{
 type cliOpts struct {
 	modelDir      string
 	configDir     string
+	gpu           string
 	outputDir     string
 	outputDirSet  bool
 	override      bool
@@ -33,6 +39,7 @@ type cliOpts struct {
 	workers       int
 	restartAfter  int
 	doctor        bool
+	version       bool
 	resizeSet     bool
 	resize        float64
 	noRuby        bool
@@ -73,6 +80,45 @@ func defaultModelDir() string {
 	return filepath.Dir(exe)
 }
 
+func formatVersion(explicit string, bi *debug.BuildInfo, goos, goarch string) string {
+	goVer := runtime.Version()
+	if bi != nil && bi.GoVersion != "" {
+		goVer = bi.GoVersion
+	}
+	if v := strings.TrimSpace(explicit); v != "" {
+		return fmt.Sprintf("ftcn-ocr %s (%s %s/%s)", v, goVer, goos, goarch)
+	}
+	if bi != nil && bi.Main.Version != "" && bi.Main.Version != "(devel)" {
+		return fmt.Sprintf("ftcn-ocr %s (%s %s/%s)", bi.Main.Version, goVer, goos, goarch)
+	}
+	if bi != nil {
+		var rev, modified string
+		for _, s := range bi.Settings {
+			switch s.Key {
+			case "vcs.revision":
+				rev = s.Value
+			case "vcs.modified":
+				modified = s.Value
+			}
+		}
+		if rev != "" {
+			if len(rev) > 7 {
+				rev = rev[:7]
+			}
+			if modified == "true" {
+				rev += "+dirty"
+			}
+			return fmt.Sprintf("ftcn-ocr dev (%s, %s %s/%s)", rev, goVer, goos, goarch)
+		}
+	}
+	return fmt.Sprintf("ftcn-ocr dev (%s %s/%s)", goVer, goos, goarch)
+}
+
+func versionString() string {
+	bi, _ := debug.ReadBuildInfo()
+	return formatVersion(version, bi, runtime.GOOS, runtime.GOARCH)
+}
+
 func printUsage() {
 	fmt.Fprintf(os.Stderr, `使い方: ftcn-ocr [オプション] [IMAGE ...]
 
@@ -84,12 +130,14 @@ func printUsage() {
                            （既定: 環境変数 FTCN_OCR_MODEL_DIR または実行ファイルと同ディレクトリ）
   --engine-dir PATH        --model-dir の互換エイリアス
   --config-dir PATH        *.config ファイルのあるディレクトリ（既定: model-dir と同じ）
+  --gpu SPEC               使用する Vulkan GPU（デバイス番号または名称の部分一致。既定: FTCN_OCR_GPU または自動選択）
   --output-dir PATH        出力ディレクトリ（path.config の設定より優先）
   --override               既存の出力ファイルを上書きする（path.config より優先）
   -v, --verbose            詳細ログを stderr に表示する
   -j N, --workers N        実行モード／CPU ワーカー数（既定: 0=自動ストリーミング並列、1=逐次・省メモリ、N>=2=CPU ワーカー上限）
   --restart-after N        互換オプション（無視）
   --doctor                 Vulkan デバイスおよび必須モデルの存在を確認する
+  --version                バージョン情報を表示して終了する
 
 設定上書きオプション:
   --resize FLOAT           入力画像の拡大縮小倍率（既定: param.config または 1.0）
@@ -169,6 +217,12 @@ func parseArgs(args []string) (cliOpts, bool, error) {
 				return opts, false, err
 			}
 			opts.configDir = v
+		case "--gpu":
+			v, err := getVal()
+			if err != nil {
+				return opts, false, err
+			}
+			opts.gpu = v
 		case "--output-dir":
 			v, err := getVal()
 			if err != nil {
@@ -182,6 +236,8 @@ func parseArgs(args []string) (cliOpts, bool, error) {
 			opts.verbose = true
 		case "--doctor":
 			opts.doctor = true
+		case "--version":
+			opts.version = true
 		case "--no-ruby":
 			opts.noRuby = true
 		case "--raw-output":
@@ -335,17 +391,42 @@ func parseArgs(args []string) (cliOpts, bool, error) {
 	return opts, false, nil
 }
 
-func runDoctor(modelDir, configDir string) int {
+func runDoctor(modelDir, configDir, gpuSpec string) int {
 	fmt.Println("[doctor] 環境チェック")
 	missing := 0
 
 	fmt.Println("\nvulkan:")
-	ctx, err := vk.NewContext()
+	devs, listErr := vk.ListDevices()
+	ctx, err := vk.NewContextWithGPU(gpuSpec)
+	if listErr == nil && len(devs) > 0 {
+		fmt.Println("  devices:")
+		for _, d := range devs {
+			tag := ""
+			if ctx != nil && d.Index == ctx.Info.DeviceIndex {
+				tag = " *selected"
+			} else if !d.Supported {
+				tag = fmt.Sprintf(" (unsupported: %s)", d.Reason)
+			}
+			fmt.Printf("    [%d] %s [%s, Vulkan %s]%s\n",
+				d.Index, d.Name, vk.DeviceTypeName(d.DeviceType), vk.FormatAPIVersion(d.APIVersion), tag)
+		}
+	}
 	if err != nil {
 		fmt.Printf("  [NG]      libvulkan.so.1 / GPU 初期化失敗: %v\n", err)
 		missing++
 	} else {
-		fmt.Printf("  [OK]      %s (api=0x%x)\n", ctx.Info.Name, ctx.Info.APIVersion)
+		fmt.Printf("  [OK]      %s (Vulkan %s)\n", ctx.Info.Name, vk.FormatAPIVersion(ctx.Info.APIVersion))
+		fmt.Printf("            subgroup:  native=%d (sizeControl32=%v, range=%d..%d)\n",
+			ctx.Info.SubgroupSize, ctx.Info.HasSubgroupSizeControl,
+			ctx.Info.MinSubgroupSize, ctx.Info.MaxSubgroupSize)
+		precMode, precErr := engine.ResolvePrecisionMode(ctx)
+		if precErr != nil {
+			fmt.Printf("  [NG]      precision: %v\n", precErr)
+			missing++
+		} else {
+			fmt.Printf("            precision: %s (CoopMat F16=%v, FP8=%v)\n",
+				precMode, engine.SupportsCoopF16(ctx), engine.SupportsCoopFP8E4M3(ctx))
+		}
 		ctx.Close()
 	}
 
@@ -583,6 +664,10 @@ func run(args []string) int {
 		printUsage()
 		return 0
 	}
+	if opts.version {
+		fmt.Println(versionString())
+		return 0
+	}
 
 	modelDir := opts.modelDir
 	if modelDir == "" {
@@ -593,8 +678,13 @@ func run(args []string) int {
 		configDir = modelDir
 	}
 
+	gpuSpec := opts.gpu
+	if gpuSpec == "" {
+		gpuSpec = os.Getenv("FTCN_OCR_GPU")
+	}
+
 	if opts.doctor {
-		return runDoctor(modelDir, configDir)
+		return runDoctor(modelDir, configDir, gpuSpec)
 	}
 	if len(opts.images) == 0 {
 		fmt.Fprintln(os.Stderr, "ERROR: 処理する IMAGE を 1 つ以上指定してください（または --doctor で環境チェック）")
@@ -752,7 +842,7 @@ func run(args []string) int {
 
 	fmt.Fprintln(os.Stderr, "OCR エンジンを初期化しています...")
 	tInit := time.Now()
-	pipe, err := ocr.NewPipeline(modelDir)
+	pipe, err := ocr.NewPipelineWithGPU(modelDir, gpuSpec, false)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "ERROR: エンジン初期化に失敗しました: %v\n", err)
 		return 1
