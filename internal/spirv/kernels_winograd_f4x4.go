@@ -215,7 +215,7 @@ func BuildWinogradInF4x4InF16() []uint32 {
 // FP32 or packed FP16 with fused bias, activation, and optional residual add.
 // Reuses WinogradOutF2x2PC where ColStrideU32 / BaseColU32 are interpreted in FP16 elements.
 // Dispatch: gx = (Cout*NumTilesPad + 255) / 256, gy = 1, gz = 1, local_size_x = 256.
-func buildWinogradOutF4x4(inF32M, outF16 bool) []uint32 {
+func buildWinogradOutF4x4(outF16 bool) []uint32 {
 	types := []uint32{
 		PCTypeU64, PCTypeU64, PCTypeU64,
 		PCTypeU32, PCTypeU32, PCTypeU32,
@@ -228,9 +228,7 @@ func buildWinogradOutF4x4(inF32M, outF16 bool) []uint32 {
 	kb := NewKernelBuilder(256, types, offsets, false)
 	kb.BeginMain(256)
 
-	mAddr := kb.LoadPC(0, kb.TU64)
-	mBufF32 := kb.U64ToBuf(kb.PtrBufF32, mAddr)
-	mBufU16 := kb.U64ToBuf(kb.PtrBufU16, mAddr)
+	mBufU16 := kb.U64ToBuf(kb.PtrBufU16, kb.LoadPC(0, kb.TU64))
 	biasBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(1, kb.TU64))
 	yAddr := kb.LoadPC(2, kb.TU64)
 	yBuf := kb.U64ToBuf(kb.PtrBufF32, yAddr)
@@ -270,11 +268,7 @@ func buildWinogradOutF4x4(inF32M, outF16 bool) []uint32 {
 				for r := 0; r < 6; r++ {
 					p := uint32(r*6 + c)
 					idx := kb.IAdd(kb.IMul(kb.M.ConstantU32(kb.TU32, p), freqStride), srcCol)
-					if inF32M {
-						col[r] = kb.LoadF32(mBufF32, idx)
-					} else {
-						col[r] = kb.UnpackFP16Low(kb.LoadU16AsU32(mBufU16, idx))
-					}
+					col[r] = kb.UnpackFP16Low(kb.LoadU16AsU32(mBufU16, idx))
 				}
 				tc := kb.winogradF4x4AT1D(col)
 				for r := 0; r < 4; r++ {
@@ -360,20 +354,10 @@ func buildWinogradOutF4x4(inF32M, outF16 bool) []uint32 {
 
 // BuildWinogradOutF4x4 outputs FP32 [Cout, H, W].
 func BuildWinogradOutF4x4() []uint32 {
-	return buildWinogradOutF4x4(false, false)
+	return buildWinogradOutF4x4(false)
 }
 
 // BuildWinogradOutF4x4OutF16 outputs packed FP16 [Cout, H, W] (requires even W and 4B-aligned Y/Res).
 func BuildWinogradOutF4x4OutF16() []uint32 {
-	return buildWinogradOutF4x4(false, true)
-}
-
-// BuildWinogradOutF4x4In32OutF16 reads FP32 M [36, Cout, ColStride] and outputs packed FP16 [Cout, H, W].
-func BuildWinogradOutF4x4In32OutF16() []uint32 {
-	return buildWinogradOutF4x4(true, true)
-}
-
-// BuildWinogradOutF4x4In32 reads FP32 M [36, Cout, ColStride] and outputs FP32 [Cout, H, W].
-func BuildWinogradOutF4x4In32() []uint32 {
-	return buildWinogradOutF4x4(true, false)
+	return buildWinogradOutF4x4(true)
 }

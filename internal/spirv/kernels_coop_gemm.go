@@ -21,22 +21,6 @@ type CastF16PadPC struct {
 	Pad0    uint32
 }
 
-// Im2Col3x3F16PC is the push-constant layout for BuildIm2Col3x3F16 (52 bytes).
-// Outputs [KPad, NPad] FP16 (KPad % 32 == 0, NPad % 8 == 0).
-type Im2Col3x3F16PC struct {
-	AddrX   uint64
-	AddrCol uint64
-	Cin     uint32
-	IH      uint32
-	IW      uint32
-	OH      uint32
-	OW      uint32
-	Stride  uint32
-	Pad     uint32
-	KPad    uint32
-	NPad    uint32
-}
-
 // CoopGEMMF16PC is the push-constant layout for BuildCoopGEMMF16xF16_{64x64,128x128} (80 bytes).
 // A: [B, M, KPad] FP16 (KPad % 32 == 0)
 // B: [B, KPad, NPad] FP16 (NPad % 8 == 0)
@@ -228,82 +212,6 @@ func BuildCastF32ToF16PadVec4() []uint32 {
 			kb.StoreLocal(packed, kb.BinOp(OpBitwiseOr, kb.TU64, kb.U32ToU64(lo), kb.ShlU64(kb.U32ToU64(hi), c32U64)))
 		})
 		kb.StoreU64(dstU64, outIdx, kb.LoadLocal(kb.TU64, packed))
-	})
-	return kb.EndMain()
-}
-
-// BuildIm2Col3x3F16 generates an NCHW 3x3 im2col kernel outputting [KPad, NPad] FP16 (u32 packed).
-// Dispatch: gx = (KPad*(NPad/2) + 255) / 256, gy = 1, gz = 1.
-func BuildIm2Col3x3F16() []uint32 {
-	types := []uint32{
-		PCTypeU64, PCTypeU64,
-		PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32,
-	}
-	offsets := []uint32{0, 8, 16, 20, 24, 28, 32, 36, 40, 44, 48}
-	kb := NewKernelBuilder(256, types, offsets, false)
-	kb.BeginMain(256)
-
-	xBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(0, kb.TU64))
-	colBuf := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(1, kb.TU64))
-	Cin := kb.LoadPC(2, kb.TU32)
-	iH := kb.LoadPC(3, kb.TU32)
-	iW := kb.LoadPC(4, kb.TU32)
-	oH := kb.LoadPC(5, kb.TU32)
-	oW := kb.LoadPC(6, kb.TU32)
-	stride := kb.LoadPC(7, kb.TU32)
-	pad := kb.LoadPC(8, kb.TU32)
-	kPad := kb.LoadPC(9, kb.TU32)
-	nPad := kb.LoadPC(10, kb.TU32)
-
-	oHW := kb.IMul(oH, oW)
-	kReal := kb.IMul(Cin, kb.M.ConstantU32(kb.TU32, 9))
-	nPadHalf := kb.Shr(nPad, kb.C1)
-	totalPairs := kb.IMul(kPad, nPadHalf)
-	gid := kb.GIdX()
-
-	kb.If(kb.ULt(gid, totalPairs), func() {
-		rowIdx := kb.UDiv(gid, nPadHalf)
-		cPair := kb.UMod(gid, nPadHalf)
-		n0 := kb.Shl(cPair, kb.C1)
-
-		v0 := kb.DeclareLocal(kb.TF32)
-		v1 := kb.DeclareLocal(kb.TF32)
-		kb.StoreLocal(v0, kb.CF0)
-		kb.StoreLocal(v1, kb.CF0)
-
-		kb.If(kb.ULt(rowIdx, kReal), func() {
-			c9 := kb.M.ConstantU32(kb.TU32, 9)
-			kIdx := kb.UMod(rowIdx, c9)
-			ic := kb.UDiv(rowIdx, c9)
-			kh := kb.UDiv(kIdx, kb.C3)
-			kw := kb.UMod(kIdx, kb.C3)
-			iHS := kb.S32ToS32(iH)
-			iWS := kb.S32ToS32(iW)
-			padS := kb.S32ToS32(pad)
-			c0s := kb.M.ConstantS32(kb.TS32, 0)
-			xChanBase := kb.IMul(ic, kb.IMul(iH, iW))
-
-			loadOne := func(nIdx, dstVar uint32) {
-				kb.If(kb.ULt(nIdx, oHW), func() {
-					oh := kb.UDiv(nIdx, oW)
-					ow := kb.UMod(nIdx, oW)
-					ihS := kb.SSub(kb.S32ToS32(kb.IAdd(kb.IMul(oh, stride), kh)), padS)
-					iwS := kb.SSub(kb.S32ToS32(kb.IAdd(kb.IMul(ow, stride), kw)), padS)
-					inB := kb.LogAnd(
-						kb.LogAnd(kb.SGe(ihS, c0s), kb.SLt(ihS, iHS)),
-						kb.LogAnd(kb.SGe(iwS, c0s), kb.SLt(iwS, iWS)),
-					)
-					kb.If(inB, func() {
-						ih := kb.S32ToU32(ihS)
-						iw := kb.S32ToU32(iwS)
-						kb.StoreLocal(dstVar, kb.LoadF32(xBuf, kb.IAdd(xChanBase, kb.IAdd(kb.IMul(ih, iW), iw))))
-					})
-				})
-			}
-			loadOne(n0, v0)
-			loadOne(kb.IAdd(n0, kb.C1), v1)
-		})
-		kb.StoreU32(colBuf, gid, kb.PackHalf2x16(kb.LoadLocal(kb.TF32, v0), kb.LoadLocal(kb.TF32, v1)))
 	})
 	return kb.EndMain()
 }

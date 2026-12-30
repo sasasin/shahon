@@ -331,7 +331,7 @@ func TestONNXKernelsGPU(t *testing.T) {
 
 		const eps = float32(1e-5)
 		lnPC := LayerNormPC{AddrX: xB.BDA, AddrGamma: gB.BDA, AddrBeta: bB.BDA, AddrY: yB.BDA, Rows: rows, D: D, Eps: eps}
-		runKernelTest(t, ctx, BuildLayerNorm(), unsafe.Pointer(&lnPC), uint32(unsafe.Sizeof(lnPC)), rows, 1, 1)
+		runKernelTestSubgroup(t, ctx, BuildLayerNormWave32(), unsafe.Pointer(&lnPC), uint32(unsafe.Sizeof(lnPC)), 32, rows, 1, 1)
 		wantLN := make([]float32, rows*D)
 		for r := 0; r < rows; r++ {
 			mean := 0.0
@@ -524,7 +524,6 @@ func TestCoopGEMMAndGEMVGPU(t *testing.T) {
 		spv64 := BuildCoopGEMMF16xF16_64x64()
 		spv128 := BuildCoopGEMMF16xF16_128x128()
 		castSPV := BuildCastF32ToF16Pad()
-		im2colSPV := BuildIm2Col3x3F16()
 		rowSPV := BuildRowGEMVF16()
 
 		cases := []struct {
@@ -613,65 +612,51 @@ func TestCoopGEMMAndGEMVGPU(t *testing.T) {
 			})
 		}
 
-		// Test Im2Col3x3F16 + RowGEMVF16 end-to-end against CPU 3x3 conv reference.
-		t.Run("Im2Col3x3F16_RowGEMVF16", func(t *testing.T) {
-			const cin, ih, iw, oh, ow, pad, stride = 4, 5, 5, 5, 5, 1, 1
-			kReal := uint32(cin * 9)
-			kPad := (kReal + 31) &^ 31
-			nReal := uint32(oh * ow)
-			nPad := (nReal + 7) &^ 7
-			x := make([]float32, cin*ih*iw)
-			w := make([]float32, kReal)
+		// Test RowGEMVF16 directly against CPU 1xK * KxN reference.
+		t.Run("RowGEMVF16", func(t *testing.T) {
+			const kReal, nReal = 36, 25
+			kPad := uint32((kReal + 31) &^ 31)
+			nPad := uint32((nReal + 7) &^ 7)
+			a := make([]float32, kReal)
+			b := make([]float32, kReal*nReal)
 			bias := []float32{0.25}
-			for i := range x {
-				x[i] = float32((i%17)-8) * 0.05
+			for i := range a {
+				a[i] = float32((i%13)-6) * 0.04
 			}
-			for i := range w {
-				w[i] = float32((i%13)-6) * 0.04
+			for i := range b {
+				b[i] = float32((i%17)-8) * 0.05
 			}
 			want := make([]float32, nReal)
-			for y := 0; y < oh; y++ {
-				for x0 := 0; x0 < ow; x0++ {
-					acc := float64(bias[0])
-					for c := 0; c < cin; c++ {
-						for kh := 0; kh < 3; kh++ {
-							for kw := 0; kw < 3; kw++ {
-								iy, ix := y*stride+kh-pad, x0*stride+kw-pad
-								if iy >= 0 && iy < ih && ix >= 0 && ix < iw {
-									acc += float64(w[c*9+kh*3+kw]) * float64(x[(c*ih+iy)*iw+ix])
-								}
-							}
-						}
-					}
-					want[y*ow+x0] = float32(refAct(acc, 1))
+			for n := 0; n < nReal; n++ {
+				acc := float64(bias[0])
+				for k := 0; k < kReal; k++ {
+					acc += float64(a[k]) * float64(b[k*nReal+n])
 				}
+				want[n] = float32(refAct(acc, 1))
 			}
-			xB, _ := allocHostF32(t, ctx, x)
-			defer ctx.DestroyBuffer(xB)
-			wB, _ := allocHostF32(t, ctx, w)
-			defer ctx.DestroyBuffer(wB)
-			w16B, _ := allocHostU32(t, ctx, make([]uint32, kPad/2))
-			defer ctx.DestroyBuffer(w16B)
-			col16B, _ := allocHostU32(t, ctx, make([]uint32, kPad*(nPad/2)))
-			defer ctx.DestroyBuffer(col16B)
+			aB, _ := allocHostF32(t, ctx, a)
+			defer ctx.DestroyBuffer(aB)
+			bB, _ := allocHostF32(t, ctx, b)
+			defer ctx.DestroyBuffer(bB)
+			a16B, _ := allocHostU32(t, ctx, make([]uint32, kPad/2))
+			defer ctx.DestroyBuffer(a16B)
+			b16B, _ := allocHostU32(t, ctx, make([]uint32, kPad*(nPad/2)))
+			defer ctx.DestroyBuffer(b16B)
 			biB, _ := allocHostF32(t, ctx, bias)
 			defer ctx.DestroyBuffer(biB)
 			cB, cSl := allocHostF32(t, ctx, make([]float32, nReal))
 			defer ctx.DestroyBuffer(cB)
 
-			cwPC := CastF16PadPC{AddrSrc: wB.BDA, AddrDst: w16B.BDA, Rows: 1, Cols: kReal, RowsPad: 1, ColsPad: kPad, Batch: 1}
-			runKernelTest(t, ctx, castSPV, unsafe.Pointer(&cwPC), uint32(unsafe.Sizeof(cwPC)), (kPad/2+255)/256, 1, 1)
-			iPC := Im2Col3x3F16PC{
-				AddrX: xB.BDA, AddrCol: col16B.BDA,
-				Cin: cin, IH: ih, IW: iw, OH: oh, OW: ow, Stride: stride, Pad: pad, KPad: kPad, NPad: nPad,
-			}
-			runKernelTest(t, ctx, im2colSPV, unsafe.Pointer(&iPC), uint32(unsafe.Sizeof(iPC)), (kPad*(nPad/2)+255)/256, 1, 1)
+			caPC := CastF16PadPC{AddrSrc: aB.BDA, AddrDst: a16B.BDA, Rows: 1, Cols: kReal, RowsPad: 1, ColsPad: kPad, Batch: 1}
+			runKernelTest(t, ctx, castSPV, unsafe.Pointer(&caPC), uint32(unsafe.Sizeof(caPC)), (kPad/2+255)/256, 1, 1)
+			cbPC := CastF16PadPC{AddrSrc: bB.BDA, AddrDst: b16B.BDA, Rows: kReal, Cols: nReal, RowsPad: kPad, ColsPad: nPad, Batch: 1}
+			runKernelTest(t, ctx, castSPV, unsafe.Pointer(&cbPC), uint32(unsafe.Sizeof(cbPC)), (kPad*(nPad/2)+255)/256, 1, 1)
 			rPC := RowGEMVF16PC{
-				AddrA: w16B.BDA, AddrB: col16B.BDA, AddrBias: biB.BDA, AddrC: cB.BDA,
+				AddrA: a16B.BDA, AddrB: b16B.BDA, AddrBias: biB.BDA, AddrC: cB.BDA,
 				N: nReal, KPad: kPad, NPad: nPad, HasBias: 1, ActMode: 1,
 			}
 			runKernelTest(t, ctx, rowSPV, unsafe.Pointer(&rPC), uint32(unsafe.Sizeof(rPC)), (nReal+255)/256, 1, 1)
-			assertClose(t, "im2col_rowgemv_f16", cSl, want, 1e-2)
+			assertClose(t, "rowgemv_f16", cSl, want, 1e-2)
 		})
 	} else {
 		t.Log("skipping CoopF16 tests (16x16x16 F16->F32 Subgroup unavailable)")

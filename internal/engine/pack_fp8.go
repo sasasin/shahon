@@ -115,34 +115,3 @@ func packMatrixFP8PerCol(src []float32, rows, cols, rowsPad, colsPad int) (rawFP
 	}
 	return rawFP8, colScales
 }
-
-// packMatrixFP8PerRow packs row-major [rows, cols] FP32 matrix A into [rowsPad, colsPad] FP8_E4M3
-// with per-row scales rowScales[m] = max_k(|A[m, k]|) / 448.0.
-func packMatrixFP8PerRow(src []float32, rows, cols, rowsPad, colsPad int) (rawFP8 []byte, rowScales []float32) {
-	rawFP8 = make([]byte, rowsPad*colsPad)
-	rowScales = make([]float32, rowsPad)
-	for r := 0; r < rowsPad; r++ {
-		rowScales[r] = 1.0
-	}
-	for r := 0; r < rows; r++ {
-		row := src[r*cols : (r+1)*cols]
-		maxAbs := float32(0)
-		for c := 0; c < cols; c++ {
-			v := float32(math.Abs(float64(row[c])))
-			if v > maxAbs {
-				maxAbs = v
-			}
-		}
-		sc := float32(1.0)
-		if maxAbs > 1e-12 {
-			sc = maxAbs / fp8E4M3Max
-		}
-		rowScales[r] = sc
-		inv := float32(1.0) / sc
-		dst := rawFP8[r*colsPad : r*colsPad+cols]
-		for c := 0; c < cols; c++ {
-			dst[c] = float32ToFP8E4M3(row[c] * inv)
-		}
-	}
-	return rawFP8, rowScales
-}

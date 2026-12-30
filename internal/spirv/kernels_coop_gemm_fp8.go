@@ -489,23 +489,3 @@ func BuildCoopGEMMFP8xFP8_128x64() []uint32 {
 func BuildCoopGEMMFP8xFP8_64x128() []uint32 {
 	return buildCoopGEMMFP8xFP8(3, false, false)
 }
-
-// BuildCoopGEMMFP8xFP8_64x64_OutF16Epi writes packed FP16 [B, M, NPad] with scales, bias, activation, and optional FP16 residual.
-func BuildCoopGEMMFP8xFP8_64x64_OutF16Epi() []uint32 {
-	return buildCoopGEMMFP8xFP8(0, false, true)
-}
-
-// BuildCoopGEMMFP8xFP8_128x64_OutF16Epi writes packed FP16 [B, M, NPad] with scales, bias, activation, and optional FP16 residual.
-func BuildCoopGEMMFP8xFP8_128x64_OutF16Epi() []uint32 {
-	return buildCoopGEMMFP8xFP8(2, false, true)
-}
-
-// BuildCoopGEMMFP8xFP8_64x128_OutF16Epi writes packed FP16 [B, M, NPad] with scales, bias, activation, and optional FP16 residual.
-func BuildCoopGEMMFP8xFP8_64x128_OutF16Epi() []uint32 {
-	return buildCoopGEMMFP8xFP8(3, false, true)
-}
-
-// BuildCoopGEMMFP8xFP8SplitK_64x64 writes scaled FP32 partial outputs [B, SplitK, M, N].
-func BuildCoopGEMMFP8xFP8SplitK_64x64() []uint32 {
-	return buildCoopGEMMFP8xFP8(0, true, false)
-}

@@ -8,8 +8,6 @@ const (
 	Version1_6  = 0x00010600
 
 	// Opcodes
-	OpNop                        uint16 = 0
-	OpUndef                      uint16 = 1
 	OpExtension                  uint16 = 10
 	OpExtInstImport              uint16 = 11
 	OpExtInst                    uint16 = 12
@@ -26,8 +24,6 @@ const (
 	OpTypeStruct                 uint16 = 30
 	OpTypePointer                uint16 = 32
 	OpTypeFunction               uint16 = 33
-	OpConstantTrue               uint16 = 41
-	OpConstantFalse              uint16 = 42
 	OpConstant                   uint16 = 43
 	OpConstantNull               uint16 = 46
 	OpFunction                   uint16 = 54
@@ -44,7 +40,6 @@ const (
 	OpFAdd                       uint16 = 129
 	OpIMul                       uint16 = 132
 	OpFMul                       uint16 = 133
-	OpBitwiseXor                 uint16 = 198
 	OpULessThan                  uint16 = 176
 	OpPhi                        uint16 = 245
 	OpLoopMerge                  uint16 = 246
@@ -57,7 +52,6 @@ const (
 	OpCooperativeMatrixLoadKHR   uint16 = 4457
 	OpCooperativeMatrixStoreKHR  uint16 = 4458
 	OpCooperativeMatrixMulAddKHR uint16 = 4459
-	OpCooperativeMatrixLengthKHR uint16 = 4460
 
 	// Capabilities
 	CapShader                        uint32 = 1
@@ -68,11 +62,8 @@ const (
 	CapFloat8EXT                     uint32 = 4212
 	CapFloat8CooperativeMatrixEXT    uint32 = 4213
 	CapStorageBuffer16BitAccess      uint32 = 4433
-	CapStorageBuffer8BitAccess       uint32 = 4448
-	CapBFloat16TypeKHR               uint32 = 5116
-	CapBFloat16CooperativeMatrixKHR  uint32 = 5118
-	CapVulkanMemoryModel             uint32 = 5345
-	CapVulkanMemoryModelDeviceScope  uint32 = 5346
+	CapStorageBuffer8BitAccess        uint32 = 4448
+	CapVulkanMemoryModel              uint32 = 5345
 	CapPhysicalStorageBufferAddresses uint32 = 5347
 	CapCooperativeMatrixKHR          uint32 = 6022
 
@@ -123,16 +114,8 @@ const (
 	CoopLayoutRowMajor uint32 = 0
 	CoopLayoutColMajor uint32 = 1
 
-	// Cooperative Matrix Operands
-	CoopOpASigned uint32 = 0x1
-	CoopOpBSigned uint32 = 0x2
-	CoopOpCSigned uint32 = 0x4
-	CoopOpRSigned uint32 = 0x8
-
 	// FPEncoding
-	FPEncodingBFloat16KHR   uint32 = 0
 	FPEncodingFloat8E4M3EXT uint32 = 4214
-	FPEncodingFloat8E5M2EXT uint32 = 4215
 )
 
 // Module builds a valid SPIR-V 1.6 binary module section by section.

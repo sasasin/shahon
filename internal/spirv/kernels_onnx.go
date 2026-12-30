@@ -808,7 +808,7 @@ func BuildMaxPool3x3() []uint32 {
 	return kb.EndMain()
 }
 
-// LayerNormPC is the push-constant layout for BuildLayerNorm (56 bytes).
+// LayerNormPC is the push-constant layout for BuildLayerNormWave32 / BuildLayerNormVec4D512Wave32 (56 bytes).
 type LayerNormPC struct {
 	AddrX     uint64
 	AddrGamma uint64
@@ -819,83 +819,6 @@ type LayerNormPC struct {
 	Eps       float32
 	Pad0      uint32
 	AddrAdd   uint64 // optional [Rows, D] FP32 residual added before norm (0 = disabled)
-}
-
-// BuildLayerNorm normalizes each row of length D with one workgroup (64 threads) per row.
-func BuildLayerNorm() []uint32 {
-	types := []uint32{
-		PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64,
-		PCTypeU32, PCTypeU32, PCTypeF32, PCTypeU32,
-		PCTypeU64,
-	}
-	offsets := []uint32{0, 8, 16, 24, 32, 36, 40, 44, 48}
-	kb := NewKernelBuilder(64, types, offsets, false)
-	smem, ptrS := kb.DeclareWorkgroupF32(64)
-	kb.BeginMain(64)
-
-	xBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(0, kb.TU64))
-	gBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(1, kb.TU64))
-	bBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(2, kb.TU64))
-	yBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(3, kb.TU64))
-	D := kb.LoadPC(5, kb.TU32)
-	eps := kb.LoadPC(6, kb.TF32)
-	addAddr := kb.LoadPC(8, kb.TU64)
-	hasAdd := kb.u64NonZero(addAddr)
-	addBuf := kb.U64ToBuf(kb.PtrBufF32, addAddr)
-	row := kb.WGIdX()
-	lid := kb.LocalIdx()
-	base := kb.IMul(row, D)
-	c64 := kb.M.ConstantU32(kb.TU32, 64)
-	dF := kb.U32ToF32(D)
-
-	loadVal := func(idx uint32) uint32 {
-		v := kb.DeclareLocal(kb.TF32)
-		kb.StoreLocal(v, kb.LoadF32(xBuf, idx))
-		kb.If(hasAdd, func() {
-			kb.StoreLocal(v, kb.FAdd(kb.LoadLocal(kb.TF32, v), kb.LoadF32(addBuf, idx)))
-		})
-		return kb.LoadLocal(kb.TF32, v)
-	}
-
-	// Mean
-	s := kb.ForU32Accum(lid, D, c64, kb.CF0, func(i, acc uint32) uint32 {
-		return kb.FAdd(acc, loadVal(kb.IAdd(base, i)))
-	})
-	kb.StoreSharedF32(smem, ptrS, lid, s)
-	kb.WorkgroupBarrier()
-	for stride := uint32(32); stride >= 1; stride >>= 1 {
-		cs := kb.M.ConstantU32(kb.TU32, stride)
-		kb.If(kb.ULt(lid, cs), func() {
-			kb.StoreSharedF32(smem, ptrS, lid, kb.FAdd(kb.LoadSharedF32(smem, ptrS, lid), kb.LoadSharedF32(smem, ptrS, kb.IAdd(lid, cs))))
-		})
-		kb.WorkgroupBarrier()
-	}
-	mean := kb.FDiv(kb.LoadSharedF32(smem, ptrS, kb.C0), dF)
-	kb.WorkgroupBarrier()
-
-	// Variance
-	vs := kb.ForU32Accum(lid, D, c64, kb.CF0, func(i, acc uint32) uint32 {
-		diff := kb.FSub(loadVal(kb.IAdd(base, i)), mean)
-		return kb.FMA(diff, diff, acc)
-	})
-	kb.StoreSharedF32(smem, ptrS, lid, vs)
-	kb.WorkgroupBarrier()
-	for stride := uint32(32); stride >= 1; stride >>= 1 {
-		cs := kb.M.ConstantU32(kb.TU32, stride)
-		kb.If(kb.ULt(lid, cs), func() {
-			kb.StoreSharedF32(smem, ptrS, lid, kb.FAdd(kb.LoadSharedF32(smem, ptrS, lid), kb.LoadSharedF32(smem, ptrS, kb.IAdd(lid, cs))))
-		})
-		kb.WorkgroupBarrier()
-	}
-	invStd := kb.FDiv(kb.CF1, kb.Sqrt(kb.FAdd(kb.FDiv(kb.LoadSharedF32(smem, ptrS, kb.C0), dF), eps)))
-
-	kb.ForU32(lid, D, c64, func(i uint32) {
-		idx := kb.IAdd(base, i)
-		norm := kb.FMul(kb.FSub(loadVal(idx), mean), invStd)
-		out := kb.FMA(norm, kb.LoadF32(gBuf, i), kb.LoadF32(bBuf, i))
-		kb.StoreF32(yBuf, idx, out)
-	})
-	return kb.EndMain()
 }
 
 // SoftmaxPC is the push-constant layout for BuildSoftmaxLastAxis (40 bytes).

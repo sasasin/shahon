@@ -46,11 +46,6 @@ func TestWinogradF4x4GPU(t *testing.T) {
 		t.Fatalf("outF16: %v", err)
 	}
 	defer ctx.DestroyComputePipeline(outF16)
-	outIn32F16, err := ctx.CreateComputePipeline(spirv.BuildWinogradOutF4x4In32OutF16(), uint32(unsafe.Sizeof(spirv.WinogradOutF2x2PC{})), 0)
-	if err != nil {
-		t.Fatalf("outIn32F16: %v", err)
-	}
-	defer ctx.DestroyComputePipeline(outIn32F16)
 
 	for _, tc := range []struct {
 		name    string
@@ -59,14 +54,12 @@ func TestWinogradF4x4GPU(t *testing.T) {
 		cout    int
 		h, w    int
 		useF16  bool
-		useM32  bool
 		actMode uint32
 		useRes  bool
 	}{
-		{"F32_B1_C64x128_24x24", 1, 64, 128, 24, 24, false, false, 0, false},
-		{"F16_B1_C96x192_24x24_SiLU_Res", 1, 96, 192, 24, 24, true, false, 1, true},
-		{"F16_B1_C96x192_24x24_M32_SiLU_Res", 1, 96, 192, 24, 24, true, true, 1, true},
-		{"F16_B2_C64x128_16x16_Bias", 2, 64, 128, 16, 16, true, false, 0, false},
+		{"F32_B1_C64x128_24x24", 1, 64, 128, 24, 24, false, 0, false},
+		{"F16_B1_C96x192_24x24_SiLU_Res", 1, 96, 192, 24, 24, true, 1, true},
+		{"F16_B2_C64x128_16x16_Bias", 2, 64, 128, 16, 16, true, 0, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cinPad := alignUpInt(tc.cin, 32)
@@ -153,11 +146,7 @@ func TestWinogradF4x4GPU(t *testing.T) {
 			biasBytes := encodeFloat32Slice(bias)
 			uBytes := packConv3x3WinogradF4x4F16(wt, tc.cout, tc.cin, cinPad)
 			vBytes := uint64(36) * uint64(cinPad) * uint64(ntPadTotal) * 2
-			mElem := uint64(2)
-			if tc.useM32 {
-				mElem = 4
-			}
-			mBytes := uint64(36) * uint64(tc.cout) * uint64(ntPadTotal) * mElem
+			mBytes := uint64(36) * uint64(tc.cout) * uint64(ntPadTotal) * 2
 
 			allocUpload := func(data []byte) *vk.Buffer {
 				buf, err := ctx.CreateBuffer(alignUp(uint64(len(data)), 256), vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropHostVisible|vk.MemPropHostCoherent, 0)
@@ -216,11 +205,7 @@ func TestWinogradF4x4GPU(t *testing.T) {
 			elemB := uint64(4)
 			if tc.useF16 {
 				inPipe = inF16
-				if tc.useM32 {
-					outPipe = outIn32F16
-				} else {
-					outPipe = outF16
-				}
+				outPipe = outF16
 				elemB = 2
 			}
 			for bi := 0; bi < tc.B; bi++ {
@@ -238,13 +223,7 @@ func TestWinogradF4x4GPU(t *testing.T) {
 				M: uint32(tc.cout), N: uint32(ntPadTotal), KPad: uint32(cinPad), NPad: uint32(ntPadTotal),
 				StrideA: uint32(tc.cout * cinPad), StrideB: uint32(cinPad * ntPadTotal), StrideC: uint32(tc.cout * ntPadTotal),
 			}
-			if tc.useM32 {
-				if ntPadTotal >= 128 {
-					ctx.CmdBindDispatch(cb, pipes.gemmCoopF16_64x128, unsafe.Pointer(&gpc), uint32(unsafe.Sizeof(gpc)), uint32((ntPadTotal+127)/128), uint32((tc.cout+63)/64), 36)
-				} else {
-					ctx.CmdBindDispatch(cb, pipes.gemmCoopF16_64, unsafe.Pointer(&gpc), uint32(unsafe.Sizeof(gpc)), uint32((ntPadTotal+63)/64), uint32((tc.cout+63)/64), 36)
-				}
-			} else if ntPadTotal >= 128 {
+			if ntPadTotal >= 128 {
 				ctx.CmdBindDispatch(cb, pipes.gemmCoopF16_64x128_F16, unsafe.Pointer(&gpc), uint32(unsafe.Sizeof(gpc)), uint32((ntPadTotal+127)/128), uint32((tc.cout+63)/64), 36)
 			} else {
 				ctx.CmdBindDispatch(cb, pipes.gemmCoopF16_64_F16, unsafe.Pointer(&gpc), uint32(unsafe.Sizeof(gpc)), uint32((ntPadTotal+63)/64), uint32((tc.cout+63)/64), 36)

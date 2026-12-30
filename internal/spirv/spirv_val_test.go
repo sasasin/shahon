@@ -38,7 +38,6 @@ func TestAllKernelsPassSpirvVal(t *testing.T) {
 		{"resize_bilinear", BuildResizeBilinearAlignCorners},
 		{"pad2d_constant", BuildPad2DConstant},
 		{"maxpool_3x3", BuildMaxPool3x3},
-		{"layer_norm", BuildLayerNorm},
 		{"softmax_last_axis", BuildSoftmaxLastAxis},
 		{"transpose_4d", BuildTranspose4D},
 		{"mod_i64", BuildModI64},
@@ -58,7 +57,6 @@ func TestAllKernelsPassSpirvVal(t *testing.T) {
 
 		// kernels_coop_gemm.go
 		{"cast_f32_to_f16_pad", BuildCastF32ToF16Pad},
-		{"im2col_3x3_f16", BuildIm2Col3x3F16},
 		{"coop_gemm_f16_64", BuildCoopGEMMF16xF16_64x64},
 		{"coop_gemm_f16_128", BuildCoopGEMMF16xF16_128x128},
 		{"row_gemv_f16", BuildRowGEMVF16},
@@ -87,15 +85,9 @@ func TestAllKernelsPassSpirvVal(t *testing.T) {
 		{"swiglu_split_v4", func() []uint32 { return BuildSwiGLUSplitVec4(false) }},
 		{"swiglu_split_v4_f16", func() []uint32 { return BuildSwiGLUSplitVec4(true) }},
 		{"cast_f32_to_fp8_row", BuildCastF32ToFP8PerRow},
-		{"cast_f16_mul_to_fp8_col", BuildCastF16MulToFP8PerCol},
-		{"cast_f32_mul_to_fp8_col", BuildCastF32MulToFP8PerCol},
 		{"coop_gemm_fp8_64", BuildCoopGEMMFP8xFP8_64x64},
 		{"coop_gemm_fp8_128x64", BuildCoopGEMMFP8xFP8_128x64},
 		{"coop_gemm_fp8_64x128", BuildCoopGEMMFP8xFP8_64x128},
-		{"coop_gemm_fp8_64_f16_epi", BuildCoopGEMMFP8xFP8_64x64_OutF16Epi},
-		{"coop_gemm_fp8_128x64_f16_epi", BuildCoopGEMMFP8xFP8_128x64_OutF16Epi},
-		{"coop_gemm_fp8_64x128_f16_epi", BuildCoopGEMMFP8xFP8_64x128_OutF16Epi},
-		{"coop_gemm_fp8_sk_64", BuildCoopGEMMFP8xFP8SplitK_64x64},
 		{"fast_copy_v4", BuildFastCopyVec4},
 		{"contig_add_v4", func() []uint32 { return BuildContiguousBinOpVec4("add") }},
 		{"add_bcast_inner_v4", BuildBroadcastInnerAddVec4},
@@ -127,8 +119,6 @@ func TestAllKernelsPassSpirvVal(t *testing.T) {
 		{"winograd_in_f4x4_in16", BuildWinogradInF4x4InF16},
 		{"winograd_out_f4x4", BuildWinogradOutF4x4},
 		{"winograd_out_f4x4_out16", BuildWinogradOutF4x4OutF16},
-		{"winograd_out_f4x4_in32", BuildWinogradOutF4x4In32},
-		{"winograd_out_f4x4_in32_out16", BuildWinogradOutF4x4In32OutF16},
 
 		// Native FP16 intermediate arena kernels
 		{"coop_gemm_f16_64_f16_epi", BuildCoopGEMMF16xF16_64x64_OutF16Epi},
@@ -146,7 +136,6 @@ func TestAllKernelsPassSpirvVal(t *testing.T) {
 		{"reduce_splitk_v4_f16", BuildReduceSplitKVec4F16},
 		{"dw_conv3x3_t24_f16", BuildDepthwiseConv3x3Tile24F16},
 		{"dw_conv3x3_t24_f16_mean", BuildDepthwiseConv3x3Tile24F16Mean},
-		{"conv3x3_smallm_t16_in16", BuildDirectConv3x3SmallMTile16InF16},
 		{"conv3x3_smallm_t8_in16", BuildDirectConv3x3SmallMTile8InF16},
 		{"channel_mul_v4_f16", BuildChannelMulVec4F16},
 		{"channel_affine_v4_f16", BuildChannelAffineVec4F16},
