@@ -3674,10 +3674,17 @@ func (s *Session) recordNodes(
 			}
 			gL := locOf(n.Inputs[4])
 			bL := locOf(n.Inputs[5])
+			qCol := uint32(n.AttrInt(attrDiffQCol, 0))
+			kCol := uint32(n.AttrInt(attrDiffKCol, 0))
+			vCol := uint32(n.AttrInt(attrDiffVCol, 0))
+			qStride := uint32(n.AttrInt(attrDiffQStride, 0))
+			kStride := uint32(n.AttrInt(attrDiffKStride, 0))
+			vStride := uint32(n.AttrInt(attrDiffVStride, 0))
 			pc := spirv.FlashDiffAttnPC{
-				AddrQ: qL.bda, AddrK: kL.bda, AddrV: vL.bda, AddrMask: maskBDA,
+				AddrQ: qL.bda + uint64(qCol)*4, AddrK: kL.bda + uint64(kCol)*4, AddrV: vL.bda + uint64(vCol)*4, AddrMask: maskBDA,
 				AddrGamma: gL.bda, AddrBeta: bL.bda, AddrOut: outL.bda,
 				S: S, H: H, Lambda: lambda, Eps: eps, QScale: 1.0,
+				QStride: qStride, KStride: kStride, VStride: vStride,
 			}
 			if prof != nil {
 				// 2*B*H*S*S*(16+16) + 2*B*H*S*S*32 = 128*B*H*S*S FLOPs

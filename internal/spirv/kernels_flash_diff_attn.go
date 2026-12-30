@@ -2,9 +2,10 @@ package spirv
 
 import "math"
 
-// FlashDiffAttnPC is the push-constant layout for BuildFlashDiffAttn (80 bytes).
+// FlashDiffAttnPC is the push-constant layout for BuildFlashDiffAttn (88 bytes).
 // Computes fused Differential Multi-Head Attention + subln LayerNorm + head-merge layout:
-//   Q, K, V: [B, S, H*32] FP32 (H*32 == C, D_qk = 16 per half-head, D_v = 32 per head)
+//   Q, K, V: [B, S, H*32] FP32 (H*32 == C, D_qk = 16 per half-head, D_v = 32 per head),
+//            or strided column slices with row strides QStride/KStride/VStride (0 = H*32).
 //   Mask:    optional [B, S] FP32 broadcast mask (0 = disabled)
 //   Gamma:   [32] FP32 subln weight
 //   Beta:    [32] FP32 subln bias
@@ -22,6 +23,9 @@ type FlashDiffAttnPC struct {
 	Lambda    float32
 	Eps       float32
 	QScale    float32
+	QStride   uint32
+	KStride   uint32
+	VStride   uint32
 	Pad0      uint32
 }
 
@@ -33,13 +37,13 @@ func BuildFlashDiffAttn() []uint32 {
 		PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64,
 		PCTypeU64, PCTypeU64, PCTypeU64,
 		PCTypeU32, PCTypeU32, PCTypeF32, PCTypeF32,
-		PCTypeF32, PCTypeU32,
+		PCTypeF32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32,
 	}
 	offsets := []uint32{
 		0, 8, 16, 24,
 		32, 40, 48,
 		56, 60, 64, 68,
-		72, 76,
+		72, 76, 80, 84, 88,
 	}
 	kb := NewKernelBuilder(256, types, offsets, true)
 
@@ -66,6 +70,9 @@ func BuildFlashDiffAttn() []uint32 {
 	lambda := kb.LoadPC(9, kb.TF32)
 	eps := kb.LoadPC(10, kb.TF32)
 	qScale := kb.LoadPC(11, kb.TF32)
+	qStridePC := kb.LoadPC(12, kb.TU32)
+	kStridePC := kb.LoadPC(13, kb.TU32)
+	vStridePC := kb.LoadPC(14, kb.TU32)
 
 	wgX := kb.WGIdX()
 	h := kb.WGIdY()
@@ -75,6 +82,9 @@ func BuildFlashDiffAttn() []uint32 {
 	lane := kb.BitAnd(lid, kb.M.ConstantU32(kb.TU32, 31))
 
 	C := kb.Shl(H, kb.C5)
+	qC := kb.Select(kb.TU32, kb.INe(qStridePC, kb.C0), qStridePC, C)
+	kC := kb.Select(kb.TU32, kb.INe(kStridePC, kb.C0), kStridePC, C)
+	vC := kb.Select(kb.TU32, kb.INe(vStridePC, kb.C0), vStridePC, C)
 	c256 := kb.M.ConstantU32(kb.TU32, 256)
 	c33 := kb.M.ConstantU32(kb.TU32, kvStride)
 	c128 := kb.M.ConstantU32(kb.TU32, 128)
@@ -82,6 +92,9 @@ func BuildFlashDiffAttn() []uint32 {
 	bBase := kb.IMul(kb.IMul(b, S), C)
 	hOff := kb.Shl(h, kb.C5)
 	bhBase := kb.IAdd(bBase, hOff)
+	qBHBase := kb.IAdd(kb.IMul(kb.IMul(b, S), qC), hOff)
+	kBHBase := kb.IAdd(kb.IMul(kb.IMul(b, S), kC), hOff)
+	vBHBase := kb.IAdd(kb.IMul(kb.IMul(b, S), vC), hOff)
 	q0 := kb.Shl(wgX, kb.C3)
 	qIdx := kb.IAdd(q0, wave)
 	qValid := kb.ULt(qIdx, S)
@@ -90,11 +103,11 @@ func BuildFlashDiffAttn() []uint32 {
 	kb.ForU32(lid, sTotal, c256, func(idx uint32) {
 		kRow := kb.Shr(idx, kb.C5)
 		d := kb.BitAnd(idx, c31)
-		gIdx := kb.IAdd(bhBase, kb.IAdd(kb.IMul(kRow, C), d))
+		gIdx := kb.IAdd(kBHBase, kb.IAdd(kb.IMul(kRow, kC), d))
 		kb.StoreSharedF32(kvLDS, ptrKV, kb.IAdd(kb.IMul(kRow, c33), d), kb.LoadF32(kBuf, gIdx))
 	})
 	kb.If(qValid, func() {
-		gIdx := kb.IAdd(bhBase, kb.IAdd(kb.IMul(qIdx, C), lane))
+		gIdx := kb.IAdd(qBHBase, kb.IAdd(kb.IMul(qIdx, qC), lane))
 		kb.StoreSharedF32(qLDS, ptrQ, lid, kb.FMul(kb.LoadF32(qBuf, gIdx), qScale))
 	})
 	kb.If(kb.ULt(lid, S), func() {
@@ -182,7 +195,7 @@ func BuildFlashDiffAttn() []uint32 {
 	kb.ForU32(lid, sTotal, c256, func(idx uint32) {
 		vRow := kb.Shr(idx, kb.C5)
 		d := kb.BitAnd(idx, c31)
-		gIdx := kb.IAdd(bhBase, kb.IAdd(kb.IMul(vRow, C), d))
+		gIdx := kb.IAdd(vBHBase, kb.IAdd(kb.IMul(vRow, vC), d))
 		kb.StoreSharedF32(kvLDS, ptrKV, kb.IAdd(kb.IMul(vRow, c33), d), kb.LoadF32(vBuf, gIdx))
 	})
 	kb.WorkgroupBarrier()

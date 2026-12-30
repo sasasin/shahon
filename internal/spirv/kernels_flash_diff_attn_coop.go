@@ -11,13 +11,13 @@ func BuildFlashDiffAttnCoopF16() []uint32 {
 		PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64,
 		PCTypeU64, PCTypeU64, PCTypeU64,
 		PCTypeU32, PCTypeU32, PCTypeF32, PCTypeF32,
-		PCTypeF32, PCTypeU32,
+		PCTypeF32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32,
 	}
 	offsets := []uint32{
 		0, 8, 16, 24,
 		32, 40, 48,
 		56, 60, 64, 68,
-		72, 76,
+		72, 76, 80, 84, 88,
 	}
 	kb := NewKernelBuilder(64, types, offsets, true)
 	kb.M.Capability(CapCooperativeMatrixKHR)
@@ -78,6 +78,9 @@ func BuildFlashDiffAttnCoopF16() []uint32 {
 	lambda := kb.LoadPC(9, kb.TF32)
 	eps := kb.LoadPC(10, kb.TF32)
 	qScale := kb.LoadPC(11, kb.TF32)
+	qStridePC := kb.LoadPC(12, kb.TU32)
+	kStridePC := kb.LoadPC(13, kb.TU32)
+	vStridePC := kb.LoadPC(14, kb.TU32)
 
 	wgX := kb.WGIdX()
 	h := kb.WGIdY()
@@ -87,7 +90,14 @@ func BuildFlashDiffAttnCoopF16() []uint32 {
 	lane := kb.BitAnd(lid, c31)
 
 	C := kb.Shl(H, kb.C5)
-	bhBase := kb.IAdd(kb.IMul(kb.IMul(b, S), C), kb.Shl(h, kb.C5))
+	qC := kb.Select(kb.TU32, kb.INe(qStridePC, kb.C0), qStridePC, C)
+	kC := kb.Select(kb.TU32, kb.INe(kStridePC, kb.C0), kStridePC, C)
+	vC := kb.Select(kb.TU32, kb.INe(vStridePC, kb.C0), vStridePC, C)
+	hOff := kb.Shl(h, kb.C5)
+	bhBase := kb.IAdd(kb.IMul(kb.IMul(b, S), C), hOff)
+	qBHBase := kb.IAdd(kb.IMul(kb.IMul(b, S), qC), hOff)
+	kBHBase := kb.IAdd(kb.IMul(kb.IMul(b, S), kC), hOff)
+	vBHBase := kb.IAdd(kb.IMul(kb.IMul(b, S), vC), hOff)
 	q0 := kb.Shl(wgX, kb.C5) // wgX * 32
 	negInf := kb.M.ConstantF32(kb.TF32, float32(math.Inf(-1)))
 
@@ -96,7 +106,7 @@ func BuildFlashDiffAttnCoopF16() []uint32 {
 		v := kb.DeclareLocal(kb.TF32)
 		kb.StoreLocal(v, kb.CF0)
 		kb.If(kb.ULt(qRow, S), func() {
-			gIdx := kb.IAdd(bhBase, kb.IAdd(kb.IMul(qRow, C), d))
+			gIdx := kb.IAdd(qBHBase, kb.IAdd(kb.IMul(qRow, qC), d))
 			kb.StoreLocal(v, kb.FMul(kb.LoadF32(qBuf, gIdx), qScale))
 		})
 		return kb.LoadLocal(kb.TF32, v)
@@ -236,7 +246,7 @@ func BuildFlashDiffAttnCoopF16() []uint32 {
 			v := kb.DeclareLocal(kb.TF32)
 			kb.StoreLocal(v, kb.CF0)
 			kb.If(kb.ULt(kRow, S), func() {
-				gIdx := kb.IAdd(bhBase, kb.IAdd(kb.IMul(kRow, C), d))
+				gIdx := kb.IAdd(kBHBase, kb.IAdd(kb.IMul(kRow, kC), d))
 				kb.StoreLocal(v, kb.LoadF32(kBuf, gIdx))
 			})
 			return kb.LoadLocal(kb.TF32, v)
@@ -256,7 +266,7 @@ func BuildFlashDiffAttnCoopF16() []uint32 {
 			v := kb.DeclareLocal(kb.TF32)
 			kb.StoreLocal(v, kb.CF0)
 			kb.If(kb.ULt(kRow, S), func() {
-				gIdx := kb.IAdd(bhBase, kb.IAdd(kb.IMul(kRow, C), d))
+				gIdx := kb.IAdd(vBHBase, kb.IAdd(kb.IMul(kRow, vC), d))
 				kb.StoreLocal(v, kb.LoadF32(vBuf, gIdx))
 			})
 			return kb.LoadLocal(kb.TF32, v)

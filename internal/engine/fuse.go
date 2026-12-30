@@ -1399,5 +1399,9 @@ func FuseGraph(g *onnx.Graph, si *onnx.ShapeInfo) FusionStats {
 		stats.RemovedNodes += compactNodes(g, removed)
 	}
 
+	if nFusedMM := fuseTransformerSiblingMatMuls(g, si); nFusedMM > 0 {
+		stats.RemovedNodes += nFusedMM
+	}
+
 	return stats
 }
