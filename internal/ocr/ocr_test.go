@@ -9,18 +9,18 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/sasasin/ftcn-ocr/internal/config"
+	"github.com/sasasin/shahon/internal/config"
 )
 
 func requireModelDir(t *testing.T) string {
 	t.Helper()
-	dir := os.Getenv("FTCN_OCR_MODEL_DIR")
+	dir := os.Getenv("SHAHON_MODEL_DIR")
 	if dir == "" {
 		dir = filepath.Join("..", "..", "models")
 	}
 	for _, f := range []string{"TextDetector.onnx", "TransformerEncoder.onnx", "TransformerDecoder.onnx"} {
 		if _, err := os.Stat(filepath.Join(dir, f)); err != nil {
-			t.Skipf("real ONNX models not found (checked %s); set FTCN_OCR_MODEL_DIR to run", dir)
+			t.Skipf("real ONNX models not found (checked %s); set SHAHON_MODEL_DIR to run", dir)
 		}
 	}
 	return dir
@@ -28,12 +28,12 @@ func requireModelDir(t *testing.T) string {
 
 func requireTestdataDir(t *testing.T, modelDir string) string {
 	t.Helper()
-	dir := strings.TrimSpace(os.Getenv("FTCN_OCR_TESTDATA_DIR"))
+	dir := strings.TrimSpace(os.Getenv("SHAHON_TESTDATA_DIR"))
 	if dir == "" {
 		dir = filepath.Join(modelDir, "..", "testdata")
 	}
 	if _, err := os.Stat(filepath.Join(dir, "test1.png")); err != nil {
-		t.Skipf("testdata not found (checked %s); set FTCN_OCR_TESTDATA_DIR to run", dir)
+		t.Skipf("testdata not found (checked %s); set SHAHON_TESTDATA_DIR to run", dir)
 	}
 	return dir
 }

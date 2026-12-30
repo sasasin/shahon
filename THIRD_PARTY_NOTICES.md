@@ -1,6 +1,6 @@
 # Third-Party Notices
 
-This project (`ftcn-ocr`) is licensed under the MIT License (see [LICENSE](LICENSE)).
+This project (`shahon`) is licensed under the MIT License (see [LICENSE](LICENSE)).
 It incorporates code, ABI definitions, and format-compatible implementations derived from or conforming to the following third-party projects and open specifications.
 
 ---

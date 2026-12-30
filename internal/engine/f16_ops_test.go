@@ -6,8 +6,8 @@ import (
 	"testing"
 	"unsafe"
 
-	"github.com/sasasin/ftcn-ocr/internal/spirv"
-	"github.com/sasasin/ftcn-ocr/internal/vk"
+	"github.com/sasasin/shahon/internal/spirv"
+	"github.com/sasasin/shahon/internal/vk"
 )
 
 func f32ToF16Bits(f float32) uint16 {

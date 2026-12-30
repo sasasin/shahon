@@ -10,18 +10,18 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sasasin/ftcn-ocr/internal/vk"
+	"github.com/sasasin/shahon/internal/vk"
 )
 
 func requireModelDir(t *testing.T) string {
 	t.Helper()
-	dir := os.Getenv("FTCN_OCR_MODEL_DIR")
+	dir := os.Getenv("SHAHON_MODEL_DIR")
 	if dir == "" {
 		dir = filepath.Join("..", "..", "models")
 	}
 	for _, f := range []string{"TextDetector.onnx", "TransformerEncoder.onnx", "TransformerDecoder.onnx"} {
 		if _, err := os.Stat(filepath.Join(dir, f)); err != nil {
-			t.Skipf("real ONNX models not found (checked %s); set FTCN_OCR_MODEL_DIR to run", dir)
+			t.Skipf("real ONNX models not found (checked %s); set SHAHON_MODEL_DIR to run", dir)
 		}
 	}
 	return dir
@@ -239,7 +239,7 @@ func TestRealModelsMatchCPUOracleFP32(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping GPU/model oracle test in -short mode")
 	}
-	t.Setenv("FTCN_OCR_PRECISION", PrecisionFP32)
+	t.Setenv("SHAHON_PRECISION", PrecisionFP32)
 	runOracleSuite(t, 1e-3, 1e-4, 0.999999)
 }
 

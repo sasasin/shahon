@@ -4,7 +4,7 @@ import (
 	"encoding/binary"
 	"math"
 
-	"github.com/sasasin/ftcn-ocr/internal/spirv"
+	"github.com/sasasin/shahon/internal/spirv"
 )
 
 // float32ToFloat16 converts IEEE-754 float32 to IEEE-754 binary16 (round-to-nearest-even,

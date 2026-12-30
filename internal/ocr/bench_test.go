@@ -11,8 +11,8 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/sasasin/ftcn-ocr/internal/config"
-	"github.com/sasasin/ftcn-ocr/internal/engine"
+	"github.com/sasasin/shahon/internal/config"
+	"github.com/sasasin/shahon/internal/engine"
 )
 
 const (
@@ -21,18 +21,18 @@ const (
 
 func requireBenchDir(t *testing.T) string {
 	t.Helper()
-	dir := strings.TrimSpace(os.Getenv("FTCN_OCR_BENCH_DIR"))
+	dir := strings.TrimSpace(os.Getenv("SHAHON_BENCH_DIR"))
 	if dir == "" {
-		t.Skip("set FTCN_OCR_BENCH_DIR to run book dataset tests")
+		t.Skip("set SHAHON_BENCH_DIR to run book dataset tests")
 	}
 	return dir
 }
 
 func requireRealPages(t *testing.T) []string {
 	t.Helper()
-	dir := strings.TrimSpace(os.Getenv("FTCN_OCR_REAL_PAGES_DIR"))
+	dir := strings.TrimSpace(os.Getenv("SHAHON_REAL_PAGES_DIR"))
 	if dir == "" {
-		t.Skip("set FTCN_OCR_REAL_PAGES_DIR to run real-page tests")
+		t.Skip("set SHAHON_REAL_PAGES_DIR to run real-page tests")
 	}
 	imgs, err := listBenchImages(dir)
 	if err != nil || len(imgs) == 0 {
@@ -90,28 +90,28 @@ func TestBenchBookDataset(t *testing.T) {
 	mDir := requireModelDir(t)
 
 	pages := 20
-	if v := strings.TrimSpace(os.Getenv("FTCN_OCR_BENCH_PAGES")); v != "" {
+	if v := strings.TrimSpace(os.Getenv("SHAHON_BENCH_PAGES")); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
 			pages = n
 		}
 	}
 	workers := 0
-	if v := strings.TrimSpace(os.Getenv("FTCN_OCR_WORKERS")); v != "" {
+	if v := strings.TrimSpace(os.Getenv("SHAHON_WORKERS")); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
 			workers = n
 		}
 	}
-	useGPUProf := envTrue("FTCN_OCR_GPUPROF")
+	useGPUProf := envTrue("SHAHON_GPUPROF")
 	if useGPUProf {
 		workers = 1
 	}
-	useDeskew := envTrue("FTCN_OCR_BENCH_DESKEW")
-	goldenDir := strings.TrimSpace(os.Getenv("FTCN_OCR_GOLDEN_DIR"))
+	useDeskew := envTrue("SHAHON_BENCH_DESKEW")
+	goldenDir := strings.TrimSpace(os.Getenv("SHAHON_GOLDEN_DIR"))
 	if useDeskew {
 		goldenDir = ""
 	}
-	maxAllowedCER := envFloat(t, "FTCN_OCR_MAX_CER", 0.0)
-	traceOut := strings.TrimSpace(os.Getenv("FTCN_OCR_TRACE_OUT"))
+	maxAllowedCER := envFloat(t, "SHAHON_MAX_CER", 0.0)
+	traceOut := strings.TrimSpace(os.Getenv("SHAHON_TRACE_OUT"))
 
 	pipe, err := NewPipeline(mDir)
 	if err != nil {
@@ -282,11 +282,11 @@ func TestRealPagesExactMatch(t *testing.T) {
 	existing := requireRealPages(t)
 	mDir := requireModelDir(t)
 
-	goldenDir := strings.TrimSpace(os.Getenv("FTCN_OCR_REAL_GOLDEN_DIR"))
+	goldenDir := strings.TrimSpace(os.Getenv("SHAHON_REAL_GOLDEN_DIR"))
 	if goldenDir == "" {
 		goldenDir = defaultRealGoldenDir
 	}
-	maxCER := envFloat(t, "FTCN_OCR_REAL_MAX_CER", 0.0)
+	maxCER := envFloat(t, "SHAHON_REAL_MAX_CER", 0.0)
 
 	pipe, err := NewPipeline(mDir)
 	if err != nil {
@@ -326,7 +326,7 @@ func TestMultiQueueConcurrentDeterminism(t *testing.T) {
 	}
 	paths := requireRealPages(t)
 	if len(paths) < 2 {
-		t.Skip("need at least 2 images in FTCN_OCR_REAL_PAGES_DIR")
+		t.Skip("need at least 2 images in SHAHON_REAL_PAGES_DIR")
 	}
 	paths = paths[:2]
 	mDir := requireModelDir(t)
@@ -339,10 +339,10 @@ func TestMultiQueueConcurrentDeterminism(t *testing.T) {
 	if pipe.QueueCount() > 1 {
 		testQ = 1
 	}
-	if raw := strings.TrimSpace(os.Getenv("FTCN_OCR_TEST_QUEUE")); raw != "" {
+	if raw := strings.TrimSpace(os.Getenv("SHAHON_TEST_QUEUE")); raw != "" {
 		v, err := strconv.Atoi(raw)
 		if err != nil || v < 0 || v >= pipe.QueueCount() {
-			t.Fatalf("invalid FTCN_OCR_TEST_QUEUE=%q (queue_count=%d)", raw, pipe.QueueCount())
+			t.Fatalf("invalid SHAHON_TEST_QUEUE=%q (queue_count=%d)", raw, pipe.QueueCount())
 		}
 		testQ = uint32(v)
 	}
@@ -419,7 +419,7 @@ func TestDetectorRepeatDeterminism(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping repeat determinism test in -short mode")
 	}
-	imgPath := strings.TrimSpace(os.Getenv("FTCN_OCR_BENCH_IMAGE"))
+	imgPath := strings.TrimSpace(os.Getenv("SHAHON_BENCH_IMAGE"))
 	if imgPath == "" {
 		benchDir := requireBenchDir(t)
 		imgs, err := listBenchImages(benchDir)

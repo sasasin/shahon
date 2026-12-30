@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sasasin/ftcn-ocr/internal/vk"
+	"github.com/sasasin/shahon/internal/vk"
 )
 
 func TestPipelineStaticStats(t *testing.T) {

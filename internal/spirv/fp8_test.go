@@ -6,7 +6,7 @@ import (
 	"testing"
 	"unsafe"
 
-	"github.com/sasasin/ftcn-ocr/internal/vk"
+	"github.com/sasasin/shahon/internal/vk"
 )
 
 func refFP8ToF32(b uint8) float32 {

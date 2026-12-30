@@ -7,7 +7,7 @@ import (
 	"testing"
 	"unicode"
 
-	"github.com/sasasin/ftcn-ocr/internal/ocr"
+	"github.com/sasasin/shahon/internal/ocr"
 )
 
 func makeBoxesForLine(blockIdx, lineIdx int, text string, x1, y1, x2, y2 float32, vert int) []ocr.BoxInfo {

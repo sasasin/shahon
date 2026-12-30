@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sasasin/ftcn-ocr/internal/vk"
+	"github.com/sasasin/shahon/internal/vk"
 )
 
 func TestDetectorBatch2MatchesBatch1(t *testing.T) {
@@ -94,7 +94,7 @@ func TestDetectorBatch2MatchesBatch1(t *testing.T) {
 	t.Logf("[DET_BATCH_CMP] B=1: %.2f ms/tile | B=2: %.2f ms/tile (%.2fx speedup) | act=%dMB scr=%dMB",
 		d1, d2, d1/d2, s2.ActBytes>>20, s2.ScratchBytes>>20)
 
-	if os.Getenv("FTCN_OCR_TEST_PROF") == "1" {
+	if os.Getenv("SHAHON_TEST_PROF") == "1" {
 		if prof, err := NewGPUProfiler(ctx, 1<<18); err == nil {
 			defer prof.Close()
 			_, _ = s2.RunDetectorCompactBatchViewProfiled(prof, "TextDetectorB2", [][]byte{tile0, tile1}, cutOff)

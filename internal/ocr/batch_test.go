@@ -4,7 +4,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/sasasin/ftcn-ocr/internal/config"
+	"github.com/sasasin/shahon/internal/config"
 )
 
 func TestProcessBatchDeterminism(t *testing.T) {

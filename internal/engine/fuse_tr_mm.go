@@ -5,16 +5,16 @@ import (
 	"fmt"
 	"math"
 
-	"github.com/sasasin/ftcn-ocr/internal/onnx"
+	"github.com/sasasin/shahon/internal/onnx"
 )
 
 const (
-	attrDiffQCol    = "ftcn_q_col"
-	attrDiffQStride = "ftcn_q_stride"
-	attrDiffKCol    = "ftcn_k_col"
-	attrDiffKStride = "ftcn_k_stride"
-	attrDiffVCol    = "ftcn_v_col"
-	attrDiffVStride = "ftcn_v_stride"
+	attrDiffQCol    = "shahon_q_col"
+	attrDiffQStride = "shahon_q_stride"
+	attrDiffKCol    = "shahon_k_col"
+	attrDiffKStride = "shahon_k_stride"
+	attrDiffVCol    = "shahon_v_col"
+	attrDiffVStride = "shahon_v_stride"
 )
 
 func setNodeIntAttr(n *onnx.Node, name string, val int64) {
@@ -184,7 +184,7 @@ func fuseTransformerSiblingMatMuls(g *onnx.Graph, si *onnx.ShapeInfo) int {
 
 		// Register fused weight, optional bias, and output shape.
 		id := fusedCount
-		wNewName := fmt.Sprintf("ftcn_fused_qkv_w_%d", id)
+		wNewName := fmt.Sprintf("shahon_fused_qkv_w_%d", id)
 		wTensor := makeConstFloatTensor(wNewName, []int64{kDim, totalN}, wCat)
 		g.Initializers = append(g.Initializers, wTensor)
 		si.Constants[wNewName] = wTensor
@@ -193,12 +193,12 @@ func fuseTransformerSiblingMatMuls(g *onnx.Graph, si *onnx.ShapeInfo) int {
 		aShape := si.Values[in0].Shape
 		outShape := append([]int64(nil), aShape[:len(aShape)-1]...)
 		outShape = append(outShape, totalN)
-		outNewName := fmt.Sprintf("ftcn_fused_qkv_out_%d", id)
+		outNewName := fmt.Sprintf("shahon_fused_qkv_out_%d", id)
 		si.Values[outNewName] = onnx.ValueInfo{Name: outNewName, DataType: onnx.DTypeFloat, Shape: outShape}
 
 		mmInputs := []string{in0, wNewName}
 		if anyBias {
-			bNewName := fmt.Sprintf("ftcn_fused_qkv_b_%d", id)
+			bNewName := fmt.Sprintf("shahon_fused_qkv_b_%d", id)
 			bTensor := makeConstFloatTensor(bNewName, []int64{totalN}, bCat)
 			g.Initializers = append(g.Initializers, bTensor)
 			si.Constants[bNewName] = bTensor
@@ -354,7 +354,7 @@ func fuseTransformerSwiGLUFFN(g *onnx.Graph, si *onnx.ShapeInfo) int {
 		}
 
 		id := fusedCount
-		wNewName := fmt.Sprintf("ftcn_fused_ffn_w_%d", id)
+		wNewName := fmt.Sprintf("shahon_fused_ffn_w_%d", id)
 		wTensor := makeConstFloatTensor(wNewName, []int64{kDim, totalN}, wCat)
 		g.Initializers = append(g.Initializers, wTensor)
 		si.Constants[wNewName] = wTensor
@@ -362,12 +362,12 @@ func fuseTransformerSwiGLUFFN(g *onnx.Graph, si *onnx.ShapeInfo) int {
 
 		ugShape := append([]int64(nil), aVI.Shape[:len(aVI.Shape)-1]...)
 		ugShape = append(ugShape, totalN)
-		ugName := fmt.Sprintf("ftcn_fused_ffn_ug_%d", id)
+		ugName := fmt.Sprintf("shahon_fused_ffn_ug_%d", id)
 		si.Values[ugName] = onnx.ValueInfo{Name: ugName, DataType: onnx.DTypeFloat, Shape: ugShape}
 
 		mmInputs := []string{nU.Inputs[0], wNewName}
 		if anyBias {
-			bNewName := fmt.Sprintf("ftcn_fused_ffn_b_%d", id)
+			bNewName := fmt.Sprintf("shahon_fused_ffn_b_%d", id)
 			bTensor := makeConstFloatTensor(bNewName, []int64{totalN}, bCat)
 			g.Initializers = append(g.Initializers, bTensor)
 			si.Constants[bNewName] = bTensor

@@ -34,7 +34,7 @@ go.work.sum
 # .vscode/
 
 # Built binary and local data
-/ftcn-ocr
+/shahon
 /models/
 /verifylogs/
 *.mxr

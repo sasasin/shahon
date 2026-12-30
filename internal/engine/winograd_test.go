@@ -6,8 +6,8 @@ import (
 	"testing"
 	"unsafe"
 
-	"github.com/sasasin/ftcn-ocr/internal/spirv"
-	"github.com/sasasin/ftcn-ocr/internal/vk"
+	"github.com/sasasin/shahon/internal/spirv"
+	"github.com/sasasin/shahon/internal/vk"
 )
 
 func refConv3x3(x, w, bias []float32, cin, cout, h, wDim int, hasBias bool, actMode uint32) []float32 {

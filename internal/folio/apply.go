@@ -7,7 +7,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/sasasin/ftcn-ocr/internal/ocr"
+	"github.com/sasasin/shahon/internal/ocr"
 )
 
 func cloneResult(src *ocr.Result) *ocr.Result {

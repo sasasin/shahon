@@ -110,7 +110,7 @@ func loadDotEnv(path string) {
 }
 
 func resolvePrecisionEnv() string {
-	raw := strings.ToLower(strings.TrimSpace(os.Getenv("FTCN_OCR_PRECISION")))
+	raw := strings.ToLower(strings.TrimSpace(os.Getenv("SHAHON_PRECISION")))
 	if raw == "" {
 		return "auto"
 	}
@@ -436,7 +436,7 @@ func cmdGate(args []string) int {
 	}
 	var env []string
 	if precision != "" {
-		env = append(env, "FTCN_OCR_PRECISION="+precision)
+		env = append(env, "SHAHON_PRECISION="+precision)
 	} else {
 		precision = resolvePrecisionEnv()
 	}
@@ -524,7 +524,7 @@ func cmdBench(args []string) int {
 		}
 	}
 	if golden == "" && !noGolden && !deskew {
-		if envG := strings.TrimSpace(os.Getenv("FTCN_OCR_GOLDEN_DIR")); envG != "" {
+		if envG := strings.TrimSpace(os.Getenv("SHAHON_GOLDEN_DIR")); envG != "" {
 			if info, err := os.Stat(envG); err == nil && info.IsDir() {
 				golden = envG
 			}
@@ -534,19 +534,19 @@ func cmdBench(args []string) int {
 	}
 
 	env := []string{
-		fmt.Sprintf("FTCN_OCR_BENCH_PAGES=%d", pages),
+		fmt.Sprintf("SHAHON_BENCH_PAGES=%d", pages),
 	}
 	if deskew {
-		env = append(env, "FTCN_OCR_BENCH_DESKEW=1")
+		env = append(env, "SHAHON_BENCH_DESKEW=1")
 	}
 	if stripFolio {
-		env = append(env, "FTCN_OCR_BENCH_FOLIO=1")
+		env = append(env, "SHAHON_BENCH_FOLIO=1")
 	}
 	if workers > 0 {
-		env = append(env, fmt.Sprintf("FTCN_OCR_WORKERS=%d", workers))
+		env = append(env, fmt.Sprintf("SHAHON_WORKERS=%d", workers))
 	}
 	if precision != "" {
-		env = append(env, "FTCN_OCR_PRECISION="+precision)
+		env = append(env, "SHAHON_PRECISION="+precision)
 	} else {
 		precision = resolvePrecisionEnv()
 	}
@@ -555,10 +555,10 @@ func cmdBench(args []string) int {
 		if err == nil {
 			golden = abs
 		}
-		env = append(env, "FTCN_OCR_GOLDEN_DIR="+golden)
+		env = append(env, "SHAHON_GOLDEN_DIR="+golden)
 	}
 	if maxCER != "" {
-		env = append(env, "FTCN_OCR_MAX_CER="+maxCER)
+		env = append(env, "SHAHON_MAX_CER="+maxCER)
 	}
 	if traceOut == "" && prof {
 		traceOut = filepath.Join("verifylogs", "latest_trace.json")
@@ -568,21 +568,21 @@ func cmdBench(args []string) int {
 		if err == nil {
 			traceOut = abs
 		}
-		env = append(env, "FTCN_OCR_TRACE_OUT="+traceOut)
+		env = append(env, "SHAHON_TRACE_OUT="+traceOut)
 	}
 
 	var steps []stepSpec
 	mode := "bench"
 	if prof {
 		mode = "bench-prof"
-		env = append(env, "FTCN_OCR_GPUPROF=1")
+		env = append(env, "SHAHON_GPUPROF=1")
 		steps = []stepSpec{
 			{name: "pipe_stats", args: []string{"go", "test", "-v", "-count=1", "-run", "TestPipelineStaticStats", "./internal/engine/..."}, env: env},
 			{name: "model_prof", args: []string{"go", "test", "-v", "-count=1", "-run", "TestProfileModelsGPU", "./internal/engine/..."}, env: env},
 			{name: "book_prof", args: []string{"go", "test", "-v", "-count=1", "-run", "TestBenchBookDataset", "./internal/ocr/..."}, env: env},
 		}
 	} else {
-		env = append(env, "FTCN_OCR_GPUPROF=0")
+		env = append(env, "SHAHON_GPUPROF=0")
 		steps = []stepSpec{
 			{name: "book_bench", args: []string{"go", "test", "-v", "-count=1", "-run", "TestBenchBookDataset", "./internal/ocr/..."}, env: env},
 		}

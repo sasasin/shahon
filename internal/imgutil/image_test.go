@@ -95,13 +95,13 @@ func TestOrientationAndEXIF(t *testing.T) {
 }
 
 func findBenchImage() string {
-	if p := strings.TrimSpace(os.Getenv("FTCN_OCR_BENCH_IMAGE")); p != "" {
+	if p := strings.TrimSpace(os.Getenv("SHAHON_BENCH_IMAGE")); p != "" {
 		if _, err := os.Stat(p); err == nil {
 			return p
 		}
 		return ""
 	}
-	dir := strings.TrimSpace(os.Getenv("FTCN_OCR_BENCH_DIR"))
+	dir := strings.TrimSpace(os.Getenv("SHAHON_BENCH_DIR"))
 	if dir == "" {
 		return ""
 	}
@@ -129,7 +129,7 @@ func findBenchImage() string {
 func BenchmarkLoadBGR(b *testing.B) {
 	p := findBenchImage()
 	if p == "" {
-		b.Skip("set FTCN_OCR_BENCH_IMAGE or FTCN_OCR_BENCH_DIR to run BenchmarkLoadBGR")
+		b.Skip("set SHAHON_BENCH_IMAGE or SHAHON_BENCH_DIR to run BenchmarkLoadBGR")
 	}
 	b.Run("Plain", func(b *testing.B) {
 		for i := 0; i < b.N; i++ {

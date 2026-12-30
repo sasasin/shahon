@@ -13,11 +13,11 @@ import (
 	"sync"
 	"time"
 
-	"github.com/sasasin/ftcn-ocr/internal/config"
-	"github.com/sasasin/ftcn-ocr/internal/engine"
-	"github.com/sasasin/ftcn-ocr/internal/imgutil"
-	"github.com/sasasin/ftcn-ocr/internal/textline"
-	"github.com/sasasin/ftcn-ocr/internal/vk"
+	"github.com/sasasin/shahon/internal/config"
+	"github.com/sasasin/shahon/internal/engine"
+	"github.com/sasasin/shahon/internal/imgutil"
+	"github.com/sasasin/shahon/internal/textline"
+	"github.com/sasasin/shahon/internal/vk"
 )
 
 const (
@@ -38,7 +38,7 @@ const (
 )
 
 func transformerBatchSize() int64 {
-	if raw := strings.TrimSpace(os.Getenv("FTCN_OCR_TR_BATCH")); raw != "" {
+	if raw := strings.TrimSpace(os.Getenv("SHAHON_TR_BATCH")); raw != "" {
 		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
 			return int64(n)
 		}
@@ -47,7 +47,7 @@ func transformerBatchSize() int64 {
 }
 
 func detectorBatchSize() int64 {
-	if raw := strings.TrimSpace(os.Getenv("FTCN_OCR_DET_BATCH")); raw != "" {
+	if raw := strings.TrimSpace(os.Getenv("SHAHON_DET_BATCH")); raw != "" {
 		if n, err := strconv.Atoi(raw); err == nil && n >= 1 {
 			if n > 4 {
 				return 4
@@ -219,7 +219,7 @@ func NewPipeline(modelDir string) (*Pipeline, error) {
 
 // NewPipelineWithOptions is like NewPipeline and optionally enables RADV pipeline executable statistics.
 func NewPipelineWithOptions(modelDir string, capturePipeStats bool) (*Pipeline, error) {
-	return NewPipelineWithGPU(modelDir, os.Getenv("FTCN_OCR_GPU"), capturePipeStats)
+	return NewPipelineWithGPU(modelDir, os.Getenv("SHAHON_GPU"), capturePipeStats)
 }
 
 // NewPipelineWithGPU is like NewPipelineWithOptions and selects the Vulkan GPU by gpuSpec (empty=auto).

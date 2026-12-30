@@ -4,18 +4,18 @@ import (
 	"encoding/binary"
 	"math"
 
-	"github.com/sasasin/ftcn-ocr/internal/onnx"
-	"github.com/sasasin/ftcn-ocr/internal/spirv"
+	"github.com/sasasin/shahon/internal/onnx"
+	"github.com/sasasin/shahon/internal/spirv"
 )
 
 const (
-	attrFusedAct   = "ftcn_act"
-	attrFusedRes   = "ftcn_res"
-	attrFusedAdd   = "ftcn_add"
-	attrFusedMask  = "ftcn_mask"
-	attrDiffEps    = "ftcn_eps"
-	attrDiffHeads  = "ftcn_heads"
-	attrDiffLambda = "ftcn_lambda"
+	attrFusedAct   = "shahon_act"
+	attrFusedRes   = "shahon_res"
+	attrFusedAdd   = "shahon_add"
+	attrFusedMask  = "shahon_mask"
+	attrDiffEps    = "shahon_eps"
+	attrDiffHeads  = "shahon_heads"
+	attrDiffLambda = "shahon_lambda"
 )
 
 // FusionStats summarizes how many operator fusions were applied to a graph.

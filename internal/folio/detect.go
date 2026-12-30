@@ -8,7 +8,7 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/sasasin/ftcn-ocr/internal/ocr"
+	"github.com/sasasin/shahon/internal/ocr"
 )
 
 // PageInput supplies one page's OCR output and optional original image size.

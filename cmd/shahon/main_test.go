@@ -10,8 +10,8 @@ import (
 	"testing"
 	"unicode"
 
-	"github.com/sasasin/ftcn-ocr/internal/folio"
-	"github.com/sasasin/ftcn-ocr/internal/ocr"
+	"github.com/sasasin/shahon/internal/folio"
+	"github.com/sasasin/shahon/internal/ocr"
 )
 
 func TestParseArgsMixedOrder(t *testing.T) {
@@ -291,7 +291,7 @@ func TestFormatVersion(t *testing.T) {
 				GoVersion: "go1.27.5",
 				Main:      debug.Module{Version: "(devel)"},
 			},
-			want: "ftcn-ocr v0.1.0 (go1.27.5 linux/amd64)",
+			want: "shahon v0.1.0 (go1.27.5 linux/amd64)",
 		},
 		{
 			name: "module version tag",
@@ -299,7 +299,7 @@ func TestFormatVersion(t *testing.T) {
 				GoVersion: "go1.26.0",
 				Main:      debug.Module{Version: "v0.2.3"},
 			},
-			want: "ftcn-ocr v0.2.3 (go1.26.0 linux/amd64)",
+			want: "shahon v0.2.3 (go1.26.0 linux/amd64)",
 		},
 		{
 			name: "devel clean vcs",
@@ -311,7 +311,7 @@ func TestFormatVersion(t *testing.T) {
 					{Key: "vcs.modified", Value: "false"},
 				},
 			},
-			want: "ftcn-ocr dev (9ed9faf, go1.27.5 linux/amd64)",
+			want: "shahon dev (9ed9faf, go1.27.5 linux/amd64)",
 		},
 		{
 			name: "devel dirty vcs",
@@ -323,12 +323,12 @@ func TestFormatVersion(t *testing.T) {
 					{Key: "vcs.modified", Value: "true"},
 				},
 			},
-			want: "ftcn-ocr dev (9ed9faf+dirty, go1.27.5 linux/amd64)",
+			want: "shahon dev (9ed9faf+dirty, go1.27.5 linux/amd64)",
 		},
 		{
 			name: "nil build info",
 			bi:   nil,
-			want: "ftcn-ocr dev (",
+			want: "shahon dev (",
 		},
 	}
 	for _, tc := range cases {

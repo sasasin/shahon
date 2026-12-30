@@ -4,7 +4,7 @@
 # dependencies = ["onnxruntime", "numpy", "pillow"]
 # ///
 """
-CPU oracle for ftcn-ocr using ONNX Runtime (CPUExecutionProvider).
+CPU oracle for shahon using ONNX Runtime (CPUExecutionProvider).
 
 Subcommands:
   dump  Dump deterministic input/output reference tensors for a single ONNX model
@@ -418,7 +418,7 @@ def cmd_ocr(args: argparse.Namespace) -> int:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="CPU oracle for ftcn-ocr")
+    parser = argparse.ArgumentParser(description="CPU oracle for shahon")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_dump = sub.add_parser("dump", help="Dump input/output reference tensors for one ONNX model")
@@ -427,7 +427,7 @@ def main() -> int:
     p_dump.add_argument("--seed", type=int, default=42, help="RNG seed")
 
     p_ocr = sub.add_parser("ocr", help="Run end-to-end OCR using CPU ORT + textline_detect binary")
-    p_ocr.add_argument("--model-dir", default=os.environ.get("FTCN_OCR_MODEL_DIR", DEFAULT_MODEL_DIR))
+    p_ocr.add_argument("--model-dir", default=os.environ.get("SHAHON_MODEL_DIR", DEFAULT_MODEL_DIR))
     p_ocr.add_argument("--textline-bin", required=True, help="Path to Linux textline_detect binary")
     p_ocr.add_argument("--compare-txt", action="store_true", help="Compare against <image>.txt if present")
     p_ocr.add_argument("images", nargs="+", help="Image paths")

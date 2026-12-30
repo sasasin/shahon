@@ -1,7 +1,7 @@
 package engine
 
 import (
-	"github.com/sasasin/ftcn-ocr/internal/onnx"
+	"github.com/sasasin/shahon/internal/onnx"
 )
 
 func isChanMulShape(aSh, bSh []int64) (c, hw uint32, swap bool, ok bool) {

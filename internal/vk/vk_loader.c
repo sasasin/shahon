@@ -61,9 +61,9 @@ static VkResult create_vulkan_instance(sinf_vk_ctx* ctx, int want_debug_utils, c
 
     VkApplicationInfo app = {0};
     app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
-    app.pApplicationName = "ftcn-ocr";
+    app.pApplicationName = "shahon";
     app.applicationVersion = 1;
-    app.pEngineName = "ftcn-ocr";
+    app.pEngineName = "shahon";
     app.engineVersion = 1;
     app.apiVersion = VK_API_VERSION_1_4;
 

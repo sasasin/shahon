@@ -9,7 +9,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/sasasin/ftcn-ocr/internal/vk"
+	"github.com/sasasin/shahon/internal/vk"
 )
 
 // PipelineStaticStat holds RADV compiler statistics queried via VK_KHR_pipeline_executable_properties.

@@ -1,4 +1,4 @@
-# ftcn-ocr
+# shahon
 
 `lithium0003/findtextCenterNet` の ONNX モデル（`TextDetector.onnx` / `TransformerEncoder.onnx` / `TransformerDecoder.onnx`）を Linux ネイティブの Vulkan コンピュート（`libvulkan.so.1` の動的ロードと純 Go SPIR-V 1.6 生成）で実行する日本語 OCR コマンドラインツールです。
 
@@ -20,13 +20,13 @@
 ### 1. バイナリのインストール
 
 ```bash
-go install github.com/sasasin/ftcn-ocr/cmd/ftcn-ocr@latest
+go install github.com/sasasin/shahon/cmd/shahon@latest
 ```
 
 このリポジトリを手元でクローンしてインストールする場合は、次のように実行します。
 
 ```bash
-go install ./cmd/ftcn-ocr
+go install ./cmd/shahon
 ```
 
 ### 2. モデルのダウンロード
@@ -46,24 +46,24 @@ uvx hf download lithium0003/findtextCenterNet \
 Vulkan デバイスの初期化と必須モデルファイルの存在を確認します。
 
 ```bash
-ftcn-ocr --doctor --model-dir ./models
+shahon --doctor --model-dir ./models
 ```
 
 ## 画像 OCR 手順例
 
 ### 基本実行
 
-単一画像または複数画像を引数に渡します。モデルは `--model-dir` で指定するほか、環境変数 `FTCN_OCR_MODEL_DIR` でも指定できます（未指定時は実行ファイルと同じディレクトリを参照します）。
+単一画像または複数画像を引数に渡します。モデルは `--model-dir` で指定するほか、環境変数 `SHAHON_MODEL_DIR` でも指定できます（未指定時は実行ファイルと同じディレクトリを参照します）。
 
 ```bash
-ftcn-ocr --model-dir ./models page001.png
+shahon --model-dir ./models page001.png
 ```
 
 環境変数を使う場合や、複数画像をまとめて処理する場合は次のとおりです。
 
 ```bash
-export FTCN_OCR_MODEL_DIR="$PWD/models"
-ftcn-ocr page001.jpg page002.png page003.gif
+export SHAHON_MODEL_DIR="$PWD/models"
+shahon page001.jpg page002.png page003.gif
 ```
 
 ### 出力先と上書きの指定
@@ -71,37 +71,37 @@ ftcn-ocr page001.jpg page002.png page003.gif
 既定では入力画像と同じディレクトリに `<画像ファイル名>.json` と `<画像ファイル名>.txt` を出力します。既存ファイルがある場合は `<画像ファイル名>.1.json` のように連番を付けて保存します。
 
 ```bash
-ftcn-ocr --output-dir ./out --override page001.png
+shahon --output-dir ./out --override page001.png
 ```
 
 ### よく使うオプションの例
 
 ```bash
 # ルビを付けず、テキストファイル（.txt）も出さずに JSON だけ出力する
-ftcn-ocr --no-ruby --no-text --output-dir ./out page001.png
+shahon --no-ruby --no-text --output-dir ./out page001.png
 
 # ルビ制御文字（U+FFF9〜U+FFFB）をそのまま出力する
-ftcn-ocr --raw-output page001.png
+shahon --raw-output page001.png
 
 # 入力画像を縮小し、検出閾値・裏写り除去閾値を調整し、処理時間の詳細を表示する
-ftcn-ocr --resize 0.8 --detect-cut-off 0.4 --blank-cutoff 15.0 -v page001.png
+shahon --resize 0.8 --detect-cut-off 0.4 --blank-cutoff 15.0 -v page001.png
 
 # 書籍 1 冊分を傾き補正しつつ OCR し、ノンブル・柱を自動除去して連結テキストも出力する
-ftcn-ocr --deskew --strip-folio --output-dir ./out --merge-text ./out/book.txt --folio-report - page*.jpg
+shahon --deskew --strip-folio --output-dir ./out --merge-text ./out/book.txt --folio-report - page*.jpg
 
 # 既存の出力 JSON を使って GPU を起動せずにドライラン・モード切替を行う
-ftcn-ocr --strip-folio --dry-run ./out/*.json
-ftcn-ocr --strip-folio-mode folio --folio-json mark --folio-suffix .clean ./out/*.json
+shahon --strip-folio --dry-run ./out/*.json
+shahon --strip-folio-mode folio --folio-json mark --folio-suffix .clean ./out/*.json
 ```
 
 ### オプション一覧
 
 | オプション | 説明 |
 | --- | --- |
-| `--model-dir PATH` | ONNX モデルのあるディレクトリ（既定: `FTCN_OCR_MODEL_DIR` または実行ファイルと同ディレクトリ） |
+| `--model-dir PATH` | ONNX モデルのあるディレクトリ（既定: `SHAHON_MODEL_DIR` または実行ファイルと同ディレクトリ） |
 | `--engine-dir PATH` | `--model-dir` のエイリアス |
 | `--config-dir PATH` | `*.config` のあるディレクトリ（既定: `--model-dir` と同じ） |
-| `--gpu SPEC` | 使用する Vulkan GPU（デバイス番号または名称の部分一致。既定: `FTCN_OCR_GPU` または自動選択） |
+| `--gpu SPEC` | 使用する Vulkan GPU（デバイス番号または名称の部分一致。既定: `SHAHON_GPU` または自動選択） |
 | `--output-dir PATH` | 出力ディレクトリ（`path.config` より優先） |
 | `--override` | 既存の出力ファイルを上書き（`path.config` より優先） |
 | `--resize FLOAT` | 入力画像の拡大縮小倍率（既定: `param.config` または `1.0`） |
@@ -134,9 +134,9 @@ ftcn-ocr --strip-folio-mode folio --folio-json mark --folio-suffix .clean ./out/
 
 | 環境変数 | 説明 |
 | --- | --- |
-| `FTCN_OCR_MODEL_DIR` | ONNX モデルのあるディレクトリ（`--model-dir` 未指定時に参照） |
-| `FTCN_OCR_GPU` | 使用する Vulkan GPU の番号または名称の部分一致（`--gpu` 未指定時に参照） |
-| `FTCN_OCR_PRECISION` | 計算精度モード（`auto`（既定） / `fp32` / `fp16_coop` / `fp8_coop`） |
+| `SHAHON_MODEL_DIR` | ONNX モデルのあるディレクトリ（`--model-dir` 未指定時に参照） |
+| `SHAHON_GPU` | 使用する Vulkan GPU の番号または名称の部分一致（`--gpu` 未指定時に参照） |
+| `SHAHON_PRECISION` | 計算精度モード（`auto`（既定） / `fp32` / `fp16_coop` / `fp8_coop`） |
 
 ## 設定ファイル（任意）
 

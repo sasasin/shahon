@@ -11,12 +11,12 @@ import (
 	"sync"
 	"time"
 
-	"github.com/sasasin/ftcn-ocr/internal/config"
-	"github.com/sasasin/ftcn-ocr/internal/engine"
-	"github.com/sasasin/ftcn-ocr/internal/folio"
-	"github.com/sasasin/ftcn-ocr/internal/imgutil"
-	"github.com/sasasin/ftcn-ocr/internal/ocr"
-	"github.com/sasasin/ftcn-ocr/internal/vk"
+	"github.com/sasasin/shahon/internal/config"
+	"github.com/sasasin/shahon/internal/engine"
+	"github.com/sasasin/shahon/internal/folio"
+	"github.com/sasasin/shahon/internal/imgutil"
+	"github.com/sasasin/shahon/internal/ocr"
+	"github.com/sasasin/shahon/internal/vk"
 )
 
 // version is optionally set at link time via -ldflags "-X main.version=v0.1.0".
@@ -70,7 +70,7 @@ type cliOpts struct {
 }
 
 func defaultModelDir() string {
-	if d := os.Getenv("FTCN_OCR_MODEL_DIR"); d != "" {
+	if d := os.Getenv("SHAHON_MODEL_DIR"); d != "" {
 		return d
 	}
 	exe, err := os.Executable()
@@ -86,10 +86,10 @@ func formatVersion(explicit string, bi *debug.BuildInfo, goos, goarch string) st
 		goVer = bi.GoVersion
 	}
 	if v := strings.TrimSpace(explicit); v != "" {
-		return fmt.Sprintf("ftcn-ocr %s (%s %s/%s)", v, goVer, goos, goarch)
+		return fmt.Sprintf("shahon %s (%s %s/%s)", v, goVer, goos, goarch)
 	}
 	if bi != nil && bi.Main.Version != "" && bi.Main.Version != "(devel)" {
-		return fmt.Sprintf("ftcn-ocr %s (%s %s/%s)", bi.Main.Version, goVer, goos, goarch)
+		return fmt.Sprintf("shahon %s (%s %s/%s)", bi.Main.Version, goVer, goos, goarch)
 	}
 	if bi != nil {
 		var rev, modified string
@@ -108,10 +108,10 @@ func formatVersion(explicit string, bi *debug.BuildInfo, goos, goarch string) st
 			if modified == "true" {
 				rev += "+dirty"
 			}
-			return fmt.Sprintf("ftcn-ocr dev (%s, %s %s/%s)", rev, goVer, goos, goarch)
+			return fmt.Sprintf("shahon dev (%s, %s %s/%s)", rev, goVer, goos, goarch)
 		}
 	}
-	return fmt.Sprintf("ftcn-ocr dev (%s %s/%s)", goVer, goos, goarch)
+	return fmt.Sprintf("shahon dev (%s %s/%s)", goVer, goos, goarch)
 }
 
 func versionString() string {
@@ -120,17 +120,17 @@ func versionString() string {
 }
 
 func printUsage() {
-	fmt.Fprintf(os.Stderr, `使い方: ftcn-ocr [オプション] [IMAGE ...]
+	fmt.Fprintf(os.Stderr, `使い方: shahon [オプション] [IMAGE ...]
 
 位置引数:
   IMAGE                    処理する画像ファイル（JPEG / PNG / GIF。--doctor 使用時は不要）
 
 オプション:
   --model-dir PATH         ONNX モデルのあるディレクトリ
-                           （既定: 環境変数 FTCN_OCR_MODEL_DIR または実行ファイルと同ディレクトリ）
+                           （既定: 環境変数 SHAHON_MODEL_DIR または実行ファイルと同ディレクトリ）
   --engine-dir PATH        --model-dir の互換エイリアス
   --config-dir PATH        *.config ファイルのあるディレクトリ（既定: model-dir と同じ）
-  --gpu SPEC               使用する Vulkan GPU（デバイス番号または名称の部分一致。既定: FTCN_OCR_GPU または自動選択）
+  --gpu SPEC               使用する Vulkan GPU（デバイス番号または名称の部分一致。既定: SHAHON_GPU または自動選択）
   --output-dir PATH        出力ディレクトリ（path.config の設定より優先）
   --override               既存の出力ファイルを上書きする（path.config より優先）
   -v, --verbose            詳細ログを stderr に表示する
@@ -680,7 +680,7 @@ func run(args []string) int {
 
 	gpuSpec := opts.gpu
 	if gpuSpec == "" {
-		gpuSpec = os.Getenv("FTCN_OCR_GPU")
+		gpuSpec = os.Getenv("SHAHON_GPU")
 	}
 
 	if opts.doctor {

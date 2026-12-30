@@ -7,8 +7,8 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/sasasin/ftcn-ocr/internal/onnx"
-	"github.com/sasasin/ftcn-ocr/internal/vk"
+	"github.com/sasasin/shahon/internal/onnx"
+	"github.com/sasasin/shahon/internal/vk"
 )
 
 func makeSyntheticTile(seed int) []byte {

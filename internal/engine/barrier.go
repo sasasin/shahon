@@ -1,6 +1,6 @@
 package engine
 
-import "github.com/sasasin/ftcn-ocr/internal/vk"
+import "github.com/sasasin/shahon/internal/vk"
 
 // memRange represents a half-open byte interval [start, end) inside a Vulkan buffer.
 type memRange struct {

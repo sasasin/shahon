@@ -207,7 +207,7 @@ type Context struct {
 	queueMu  []sync.Mutex
 }
 
-// ListDevices enumerates all Vulkan physical devices and probes ftcn-ocr compatibility.
+// ListDevices enumerates all Vulkan physical devices and probes shahon compatibility.
 func ListDevices() ([]PhysicalDeviceSummary, error) {
 	const maxDevices = 32
 	var raw [maxDevices]C.sinf_vk_device_info
@@ -279,7 +279,7 @@ func ResolveDeviceIndex(devices []PhysicalDeviceSummary, spec string) (int, erro
 }
 
 func NewContext() (*Context, error) {
-	return NewContextWithGPU(os.Getenv("FTCN_OCR_GPU"))
+	return NewContextWithGPU(os.Getenv("SHAHON_GPU"))
 }
 
 // NewContextWithGPU initializes Vulkan on the device selected by spec (empty=auto, index, or name substring).

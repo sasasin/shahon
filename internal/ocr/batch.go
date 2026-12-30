@@ -9,10 +9,10 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/sasasin/ftcn-ocr/internal/config"
-	"github.com/sasasin/ftcn-ocr/internal/engine"
-	"github.com/sasasin/ftcn-ocr/internal/imgutil"
-	"github.com/sasasin/ftcn-ocr/internal/textline"
+	"github.com/sasasin/shahon/internal/config"
+	"github.com/sasasin/shahon/internal/engine"
+	"github.com/sasasin/shahon/internal/imgutil"
+	"github.com/sasasin/shahon/internal/textline"
 )
 
 // BatchOptions controls Pipeline.ProcessBatch execution.
@@ -28,7 +28,7 @@ func envDetQueues(queueCount, workers int) int {
 	if queueCount < 2 {
 		n = 1
 	}
-	if raw := strings.TrimSpace(os.Getenv("FTCN_OCR_DET_QUEUES")); raw != "" {
+	if raw := strings.TrimSpace(os.Getenv("SHAHON_DET_QUEUES")); raw != "" {
 		if v, err := strconv.Atoi(raw); err == nil && v >= 1 {
 			n = min(v, max(1, queueCount))
 		}

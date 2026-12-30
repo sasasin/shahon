@@ -8,9 +8,9 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/sasasin/ftcn-ocr/internal/onnx"
-	"github.com/sasasin/ftcn-ocr/internal/spirv"
-	"github.com/sasasin/ftcn-ocr/internal/vk"
+	"github.com/sasasin/shahon/internal/onnx"
+	"github.com/sasasin/shahon/internal/spirv"
+	"github.com/sasasin/shahon/internal/vk"
 )
 
 const alignBytes = 256

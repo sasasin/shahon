@@ -5,7 +5,7 @@ import (
 	"os"
 	"strings"
 
-	"github.com/sasasin/ftcn-ocr/internal/vk"
+	"github.com/sasasin/shahon/internal/vk"
 )
 
 const (
@@ -63,10 +63,10 @@ func SupportsCoopF16(ctx *vk.Context) bool {
 	return false
 }
 
-// ResolvePrecisionMode resolves the active compute precision mode from FTCN_OCR_PRECISION.
+// ResolvePrecisionMode resolves the active compute precision mode from SHAHON_PRECISION.
 // Unknown or unsupported modes return an explicit error instead of silently falling back.
 func ResolvePrecisionMode(ctx *vk.Context) (string, error) {
-	raw := strings.ToLower(strings.TrimSpace(os.Getenv("FTCN_OCR_PRECISION")))
+	raw := strings.ToLower(strings.TrimSpace(os.Getenv("SHAHON_PRECISION")))
 	switch raw {
 	case "", PrecisionAuto:
 		if SupportsCoopF16(ctx) {
@@ -77,15 +77,15 @@ func ResolvePrecisionMode(ctx *vk.Context) (string, error) {
 		return PrecisionFP32, nil
 	case PrecisionFP16Coop:
 		if !SupportsCoopF16(ctx) {
-			return "", fmt.Errorf("FTCN_OCR_PRECISION=%q requested but 16x16x16 F16->F32 Subgroup CoopMat is unavailable", raw)
+			return "", fmt.Errorf("SHAHON_PRECISION=%q requested but 16x16x16 F16->F32 Subgroup CoopMat is unavailable", raw)
 		}
 		return PrecisionFP16Coop, nil
 	case PrecisionFP8Coop:
 		if !SupportsCoopFP8E4M3(ctx) || !SupportsCoopF16(ctx) {
-			return "", fmt.Errorf("FTCN_OCR_PRECISION=%q requested but FP8_E4M3/F16 CoopMat is unavailable", raw)
+			return "", fmt.Errorf("SHAHON_PRECISION=%q requested but FP8_E4M3/F16 CoopMat is unavailable", raw)
 		}
 		return PrecisionFP8Coop, nil
 	default:
-		return "", fmt.Errorf("unsupported FTCN_OCR_PRECISION=%q (supported: auto, fp32, fp16_coop, fp8_coop)", raw)
+		return "", fmt.Errorf("unsupported SHAHON_PRECISION=%q (supported: auto, fp32, fp16_coop, fp8_coop)", raw)
 	}
 }

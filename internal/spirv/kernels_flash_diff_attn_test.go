@@ -6,7 +6,7 @@ import (
 	"testing"
 	"unsafe"
 
-	"github.com/sasasin/ftcn-ocr/internal/vk"
+	"github.com/sasasin/shahon/internal/vk"
 )
 
 func refFlashDiffAttn(q, k, v, mask, gamma, beta []float32, B, S, H int, lambda, eps, qScale float32, hasMask bool) []float32 {

@@ -8,16 +8,16 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sasasin/ftcn-ocr/internal/ocr"
+	"github.com/sasasin/shahon/internal/ocr"
 )
 
 func TestBenchBookFolioE2E(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping book folio benchmark in -short mode")
 	}
-	dir := strings.TrimSpace(os.Getenv("FTCN_OCR_BENCH_DIR"))
+	dir := strings.TrimSpace(os.Getenv("SHAHON_BENCH_DIR"))
 	if dir == "" {
-		t.Skip("set FTCN_OCR_BENCH_DIR to run book folio benchmark")
+		t.Skip("set SHAHON_BENCH_DIR to run book folio benchmark")
 	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {

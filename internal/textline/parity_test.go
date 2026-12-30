@@ -27,7 +27,7 @@ const defaultFixtureDir = "../../verifylogs/textline_fixtures"
 
 func loadFixtures(t testing.TB) []tlFixture {
 	t.Helper()
-	dir := os.Getenv("FTCN_OCR_TEXTLINE_FIXTURES")
+	dir := os.Getenv("SHAHON_TEXTLINE_FIXTURES")
 	if dir == "" {
 		dir = defaultFixtureDir
 	}

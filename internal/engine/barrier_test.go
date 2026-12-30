@@ -3,7 +3,7 @@ package engine
 import (
 	"testing"
 
-	"github.com/sasasin/ftcn-ocr/internal/vk"
+	"github.com/sasasin/shahon/internal/vk"
 )
 
 func TestBarrierTracker(t *testing.T) {

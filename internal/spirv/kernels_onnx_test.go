@@ -5,7 +5,7 @@ import (
 	"testing"
 	"unsafe"
 
-	"github.com/sasasin/ftcn-ocr/internal/vk"
+	"github.com/sasasin/shahon/internal/vk"
 )
 
 func runKernelTest(t *testing.T, ctx *vk.Context, spv []uint32, pc unsafe.Pointer, pcSize uint32, gx, gy, gz uint32) {
