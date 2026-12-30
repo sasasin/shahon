@@ -77,7 +77,7 @@ func isWinogradF2x2Eligible(n *onnx.Node, xVI, wVI, outVI onnx.ValueInfo) bool {
 		return false
 	}
 	// Restrict Winograd to high-channel layers where arithmetic intensity pays off.
-	return cout >= 128 && cin >= 128 && oH >= 16 && oW >= 16
+	return cout >= 128 && cin >= 64 && oH >= 16 && oW >= 16
 }
 
 // chooseConv3x3Plan returns (tileMode, splitK) for implicit 3x3 FP16 CoopMat Conv.
