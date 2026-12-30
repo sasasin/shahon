@@ -47,6 +47,24 @@ func TestParseArgsMixedOrder(t *testing.T) {
 	}
 }
 
+func TestParseWorkersModes(t *testing.T) {
+	opts, help, err := parseArgs([]string{"page.jpg"})
+	if err != nil || help || opts.workers != 0 {
+		t.Fatalf("default workers got %d err=%v help=%v, want 0", opts.workers, err, help)
+	}
+	opts, help, err = parseArgs([]string{"-j", "1", "page.jpg"})
+	if err != nil || help || opts.workers != 1 {
+		t.Fatalf("-j 1 got %d err=%v help=%v, want 1", opts.workers, err, help)
+	}
+	opts, help, err = parseArgs([]string{"--workers=0", "page.jpg"})
+	if err != nil || help || opts.workers != 0 {
+		t.Fatalf("--workers=0 got %d err=%v help=%v, want 0", opts.workers, err, help)
+	}
+	if _, _, err := parseArgs([]string{"-j", "-1", "page.jpg"}); err == nil {
+		t.Fatalf("expected error for negative -j")
+	}
+}
+
 func TestParseDeskewArgs(t *testing.T) {
 	opts, help, err := parseArgs([]string{"--deskew", "page1.jpg"})
 	if err != nil || help || !opts.deskew || opts.deskewMaxAngleSet {

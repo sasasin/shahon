@@ -77,9 +77,9 @@ func TestBenchBookDataset(t *testing.T) {
 			pages = n
 		}
 	}
-	workers := 1
+	workers := 0
 	if v := strings.TrimSpace(os.Getenv("FTCN_OCR_WORKERS")); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
 			workers = n
 		}
 	}
@@ -155,54 +155,12 @@ func TestBenchBookDataset(t *testing.T) {
 	results := make([]pageOut, len(targets))
 
 	tWall0 := time.Now()
-	singleQueue := envTrue("FTCN_OCR_SINGLE_QUEUE")
-	if workers > 1 && len(targets) > 1 {
-		nw := min(workers, len(targets))
-		pipes := make([]*Pipeline, nw)
-		profs := make([]*OCRProfile, nw)
-		pipes[0] = pipe
-		profs[0] = stageProf
-		nq := pipe.QueueCount()
-		for w := 1; w < nw; w++ {
-			// Distribute workers across hardware compute queues via w % nq (override with FTCN_OCR_SINGLE_QUEUE=1).
-			qIdx := uint32(0)
-			if !singleQueue && nq > 1 {
-				qIdx = uint32(w % nq)
-			}
-			cl, err := pipe.Clone(qIdx)
-			if err != nil {
-				for k := 1; k < w; k++ {
-					pipes[k].Close()
-				}
-				t.Fatalf("Clone worker %d: %v", w, err)
-			}
-			wp := &OCRProfile{}
-			cl.SetStageProfiler(wp)
-			pipes[w] = cl
-			profs[w] = wp
-		}
-		// Re-anchor wall start after clone setup so we measure steady-state OCR throughput.
-		tWall0 = time.Now()
-		jobs := make(chan int, len(targets))
+	if workers != 1 && len(targets) > 1 && !useGPUProf {
+		resSlice, tmSlice, errSlice := pipe.ProcessBatch(targets, params, rubyCfg, BatchOptions{
+			Workers: workers,
+		})
 		for i := range targets {
-			jobs <- i
-		}
-		close(jobs)
-		var wg sync.WaitGroup
-		for w := 0; w < nw; w++ {
-			wg.Add(1)
-			go func(wp *Pipeline) {
-				defer wg.Done()
-				for i := range jobs {
-					r, tm, err := wp.ProcessImage(targets[i], params, rubyCfg, false)
-					results[i] = pageOut{res: r, tm: tm, err: err}
-				}
-			}(pipes[w])
-		}
-		wg.Wait()
-		for w := 1; w < nw; w++ {
-			stageProf.Merge(profs[w])
-			pipes[w].Close()
+			results[i] = pageOut{res: resSlice[i], tm: tmSlice[i], err: errSlice[i]}
 		}
 	} else {
 		for i, imgPath := range targets {

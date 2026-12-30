@@ -203,11 +203,15 @@ func NewPipelineWithOptions(modelDir string, capturePipeStats bool) (*Pipeline, 
 		return nil, err
 	}
 	trBatch := transformerBatchSize()
-	if p.enc, err = engine.LoadSessionWithBatch(ctx, pipes, filepath.Join(modelDir, "TransformerEncoder.onnx"), trBatch); err != nil {
+	trQ := uint32(0)
+	if ctx.Info.QueueCount >= 4 {
+		trQ = ctx.Info.QueueCount - 1
+	}
+	if p.enc, err = engine.LoadSessionWithBatchOnQueue(ctx, pipes, filepath.Join(modelDir, "TransformerEncoder.onnx"), trBatch, trQ); err != nil {
 		p.Close()
 		return nil, err
 	}
-	if p.dec, err = engine.LoadSessionWithBatch(ctx, pipes, filepath.Join(modelDir, "TransformerDecoder.onnx"), trBatch); err != nil {
+	if p.dec, err = engine.LoadSessionWithBatchOnQueue(ctx, pipes, filepath.Join(modelDir, "TransformerDecoder.onnx"), trBatch, trQ); err != nil {
 		p.Close()
 		return nil, err
 	}
@@ -500,7 +504,19 @@ func (p *Pipeline) ProcessImage(imgPath string, params config.ParamConfig, rubyC
 		return nil, tm, err
 	}
 
-	// Rescale coordinates back to original image dimensions.
+	// Rescale coordinates and apply ruby postprocessing.
+	rubyMS := finalizePageResult(res, origW, origH, resize, rubyCfg)
+	if p.stageProf != nil && rubyMS > 0 {
+		p.stageProf.Transformer.RubyPostMS += rubyMS
+	}
+	tm.Total = time.Since(tAll)
+	if p.stageProf != nil {
+		p.stageProf.TotalWallMS += float64(tm.Total.Nanoseconds()) / 1e6
+	}
+	return res, tm, nil
+}
+
+func finalizePageResult(res *Result, origW, origH int, resize float64, rubyCfg config.RubyConfig) float64 {
 	inv := float32(1.0 / resize)
 	for i := range res.Block {
 		res.Block[i].X1 *= inv
@@ -521,12 +537,9 @@ func (p *Pipeline) ProcessImage(imgPath string, params config.ParamConfig, rubyC
 		res.Box[i].H *= inv
 	}
 
-	// Apply ruby postprocessing.
+	var rubyMS float64
 	if !rubyCfg.RawOutput {
-		var tRuby time.Time
-		if p.stageProf != nil {
-			tRuby = time.Now()
-		}
+		tRuby := time.Now()
 		res.Text = config.ApplyRuby(res.Text, rubyCfg)
 		for i := range res.Block {
 			res.Block[i].Text = config.ApplyRuby(res.Block[i].Text, rubyCfg)
@@ -534,230 +547,187 @@ func (p *Pipeline) ProcessImage(imgPath string, params config.ParamConfig, rubyC
 		for i := range res.Line {
 			res.Line[i].Text = config.ApplyRuby(res.Line[i].Text, rubyCfg)
 		}
-		if p.stageProf != nil {
-			p.stageProf.Transformer.RubyPostMS += float64(time.Since(tRuby).Nanoseconds()) / 1e6
-		}
+		rubyMS = float64(time.Since(tRuby).Nanoseconds()) / 1e6
 	}
-
 	res.ImageWidth = origW
 	res.ImageHeight = origH
-	tm.Total = time.Since(tAll)
-	if p.stageProf != nil {
-		p.stageProf.TotalWallMS += float64(tm.Total.Nanoseconds()) / 1e6
-	}
-	return res, tm, nil
+	return rubyMS
 }
 
-func (p *Pipeline) runDetector(bgr []byte, width, height int, params config.ParamConfig) (int, int, []float32, []float32, []detBox, int, error) {
-	imW := mapSize
+func detectorGridSize(width, height int) (imW, imH int) {
+	imW = mapSize
 	if width >= tileSize {
 		imW = (((width + tileSize) / stepPixels + 1) * stepPixels) / 4
 	}
-	imH := mapSize
+	imH = mapSize
 	if height >= tileSize {
 		imH = (((height + tileSize) / stepPixels + 1) * stepPixels) / 4
 	}
-	lineImg := make([]float32, imW*imH)
-	sepImg := make([]float32, imW*imH)
+	return imW, imH
+}
 
-	tileU8 := make([]byte, 3*tileSize*tileSize)
-	const plane = tileSize * tileSize
+func prepTileU8(tileU8, bgr []byte, width, height, xi, yi int) {
+	validH := min(tileSize, height-yi)
+	if validH < 0 {
+		validH = 0
+	}
+	validW := min(tileSize, width-xi)
+	if validW < 0 {
+		validW = 0
+	}
+	validRowBytes := validW * 3
+	const dstRowBytes = tileSize * 3
+	for y := 0; y < validH; y++ {
+		dstOff := y * dstRowBytes
+		srcOff := (yi+y)*width*3 + xi*3
+		copy(tileU8[dstOff:dstOff+validRowBytes], bgr[srcOff:srcOff+validRowBytes])
+		if validRowBytes < dstRowBytes {
+			copy(tileU8[dstOff+validRowBytes:dstOff+dstRowBytes], ffTileRow[:dstRowBytes-validRowBytes])
+		}
+	}
+	for y := validH; y < tileSize; y++ {
+		dstOff := y * dstRowBytes
+		copy(tileU8[dstOff:dstOff+dstRowBytes], ffTileRow[:])
+	}
+}
+
+func makeCutLogit(cutOff float32) (cutLogit float32, useLogitFilter bool) {
+	if cutOff > 0 && cutOff < 1 {
+		// Subtract small safety margin so float32 boundary logits are never skipped.
+		return float32(math.Log(float64(cutOff)/(1.0-float64(cutOff)))) - 1e-5, true
+	}
+	return 0, false
+}
+
+func initLogitPlane(n int) []float32 {
+	out := make([]float32, n)
+	negInf := float32(math.Inf(-1))
+	for i := range out {
+		out[i] = negInf
+	}
+	return out
+}
+
+func finalizeLineSepSigmoid(lineLogit, sepLogit []float32) {
+	for i, v := range lineLogit {
+		if v > -1e20 {
+			lineLogit[i] = sigmoid32(v)
+		} else {
+			lineLogit[i] = 0
+		}
+	}
+	for i, v := range sepLogit {
+		if v > -1e20 {
+			sepLogit[i] = sigmoid32(v)
+		} else {
+			sepLogit[i] = 0
+		}
+	}
+}
+
+func extractTilePeaks(
+	maps, fullFeat []float32,
+	compact engine.DetectorCompactResult,
+	xi, yi, width, height, imW int,
+	edgeLow, edgeHigh float64,
+	cutOff, cutLogit float32,
+	useLogitFilter bool,
+	lineLogit, sepLogit []float32,
+	rawBoxes []detBox,
+) ([]detBox, error) {
 	const mapPlane = mapSize * mapSize
-	var rawBoxes []detBox
-	tileCount := 0
+	type peak struct {
+		idx int
+		p   float32
+	}
+	var peaks []peak
 
-	edgeLow := float64(mapSize) * (1.0 - stepRatio) / 2.0
-	edgeHigh := float64(mapSize) * (1.0 - (1.0-stepRatio)/2.0)
-
-	for yi := 0; yi < max(stepPixels, height); yi += stepPixels {
-		for xi := 0; xi < max(stepPixels, width); xi += stepPixels {
-			tileCount++
-			var tTilePrep time.Time
-			if p.prof != nil || p.stageProf != nil {
-				tTilePrep = time.Now()
+	for y := 0; y < mapSize; y++ {
+		if yi+y*4 >= height {
+			continue
+		}
+		if yi > 0 && float64(y) < edgeLow {
+			continue
+		}
+		if height > tileSize && yi <= height-tileSize && float64(y) > edgeHigh {
+			continue
+		}
+		yIS := yi/4 + y
+		rowBase := yIS * imW
+		for x := 0; x < mapSize; x++ {
+			if xi+x*4 >= width {
+				continue
 			}
-			// Copy raw uint8 BGR rows and pad right/bottom edges with 0xFF (1.0f after GPU unpack).
-			validH := min(tileSize, height-yi)
-			if validH < 0 {
-				validH = 0
+			if xi > 0 && float64(x) < edgeLow {
+				continue
 			}
-			validW := min(tileSize, width-xi)
-			if validW < 0 {
-				validW = 0
+			if width > tileSize && xi <= width-tileSize && float64(x) > edgeHigh {
+				continue
 			}
-			validRowBytes := validW * 3
-			const dstRowBytes = tileSize * 3
-			for y := 0; y < validH; y++ {
-				dstOff := y * dstRowBytes
-				srcOff := (yi+y)*width*3 + xi*3
-				copy(tileU8[dstOff:dstOff+validRowBytes], bgr[srcOff:srcOff+validRowBytes])
-				if validRowBytes < dstRowBytes {
-					copy(tileU8[dstOff+validRowBytes:dstOff+dstRowBytes], ffTileRow[:dstRowBytes-validRowBytes])
-				}
+			j := y*mapSize + x
+			mi := rowBase + (xi/4 + x)
+			lv := maps[4*mapPlane+j]
+			if lv > lineLogit[mi] {
+				lineLogit[mi] = lv
 			}
-			for y := validH; y < tileSize; y++ {
-				dstOff := y * dstRowBytes
-				copy(tileU8[dstOff:dstOff+dstRowBytes], ffTileRow[:])
+			sv := maps[5*mapPlane+j]
+			if sv > sepLogit[mi] {
+				sepLogit[mi] = sv
 			}
-			if p.prof != nil || p.stageProf != nil {
-				dt := time.Since(tTilePrep)
-				if p.prof != nil {
-					p.prof.RecordCPU("CPU", "DetTilePrep", float64(dt.Nanoseconds())/1000.0)
-				}
-				if p.stageProf != nil {
-					p.stageProf.Detector.TilePrepMS += float64(dt.Nanoseconds()) / 1e6
-				}
+			pv := maps[1*mapPlane+j]
+			if useLogitFilter && pv <= cutLogit {
+				continue
 			}
-
-			var tInfer time.Time
-			if p.stageProf != nil {
-				tInfer = time.Now()
-			}
-			var compact engine.DetectorCompactResult
-			var err error
-			if p.prof != nil {
-				compact, err = p.det.RunDetectorCompactViewProfiled(p.prof, "TextDetector", tileU8, params.DetectCutOff)
-			} else {
-				compact, err = p.det.RunDetectorCompactView(tileU8, params.DetectCutOff)
-			}
-			if err != nil {
-				return 0, 0, nil, nil, nil, tileCount, err
-			}
-			var maps []float32
-			var fullFeat []float32
-			if compact.TotalPeaks > uint32(len(compact.PeakIdx)) {
-				// Rare >1024 peaks fallback: run standard FP32 path to guarantee zero dropped peaks.
-				tileF32 := make([]float32, 3*plane)
-				for pix := 0; pix < plane; pix++ {
-					si := pix * 3
-					tileF32[pix] = u8NormLUT[tileU8[si]]
-					tileF32[plane+pix] = u8NormLUT[tileU8[si+1]]
-					tileF32[2*plane+pix] = u8NormLUT[tileU8[si+2]]
-				}
-				var outs map[string][]float32
-				if p.prof != nil {
-					outs, err = p.det.RunViewProfiled(p.prof, "TextDetector", map[string]any{"image": tileF32})
-				} else {
-					outs, err = p.det.RunView(map[string]any{"image": tileF32})
-				}
-				if err != nil {
-					return 0, 0, nil, nil, nil, tileCount, err
-				}
-				maps = outs["heatmap"]
-				fullFeat = outs["feature"]
-			} else {
-				maps = compact.Heatmap
-			}
-			if p.stageProf != nil {
-				p.stageProf.Detector.InferMS += float64(time.Since(tInfer).Nanoseconds()) / 1e6
-				p.stageProf.Detector.Tiles++
-			}
-
-			var tPeak time.Time
-			if p.prof != nil || p.stageProf != nil {
-				tPeak = time.Now()
-			}
-
-			type peak struct {
-				idx int
-				p   float32
-			}
-			var peaks []peak
-
-			for y := 0; y < mapSize; y++ {
-				if yi+y*4 >= height {
-					continue
-				}
-				if yi > 0 && float64(y) < edgeLow {
-					continue
-				}
-				if height > tileSize && yi <= height-tileSize && float64(y) > edgeHigh {
-					continue
-				}
-				yIS := yi/4 + y
-				for x := 0; x < mapSize; x++ {
-					if xi+x*4 >= width {
-						continue
-					}
-					if xi > 0 && float64(x) < edgeLow {
-						continue
-					}
-					if width > tileSize && xi <= width-tileSize && float64(x) > edgeHigh {
-						continue
-					}
-					xIS := xi/4 + x
-					j := y*mapSize + x
-					lp := sigmoid32(maps[4*mapPlane+j])
-					sp := sigmoid32(maps[5*mapPlane+j])
-					mi := yIS*imW + xIS
-					if lp > lineImg[mi] {
-						lineImg[mi] = lp
-					}
-					if sp > sepImg[mi] {
-						sepImg[mi] = sp
-					}
-					pk := sigmoid32(maps[1*mapPlane+j])
-					if pk > params.DetectCutOff {
-						peaks = append(peaks, peak{idx: j, p: pk})
-					}
-				}
-			}
-
-			sort.Slice(peaks, func(i, j int) bool { return peaks[i].p > peaks[j].p })
-			for _, pk := range peaks {
-				j := pk.idx
-				w := float32(math.Exp(float64(maps[2*mapPlane+j])-3.0) * 1024.0)
-				h := float32(math.Exp(float64(maps[3*mapPlane+j])-3.0) * 1024.0)
-				if w*h <= 0 {
-					continue
-				}
-				x := j % mapSize
-				y := j / mapSize
-				db := detBox{
-					score: pk.p,
-					cx:    float32(x*4 + xi),
-					cy:    float32(y*4 + yi),
-					w:     w,
-					h:     h,
-					c1:    sigmoid32(maps[6*mapPlane+j]),
-					c2:    sigmoid32(maps[7*mapPlane+j]),
-					c4:    sigmoid32(maps[8*mapPlane+j]),
-					c8:    sigmoid32(maps[9*mapPlane+j]),
-				}
-				if fullFeat != nil {
-					for k := 0; k < 100; k++ {
-						db.feat[k] = fullFeat[k*mapPlane+j]
-					}
-				} else {
-					ju := uint32(j)
-					slot := sort.Search(len(compact.PeakIdx), func(i int) bool { return compact.PeakIdx[i] >= ju })
-					if slot >= len(compact.PeakIdx) || compact.PeakIdx[slot] != ju {
-						return 0, 0, nil, nil, nil, tileCount, fmt.Errorf("compact peak missing idx=%d (score=%g)", j, pk.p)
-					}
-					copy(db.feat[:], compact.PeakFeat[slot*100:(slot+1)*100])
-				}
-				rawBoxes = append(rawBoxes, db)
-			}
-			if p.prof != nil || p.stageProf != nil {
-				dt := time.Since(tPeak)
-				if p.prof != nil {
-					p.prof.RecordCPU("CPU", "DetPeakPostProc", float64(dt.Nanoseconds())/1000.0)
-				}
-				if p.stageProf != nil {
-					p.stageProf.Detector.PeakExtractMS += float64(dt.Nanoseconds()) / 1e6
-				}
+			pk := sigmoid32(pv)
+			if pk > cutOff {
+				peaks = append(peaks, peak{idx: j, p: pk})
 			}
 		}
 	}
 
-	var tBG time.Time
-	if p.prof != nil || p.stageProf != nil {
-		tBG = time.Now()
+	sort.Slice(peaks, func(i, j int) bool { return peaks[i].p > peaks[j].p })
+	for _, pk := range peaks {
+		j := pk.idx
+		w := float32(math.Exp(float64(maps[2*mapPlane+j])-3.0) * 1024.0)
+		h := float32(math.Exp(float64(maps[3*mapPlane+j])-3.0) * 1024.0)
+		if w*h <= 0 {
+			continue
+		}
+		x := j % mapSize
+		y := j / mapSize
+		db := detBox{
+			score: pk.p,
+			cx:    float32(x*4 + xi),
+			cy:    float32(y*4 + yi),
+			w:     w,
+			h:     h,
+			c1:    sigmoid32(maps[6*mapPlane+j]),
+			c2:    sigmoid32(maps[7*mapPlane+j]),
+			c4:    sigmoid32(maps[8*mapPlane+j]),
+			c8:    sigmoid32(maps[9*mapPlane+j]),
+		}
+		if fullFeat != nil {
+			for k := 0; k < 100; k++ {
+				db.feat[k] = fullFeat[k*mapPlane+j]
+			}
+		} else {
+			ju := uint32(j)
+			slot := sort.Search(len(compact.PeakIdx), func(i int) bool { return compact.PeakIdx[i] >= ju })
+			if slot >= len(compact.PeakIdx) || compact.PeakIdx[slot] != ju {
+				return rawBoxes, fmt.Errorf("compact peak missing idx=%d (score=%g)", j, pk.p)
+			}
+			copy(db.feat[:], compact.PeakFeat[slot*100:(slot+1)*100])
+		}
+		rawBoxes = append(rawBoxes, db)
 	}
-	// remove_background (using fixed cy - h/2 instead of original cy - h/w typo).
-	var bgFiltered []detBox
+	return rawBoxes, nil
+}
+
+func filterBoxesBG(bgr []byte, width, height int, rawBoxes []detBox, blankCutoff float64) []detBox {
+	bgFiltered := make([]detBox, 0, len(rawBoxes))
 	for _, b := range rawBoxes {
 		var rHist, gHist, bHist [256]int
+		isColor := false
 		minX := int(b.cx - b.w/2)
 		maxX := int(b.cx + b.w/2)
 		minY := int(b.cy - b.h/2)
@@ -772,34 +742,39 @@ func (p *Pipeline) runDetector(bgr []byte, width, height int, params config.Para
 					continue
 				}
 				si := row + x*3
-				bHist[bgr[si]]++
-				gHist[bgr[si+1]]++
-				rHist[bgr[si+2]]++
+				bv, gv, rv := bgr[si], bgr[si+1], bgr[si+2]
+				if !isColor {
+					if bv == gv && gv == rv {
+						bHist[bv]++
+						continue
+					}
+					gHist = bHist
+					rHist = bHist
+					isColor = true
+				}
+				bHist[bv]++
+				gHist[gv]++
+				rHist[rv]++
 			}
 		}
-		maxDist := math.Max(distHist(&rHist), math.Max(distHist(&gHist), distHist(&bHist)))
-		if maxDist > params.BlankCutoff {
+		var maxDist float64
+		if !isColor {
+			maxDist = distHist(&bHist)
+		} else {
+			maxDist = math.Max(distHist(&rHist), math.Max(distHist(&gHist), distHist(&bHist)))
+		}
+		if maxDist > blankCutoff {
 			bgFiltered = append(bgFiltered, b)
 		}
 	}
-	var tNMS time.Time
-	if p.prof != nil || p.stageProf != nil {
-		tNMS = time.Now()
-		if p.prof != nil {
-			p.prof.RecordCPU("CPU", "DetBGFilter", float64(tNMS.Sub(tBG).Nanoseconds())/1000.0)
-		}
-		if p.stageProf != nil {
-			p.stageProf.Detector.BGFilterMS += float64(tNMS.Sub(tBG).Nanoseconds()) / 1e6
-			p.stageProf.Detector.RawBoxes += len(rawBoxes)
-			p.stageProf.Detector.AfterBGBoxes += len(bgFiltered)
-		}
-	}
+	return bgFiltered
+}
 
-	// filter_boxes (NMS + coverage + sepimage check).
+func filterBoxesNMS(imW, imH int, sepImg []float32, bgFiltered []detBox, cutOff float32) []detBox {
 	sort.Slice(bgFiltered, func(i, j int) bool { return bgFiltered[i].score > bgFiltered[j].score })
-	var selected []detBox
+	selected := make([]detBox, 0, len(bgFiltered))
 	for _, b := range bgFiltered {
-		if b.score < params.DetectCutOff {
+		if b.score < cutOff {
 			break
 		}
 		area0 := b.w * b.h
@@ -862,6 +837,145 @@ func (p *Pipeline) runDetector(bgr []byte, width, height int, params config.Para
 			selected = append(selected, b)
 		}
 	}
+	return selected
+}
+
+func (p *Pipeline) runDetector(bgr []byte, width, height int, params config.ParamConfig) (int, int, []float32, []float32, []detBox, int, error) {
+	imW, imH := detectorGridSize(width, height)
+	lineImg := initLogitPlane(imW * imH)
+	sepImg := initLogitPlane(imW * imH)
+
+	tileU8 := make([]byte, 3*tileSize*tileSize)
+	const plane = tileSize * tileSize
+	var rawBoxes []detBox
+	tileCount := 0
+
+	edgeLow := float64(mapSize) * (1.0 - stepRatio) / 2.0
+	edgeHigh := float64(mapSize) * (1.0 - (1.0-stepRatio)/2.0)
+	cutLogit, useLogitFilter := makeCutLogit(params.DetectCutOff)
+
+	for yi := 0; yi < max(stepPixels, height); yi += stepPixels {
+		for xi := 0; xi < max(stepPixels, width); xi += stepPixels {
+			tileCount++
+			var tTilePrep time.Time
+			if p.prof != nil || p.stageProf != nil {
+				tTilePrep = time.Now()
+			}
+			prepTileU8(tileU8, bgr, width, height, xi, yi)
+			if p.prof != nil || p.stageProf != nil {
+				dt := time.Since(tTilePrep)
+				if p.prof != nil {
+					p.prof.RecordCPU("CPU", "DetTilePrep", float64(dt.Nanoseconds())/1000.0)
+				}
+				if p.stageProf != nil {
+					p.stageProf.Detector.TilePrepMS += float64(dt.Nanoseconds()) / 1e6
+				}
+			}
+
+			var tInfer time.Time
+			if p.stageProf != nil {
+				tInfer = time.Now()
+			}
+			var compact engine.DetectorCompactResult
+			var err error
+			if p.prof != nil {
+				compact, err = p.det.RunDetectorCompactViewProfiled(p.prof, "TextDetector", tileU8, params.DetectCutOff)
+			} else {
+				compact, err = p.det.RunDetectorCompactView(tileU8, params.DetectCutOff)
+			}
+			if err != nil {
+				return 0, 0, nil, nil, nil, tileCount, err
+			}
+			var maps []float32
+			var fullFeat []float32
+			if compact.TotalPeaks > uint32(len(compact.PeakIdx)) {
+				// Rare >1024 peaks fallback: run standard FP32 path to guarantee zero dropped peaks.
+				tileF32 := make([]float32, 3*plane)
+				for pix := 0; pix < plane; pix++ {
+					si := pix * 3
+					tileF32[pix] = u8NormLUT[tileU8[si]]
+					tileF32[plane+pix] = u8NormLUT[tileU8[si+1]]
+					tileF32[2*plane+pix] = u8NormLUT[tileU8[si+2]]
+				}
+				var outs map[string][]float32
+				if p.prof != nil {
+					outs, err = p.det.RunViewProfiled(p.prof, "TextDetector", map[string]any{"image": tileF32})
+				} else {
+					outs, err = p.det.RunView(map[string]any{"image": tileF32})
+				}
+				if err != nil {
+					return 0, 0, nil, nil, nil, tileCount, err
+				}
+				maps = outs["heatmap"]
+				fullFeat = outs["feature"]
+			} else {
+				maps = compact.Heatmap
+			}
+			if p.stageProf != nil {
+				p.stageProf.Detector.InferMS += float64(time.Since(tInfer).Nanoseconds()) / 1e6
+				p.stageProf.Detector.Tiles++
+			}
+
+			var tPeak time.Time
+			if p.prof != nil || p.stageProf != nil {
+				tPeak = time.Now()
+			}
+			rawBoxes, err = extractTilePeaks(
+				maps, fullFeat, compact,
+				xi, yi, width, height, imW,
+				edgeLow, edgeHigh,
+				params.DetectCutOff, cutLogit, useLogitFilter,
+				lineImg, sepImg, rawBoxes,
+			)
+			if err != nil {
+				return 0, 0, nil, nil, nil, tileCount, err
+			}
+			if p.prof != nil || p.stageProf != nil {
+				dt := time.Since(tPeak)
+				if p.prof != nil {
+					p.prof.RecordCPU("CPU", "DetPeakPostProc", float64(dt.Nanoseconds())/1000.0)
+				}
+				if p.stageProf != nil {
+					p.stageProf.Detector.PeakExtractMS += float64(dt.Nanoseconds()) / 1e6
+				}
+			}
+		}
+	}
+
+	var tSig time.Time
+	if p.prof != nil || p.stageProf != nil {
+		tSig = time.Now()
+	}
+	finalizeLineSepSigmoid(lineImg, sepImg)
+	if p.prof != nil || p.stageProf != nil {
+		dt := time.Since(tSig)
+		if p.prof != nil {
+			p.prof.RecordCPU("CPU", "DetPeakPostProc", float64(dt.Nanoseconds())/1000.0)
+		}
+		if p.stageProf != nil {
+			p.stageProf.Detector.PeakExtractMS += float64(dt.Nanoseconds()) / 1e6
+		}
+	}
+
+	var tBG time.Time
+	if p.prof != nil || p.stageProf != nil {
+		tBG = time.Now()
+	}
+	bgFiltered := filterBoxesBG(bgr, width, height, rawBoxes, params.BlankCutoff)
+	var tNMS time.Time
+	if p.prof != nil || p.stageProf != nil {
+		tNMS = time.Now()
+		if p.prof != nil {
+			p.prof.RecordCPU("CPU", "DetBGFilter", float64(tNMS.Sub(tBG).Nanoseconds())/1000.0)
+		}
+		if p.stageProf != nil {
+			p.stageProf.Detector.BGFilterMS += float64(tNMS.Sub(tBG).Nanoseconds()) / 1e6
+			p.stageProf.Detector.RawBoxes += len(rawBoxes)
+			p.stageProf.Detector.AfterBGBoxes += len(bgFiltered)
+		}
+	}
+
+	selected := filterBoxesNMS(imW, imH, sepImg, bgFiltered, params.DetectCutOff)
 	if p.prof != nil || p.stageProf != nil {
 		dt := time.Since(tNMS)
 		if p.prof != nil {
@@ -1057,45 +1171,52 @@ func isUnicodeSpace(c rune) bool {
 		c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000
 }
 
-func (p *Pipeline) runTransformer(features []float32, detBoxes []detBox, featIdx []featIdxInfo) (*Result, error) {
-	res := &Result{
-		Block: make([]BlockInfo, 0),
-		Box:   make([]BoxInfo, 0),
-		Line:  make([]LineInfo, 0),
-	}
-	maxFeatures := len(features) / encoderDim
-	if maxFeatures == 0 {
-		return res, nil
-	}
+type chunkState struct {
+	prevJ    int
+	curJ     int
+	keepBack int
+	iter     int
+	decIn    [maxDecoderLen]int64
+	predOut  [maxDecoderLen]int
+}
 
-	var sot, eot [encoderDim]float32
+type lineBufEntry struct {
+	prevJ   int
+	curJ    int
+	predStr []rune
+}
+
+type trCand struct {
+	code int
+	prob float64
+}
+
+const (
+	encInElems  = maxEncoderLen * encoderDim
+	encOutElems = maxEncoderLen * encoderOutDim
+	decRepCount = 8
+)
+
+var (
+	trSOT [encoderDim]float32
+	trEOT [encoderDim]float32
+)
+
+func init() {
 	for i := 0; i < 100; i++ {
 		if i%2 == 0 {
-			sot[i], eot[i] = 5, -5
+			trSOT[i], trEOT[i] = 5, -5
 		} else {
-			sot[i], eot[i] = -5, 5
+			trSOT[i], trEOT[i] = -5, 5
 		}
 	}
+}
 
-	type lineBufEntry struct {
-		prevJ   int
-		curJ    int
-		predStr []rune
+func buildTransformerChunks(features []float32) ([]chunkState, []float32, []float32) {
+	maxFeatures := len(features) / encoderDim
+	if maxFeatures == 0 {
+		return nil, nil, nil
 	}
-	var lineBuf []lineBufEntry
-	var resultTxt []rune
-
-	type chunkState struct {
-		prevJ    int
-		curJ     int
-		keepBack int
-		iter     int
-		decIn    [maxDecoderLen]int64
-		predOut  [maxDecoderLen]int
-	}
-	const encInElems = maxEncoderLen * encoderDim
-	const encOutElems = maxEncoderLen * encoderOutDim
-	const repCount = 8
 
 	var chunks []chunkState
 	var allEncIn []float32
@@ -1161,10 +1282,10 @@ func (p *Pipeline) runTransformer(features []float32, detBoxes []detBox, featIdx
 
 		allEncIn = append(allEncIn, make([]float32, encInElems)...)
 		encIn := allEncIn[cIdx*encInElems : (cIdx+1)*encInElems]
-		copy(encIn[0:encoderDim], sot[:])
+		copy(encIn[0:encoderDim], trSOT[:])
 		n := curJ - curI
 		copy(encIn[encoderDim:(1+n)*encoderDim], features[curI*encoderDim:curJ*encoderDim])
-		copy(encIn[(1+n)*encoderDim:(2+n)*encoderDim], eot[:])
+		copy(encIn[(1+n)*encoderDim:(2+n)*encoderDim], trEOT[:])
 
 		allKeyMask = append(allKeyMask, make([]float32, maxEncoderLen)...)
 		keyMask := allKeyMask[cIdx*maxEncoderLen : (cIdx+1)*maxEncoderLen]
@@ -1184,249 +1305,109 @@ func (p *Pipeline) runTransformer(features []float32, detBoxes []detBox, featIdx
 			break
 		}
 	}
+	return chunks, allEncIn, allKeyMask
+}
 
-	numChunks := len(chunks)
-	if numChunks > 0 {
-		// 1. Batched TransformerEncoder pass.
-		encB := p.enc.BatchSize
-		if encB < 1 {
-			encB = 1
-		}
-		encInBatch := make([]float32, encB*encInElems)
-		keyMaskBatch := make([]float32, encB*maxEncoderLen)
-		allEncOut := make([]float32, numChunks*encOutElems)
-
-		for base := 0; base < numChunks; base += encB {
-			n := min(encB, numChunks-base)
-			copy(encInBatch[:n*encInElems], allEncIn[base*encInElems:(base+n)*encInElems])
-			copy(keyMaskBatch[:n*maxEncoderLen], allKeyMask[base*maxEncoderLen:(base+n)*maxEncoderLen])
-			for s := n; s < encB; s++ {
-				copy(encInBatch[s*encInElems:(s+1)*encInElems], encInBatch[:encInElems])
-				copy(keyMaskBatch[s*maxEncoderLen:(s+1)*maxEncoderLen], keyMaskBatch[:maxEncoderLen])
+func updateChunkFromTopK(cs *chunkState, tk1, tk2, tk3 engine.TopK5Result, slot int, chosen []trCand, candsBuf *[125]trCand) (retired bool, earlyStop bool) {
+	for i := 0; i < maxDecoderLen; i++ {
+		rowBase := (slot*maxDecoderLen + i) * 5
+		cands := candsBuf[:0]
+		for j1 := 0; j1 < 5; j1++ {
+			x1 := idxProb{idx: int(tk1.Idx[rowBase+j1]), p: tk1.Prob[rowBase+j1]}
+			if len(cands) > 0 && x1.p < 0.1 {
+				break
 			}
-			var tEnc time.Time
-			if p.stageProf != nil {
-				tEnc = time.Now()
-			}
-			var encOuts map[string][]float32
-			var err error
-			if p.prof != nil {
-				encOuts, err = p.enc.RunViewProfiled(p.prof, "TransformerEncoder", map[string]any{
-					"encoder_input": encInBatch,
-					"key_mask":      keyMaskBatch,
-				})
-			} else {
-				encOuts, err = p.enc.RunView(map[string]any{
-					"encoder_input": encInBatch,
-					"key_mask":      keyMaskBatch,
-				})
-			}
-			if p.stageProf != nil {
-				p.stageProf.Transformer.Chunks += n
-				p.stageProf.Transformer.EncoderCalls++
-				p.stageProf.Transformer.EncoderMS += float64(time.Since(tEnc).Nanoseconds()) / 1e6
-			}
-			if err != nil {
-				return nil, err
-			}
-			copy(allEncOut[base*encOutElems:(base+n)*encOutElems], encOuts["encoder_output"][:n*encOutElems])
-		}
-
-		// 2. Continuous dynamic-batched TransformerDecoder pass.
-		decB := p.dec.BatchSize
-		if decB < 1 {
-			decB = 1
-		}
-		decEncOutBatch := make([]float32, decB*encOutElems)
-		decInBatch := make([]int64, decB*maxDecoderLen)
-		decMaskBatch := make([]float32, decB*maxEncoderLen)
-
-		active := make([]int, numChunks)
-		for i := range active {
-			active[i] = i
-		}
-		retired := make([]bool, decB)
-		type cand struct {
-			code int
-			prob float64
-		}
-		chosen := make([]cand, maxDecoderLen)
-		var candsBuf [125]cand
-
-		for len(active) > 0 {
-			n := min(decB, len(active))
-			for s := 0; s < n; s++ {
-				c := active[s]
-				copy(decEncOutBatch[s*encOutElems:(s+1)*encOutElems], allEncOut[c*encOutElems:(c+1)*encOutElems])
-				copy(decInBatch[s*maxDecoderLen:(s+1)*maxDecoderLen], chunks[c].decIn[:])
-				copy(decMaskBatch[s*maxEncoderLen:(s+1)*maxEncoderLen], allKeyMask[c*maxEncoderLen:(c+1)*maxEncoderLen])
-			}
-			for s := n; s < decB; s++ {
-				copy(decEncOutBatch[s*encOutElems:(s+1)*encOutElems], decEncOutBatch[:encOutElems])
-				copy(decInBatch[s*maxDecoderLen:(s+1)*maxDecoderLen], decInBatch[:maxDecoderLen])
-				copy(decMaskBatch[s*maxEncoderLen:(s+1)*maxEncoderLen], decMaskBatch[:maxEncoderLen])
-			}
-
-			var tDec time.Time
-			if p.stageProf != nil {
-				tDec = time.Now()
-			}
-			var decTopK map[string]engine.TopK5Result
-			var err error
-			if p.prof != nil {
-				decTopK, err = p.dec.RunTopK5ViewProfiled(p.prof, "TransformerDecoder", map[string]any{
-					"encoder_output": decEncOutBatch,
-					"decoder_input":  decInBatch,
-					"key_mask":       decMaskBatch,
-				})
-			} else {
-				decTopK, err = p.dec.RunTopK5View(map[string]any{
-					"encoder_output": decEncOutBatch,
-					"decoder_input":  decInBatch,
-					"key_mask":       decMaskBatch,
-				})
-			}
-			if p.stageProf != nil {
-				p.stageProf.Transformer.DecoderCalls++
-				p.stageProf.Transformer.DecoderMS += float64(time.Since(tDec).Nanoseconds()) / 1e6
-			}
-			if err != nil {
-				return nil, err
-			}
-
-			var tSM time.Time
-			if p.prof != nil || p.stageProf != nil {
-				tSM = time.Now()
-			}
-			tk1 := decTopK["modulo_1091"]
-			tk2 := decTopK["modulo_1093"]
-			tk3 := decTopK["modulo_1097"]
-
-			for s := 0; s < n; s++ {
-				c := active[s]
-				cs := &chunks[c]
-				for i := 0; i < maxDecoderLen; i++ {
-					rowBase := (s*maxDecoderLen + i) * 5
-					cands := candsBuf[:0]
-					for j1 := 0; j1 < 5; j1++ {
-						x1 := idxProb{idx: int(tk1.Idx[rowBase+j1]), p: tk1.Prob[rowBase+j1]}
-						if len(cands) > 0 && x1.p < 0.1 {
-							break
-						}
-						for j2 := 0; j2 < 5; j2++ {
-							x2 := idxProb{idx: int(tk2.Idx[rowBase+j2]), p: tk2.Prob[rowBase+j2]}
-							if len(cands) > 0 && x2.p < 0.1 {
-								break
-							}
-							for j3 := 0; j3 < 5; j3++ {
-								x3 := idxProb{idx: int(tk3.Idx[rowBase+j3]), p: tk3.Prob[rowBase+j3]}
-								if len(cands) > 0 && x3.p < 0.1 {
-									break
-								}
-								if x1.p <= 0 || x2.p <= 0 || x3.p <= 0 {
-									continue
-								}
-								// Fixed from original logf(1097) typo to math.Log(float64(x3.p)).
-								prob := math.Exp((math.Log(float64(x1.p)) + math.Log(float64(x2.p)) + math.Log(float64(x3.p))) / 3.0)
-								cands = append(cands, cand{code: decodeID(x1.idx, x2.idx, x3.idx), prob: prob})
-							}
-						}
-					}
-					sort.Slice(cands, func(a, b int) bool { return cands[a].prob > cands[b].prob })
-					// Fixed from original int p_code truncation to float64.
-					best := cands[0]
-					for _, cd := range cands {
-						if cd.code <= 0x3FFFF {
-							best = cd
-							break
-						}
-					}
-					chosen[i] = best
-					cs.predOut[i] = best.code
-				}
-
-				retired[s] = false
-				if cs.iter > 0 {
-					done := 0
-					for _, cd := range chosen {
-						if cd.code == 0 || cd.prob > 0.99 {
-							done++
-						}
-					}
-					if done == maxDecoderLen {
-						if p.stageProf != nil {
-							p.stageProf.Transformer.EarlyStopChunks++
-						}
-						retired[s] = true
-					}
-				}
-				if !retired[s] {
-					if cs.iter == repCount-1 {
-						retired[s] = true
-					} else {
-						pTh := 1.0 - float64(cs.iter+1)/float64(repCount)
-						for i := 0; i < maxDecoderLen-1; i++ {
-							if chosen[i].prob < pTh {
-								cs.decIn[i+1] = decoderMSK
-							} else {
-								cs.decIn[i+1] = int64(chosen[i].code)
-							}
-						}
-						cs.iter++
-					}
-				}
-			}
-
-			if p.prof != nil || p.stageProf != nil {
-				dt := time.Since(tSM)
-				if p.prof != nil {
-					p.prof.RecordCPU("CPU", "TransformerSoftmaxTopK", float64(dt.Nanoseconds())/1000.0)
-				}
-				if p.stageProf != nil {
-					p.stageProf.Transformer.SoftmaxTopKMS += float64(dt.Nanoseconds()) / 1e6
-				}
-			}
-
-			// Compact active: drop retired slots from [0:n] and pull waiting chunks from [n:] immediately.
-			keep := 0
-			for s := 0; s < n; s++ {
-				if !retired[s] {
-					active[keep] = active[s]
-					keep++
-				}
-			}
-			rem := len(active) - n
-			copy(active[keep:], active[n:])
-			active = active[:keep+rem]
-		}
-
-		// 3. Reconstruct predicted strings in original chunk order.
-		for c := 0; c < numChunks; c++ {
-			cs := &chunks[c]
-			var predStr []rune
-			for _, code := range cs.predOut {
-				if code == 0 || code == decoderEOT {
+			for j2 := 0; j2 < 5; j2++ {
+				x2 := idxProb{idx: int(tk2.Idx[rowBase+j2]), p: tk2.Prob[rowBase+j2]}
+				if len(cands) > 0 && x2.p < 0.1 {
 					break
 				}
-				if (code >= 0xD800 && code <= 0xDFFF) || code > 0x3FFFF {
-					predStr = append(predStr, 0xFFFD)
-				} else {
-					predStr = append(predStr, rune(code))
+				for j3 := 0; j3 < 5; j3++ {
+					x3 := idxProb{idx: int(tk3.Idx[rowBase+j3]), p: tk3.Prob[rowBase+j3]}
+					if len(cands) > 0 && x3.p < 0.1 {
+						break
+					}
+					if x1.p <= 0 || x2.p <= 0 || x3.p <= 0 {
+						continue
+					}
+					// Fixed from original logf(1097) typo to math.Log(float64(x3.p)).
+					prob := math.Exp((math.Log(float64(x1.p)) + math.Log(float64(x2.p)) + math.Log(float64(x3.p))) / 3.0)
+					cands = append(cands, trCand{code: decodeID(x1.idx, x2.idx, x3.idx), prob: prob})
 				}
 			}
-			if cs.keepBack < len(predStr) {
-				part := append([]rune(nil), predStr[cs.keepBack:]...)
-				lineBuf = append(lineBuf, lineBufEntry{prevJ: cs.prevJ, curJ: cs.curJ, predStr: part})
-				resultTxt = append(resultTxt, part...)
+		}
+		sort.Slice(cands, func(a, b int) bool { return cands[a].prob > cands[b].prob })
+		// Fixed from original int p_code truncation to float64.
+		best := cands[0]
+		for _, cd := range cands {
+			if cd.code <= 0x3FFFF {
+				best = cd
+				break
 			}
+		}
+		chosen[i] = best
+		cs.predOut[i] = best.code
+	}
+
+	if cs.iter > 0 {
+		done := 0
+		for _, cd := range chosen {
+			if cd.code == 0 || cd.prob > 0.99 {
+				done++
+			}
+		}
+		if done == maxDecoderLen {
+			return true, true
+		}
+	}
+	if cs.iter == decRepCount-1 {
+		return true, false
+	}
+	pTh := 1.0 - float64(cs.iter+1)/float64(decRepCount)
+	for i := 0; i < maxDecoderLen-1; i++ {
+		if chosen[i].prob < pTh {
+			cs.decIn[i+1] = decoderMSK
+		} else {
+			cs.decIn[i+1] = int64(chosen[i].code)
+		}
+	}
+	cs.iter++
+	return false, false
+}
+
+func reconstructResult(chunks []chunkState, detBoxes []detBox, featIdx []featIdxInfo) *Result {
+	res := &Result{
+		Block: make([]BlockInfo, 0),
+		Box:   make([]BoxInfo, 0),
+		Line:  make([]LineInfo, 0),
+	}
+	if len(chunks) == 0 {
+		return res
+	}
+
+	var lineBuf []lineBufEntry
+	var resultTxt []rune
+	for c := range chunks {
+		cs := &chunks[c]
+		var predStr []rune
+		for _, code := range cs.predOut {
+			if code == 0 || code == decoderEOT {
+				break
+			}
+			if (code >= 0xD800 && code <= 0xDFFF) || code > 0x3FFFF {
+				predStr = append(predStr, 0xFFFD)
+			} else {
+				predStr = append(predStr, rune(code))
+			}
+		}
+		if cs.keepBack < len(predStr) {
+			part := append([]rune(nil), predStr[cs.keepBack:]...)
+			lineBuf = append(lineBuf, lineBufEntry{prevJ: cs.prevJ, curJ: cs.curJ, predStr: part})
+			resultTxt = append(resultTxt, part...)
 		}
 	}
 
 	// Reconstruct line and box metadata matching Transformer.cpp.
-	var tRecon time.Time
-	if p.prof != nil || p.stageProf != nil {
-		tRecon = time.Now()
-	}
 	lineX1, lineX2, lineY1, lineY2 := float32(-2000), float32(-2000), float32(-2000), float32(-2000)
 	lineVert, blockIdx, lineIdx := 0, -1, -1
 	var lineText []rune
@@ -1569,6 +1550,167 @@ func (p *Pipeline) runTransformer(features []float32, detBoxes []detBox, featIdx
 	}
 	flushBlock()
 	res.Text = string(resultTxt)
+	return res
+}
+
+func (p *Pipeline) runTransformer(features []float32, detBoxes []detBox, featIdx []featIdxInfo) (*Result, error) {
+	chunks, allEncIn, allKeyMask := buildTransformerChunks(features)
+	numChunks := len(chunks)
+	if numChunks == 0 {
+		return &Result{
+			Block: make([]BlockInfo, 0),
+			Box:   make([]BoxInfo, 0),
+			Line:  make([]LineInfo, 0),
+		}, nil
+	}
+
+	// 1. Batched TransformerEncoder pass.
+	encB := p.enc.BatchSize
+	if encB < 1 {
+		encB = 1
+	}
+	encInBatch := make([]float32, encB*encInElems)
+	keyMaskBatch := make([]float32, encB*maxEncoderLen)
+	allEncOut := make([]float32, numChunks*encOutElems)
+
+	for base := 0; base < numChunks; base += encB {
+		n := min(encB, numChunks-base)
+		copy(encInBatch[:n*encInElems], allEncIn[base*encInElems:(base+n)*encInElems])
+		copy(keyMaskBatch[:n*maxEncoderLen], allKeyMask[base*maxEncoderLen:(base+n)*maxEncoderLen])
+		for s := n; s < encB; s++ {
+			copy(encInBatch[s*encInElems:(s+1)*encInElems], encInBatch[:encInElems])
+			copy(keyMaskBatch[s*maxEncoderLen:(s+1)*maxEncoderLen], keyMaskBatch[:maxEncoderLen])
+		}
+		var tEnc time.Time
+		if p.stageProf != nil {
+			tEnc = time.Now()
+		}
+		var encOuts map[string][]float32
+		var err error
+		if p.prof != nil {
+			encOuts, err = p.enc.RunViewProfiled(p.prof, "TransformerEncoder", map[string]any{
+				"encoder_input": encInBatch,
+				"key_mask":      keyMaskBatch,
+			})
+		} else {
+			encOuts, err = p.enc.RunView(map[string]any{
+				"encoder_input": encInBatch,
+				"key_mask":      keyMaskBatch,
+			})
+		}
+		if p.stageProf != nil {
+			p.stageProf.Transformer.Chunks += n
+			p.stageProf.Transformer.EncoderCalls++
+			p.stageProf.Transformer.EncoderMS += float64(time.Since(tEnc).Nanoseconds()) / 1e6
+		}
+		if err != nil {
+			return nil, err
+		}
+		copy(allEncOut[base*encOutElems:(base+n)*encOutElems], encOuts["encoder_output"][:n*encOutElems])
+	}
+
+	// 2. Continuous dynamic-batched TransformerDecoder pass.
+	decB := p.dec.BatchSize
+	if decB < 1 {
+		decB = 1
+	}
+	decEncOutBatch := make([]float32, decB*encOutElems)
+	decInBatch := make([]int64, decB*maxDecoderLen)
+	decMaskBatch := make([]float32, decB*maxEncoderLen)
+
+	active := make([]int, numChunks)
+	for i := range active {
+		active[i] = i
+	}
+	retired := make([]bool, decB)
+	chosen := make([]trCand, maxDecoderLen)
+	var candsBuf [125]trCand
+
+	for len(active) > 0 {
+		n := min(decB, len(active))
+		for s := 0; s < n; s++ {
+			c := active[s]
+			copy(decEncOutBatch[s*encOutElems:(s+1)*encOutElems], allEncOut[c*encOutElems:(c+1)*encOutElems])
+			copy(decInBatch[s*maxDecoderLen:(s+1)*maxDecoderLen], chunks[c].decIn[:])
+			copy(decMaskBatch[s*maxEncoderLen:(s+1)*maxEncoderLen], allKeyMask[c*maxEncoderLen:(c+1)*maxEncoderLen])
+		}
+		for s := n; s < decB; s++ {
+			copy(decEncOutBatch[s*encOutElems:(s+1)*encOutElems], decEncOutBatch[:encOutElems])
+			copy(decInBatch[s*maxDecoderLen:(s+1)*maxDecoderLen], decInBatch[:maxDecoderLen])
+			copy(decMaskBatch[s*maxEncoderLen:(s+1)*maxEncoderLen], decMaskBatch[:maxEncoderLen])
+		}
+
+		var tDec time.Time
+		if p.stageProf != nil {
+			tDec = time.Now()
+		}
+		var decTopK map[string]engine.TopK5Result
+		var err error
+		if p.prof != nil {
+			decTopK, err = p.dec.RunTopK5ViewProfiled(p.prof, "TransformerDecoder", map[string]any{
+				"encoder_output": decEncOutBatch,
+				"decoder_input":  decInBatch,
+				"key_mask":       decMaskBatch,
+			})
+		} else {
+			decTopK, err = p.dec.RunTopK5View(map[string]any{
+				"encoder_output": decEncOutBatch,
+				"decoder_input":  decInBatch,
+				"key_mask":       decMaskBatch,
+			})
+		}
+		if p.stageProf != nil {
+			p.stageProf.Transformer.DecoderCalls++
+			p.stageProf.Transformer.DecoderMS += float64(time.Since(tDec).Nanoseconds()) / 1e6
+		}
+		if err != nil {
+			return nil, err
+		}
+
+		var tSM time.Time
+		if p.prof != nil || p.stageProf != nil {
+			tSM = time.Now()
+		}
+		tk1 := decTopK["modulo_1091"]
+		tk2 := decTopK["modulo_1093"]
+		tk3 := decTopK["modulo_1097"]
+
+		for s := 0; s < n; s++ {
+			c := active[s]
+			ret, early := updateChunkFromTopK(&chunks[c], tk1, tk2, tk3, s, chosen, &candsBuf)
+			retired[s] = ret
+			if early && p.stageProf != nil {
+				p.stageProf.Transformer.EarlyStopChunks++
+			}
+		}
+
+		if p.prof != nil || p.stageProf != nil {
+			dt := time.Since(tSM)
+			if p.prof != nil {
+				p.prof.RecordCPU("CPU", "TransformerSoftmaxTopK", float64(dt.Nanoseconds())/1000.0)
+			}
+			if p.stageProf != nil {
+				p.stageProf.Transformer.SoftmaxTopKMS += float64(dt.Nanoseconds()) / 1e6
+			}
+		}
+
+		keep := 0
+		for s := 0; s < n; s++ {
+			if !retired[s] {
+				active[keep] = active[s]
+				keep++
+			}
+		}
+		rem := len(active) - n
+		copy(active[keep:], active[n:])
+		active = active[:keep+rem]
+	}
+
+	var tRecon time.Time
+	if p.prof != nil || p.stageProf != nil {
+		tRecon = time.Now()
+	}
+	res := reconstructResult(chunks, detBoxes, featIdx)
 	if p.prof != nil || p.stageProf != nil {
 		dt := time.Since(tRecon)
 		if p.prof != nil {

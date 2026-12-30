@@ -87,7 +87,7 @@ func printUsage() {
   --output-dir PATH        出力ディレクトリ（path.config の設定より優先）
   --override               既存の出力ファイルを上書きする（path.config より優先）
   -v, --verbose            詳細ログを stderr に表示する
-  -j N, --workers N        並列ワーカー数（既定: 1、重み共有ワーカーで CPU 前後処理と GPU 推論を重ねて並列実行）
+  -j N, --workers N        実行モード／CPU ワーカー数（既定: 0=自動ストリーミング並列、1=逐次・省メモリ、N>=2=CPU ワーカー上限）
   --restart-after N        互換オプション（無視）
   --doctor                 Vulkan デバイスおよび必須モデルの存在を確認する
 
@@ -118,7 +118,7 @@ func printUsage() {
 
 // parseArgs parses flags and positional arguments in any order (like Python argparse).
 func parseArgs(args []string) (cliOpts, bool, error) {
-	opts := cliOpts{workers: 1}
+	opts := cliOpts{workers: 0}
 	endOfFlags := false
 
 	needVal := func(i int, name string) (string, int, error) {
@@ -194,7 +194,7 @@ func parseArgs(args []string) (cliOpts, bool, error) {
 				return opts, false, err
 			}
 			n, err := strconv.Atoi(v)
-			if err != nil {
+			if err != nil || n < 0 {
 				return opts, false, fmt.Errorf("不正な workers 値: %s", v)
 			}
 			opts.workers = n
@@ -632,9 +632,6 @@ func run(args []string) int {
 	}
 	jsonInputMode := jsonCount == len(opts.images)
 
-	if opts.workers < 1 {
-		opts.workers = 1
-	}
 	if opts.verbose && opts.restartAfter != 0 {
 		fmt.Fprintf(os.Stderr, "[config] --restart-after=%d は無視されます\n", opts.restartAfter)
 	}
@@ -772,46 +769,21 @@ func run(args []string) int {
 		batchResults = make([]*ocr.Result, total)
 	}
 
-	processOne := func(p *ocr.Pipeline, i int, imgPath string, mu *sync.Mutex) bool {
-		if !batchPost {
-			outJSON, err := config.ResolveOutputPathWithSuffix(imgPath, outputDir, opts.folioSuffix, override)
-			if err != nil {
-				if mu != nil {
-					mu.Lock()
-					defer mu.Unlock()
-				}
-				fmt.Fprintf(os.Stderr, "[%d/%d] ERROR: 出力先作成に失敗 (%s): %v\n", i+1, total, imgPath, err)
-				return false
-			}
-
-			res, tm, err := p.ProcessImage(imgPath, params, rubyCfg, opts.verbose)
-			if err != nil {
-				if mu != nil {
-					mu.Lock()
-					defer mu.Unlock()
-				}
-				fmt.Fprintf(os.Stderr, "[%d/%d] ERROR: %s: %v\n", i+1, total, imgPath, err)
-				return false
-			}
-
-			if err := ocr.WriteJSON(outJSON, res); err != nil {
-				if mu != nil {
-					mu.Lock()
-					defer mu.Unlock()
-				}
-				fmt.Fprintf(os.Stderr, "[%d/%d] ERROR: JSON 書き込み失敗 (%s): %v\n", i+1, total, outJSON, err)
-				return false
-			}
-			var txtErr error
-			outTXT := ""
-			if rubyCfg.OutputText {
-				outTXT = strings.TrimSuffix(outJSON, ".json") + ".txt"
-				txtErr = os.WriteFile(outTXT, []byte(res.Text), 0o644)
-			}
-			if mu != nil {
-				mu.Lock()
-			}
-			fmt.Fprintf(os.Stderr, "[%d/%d] 完了: %s\n", i+1, total, imgPath)
+	var outMu, cntMu sync.Mutex
+	handleDone := func(i int, imgPath string, res *ocr.Result, tm ocr.Timing, err error) {
+		if err != nil {
+			outMu.Lock()
+			fmt.Fprintf(os.Stderr, "[%d/%d] ERROR: %s: %v\n", i+1, total, imgPath, err)
+			outMu.Unlock()
+			cntMu.Lock()
+			errCount++
+			cntMu.Unlock()
+			return
+		}
+		if batchPost {
+			batchResults[i] = res
+			outMu.Lock()
+			fmt.Fprintf(os.Stderr, "[%d/%d] OCR完了: %s\n", i+1, total, imgPath)
 			if opts.verbose {
 				fmt.Fprintf(os.Stderr, "  timing: total=%.1fms (load=%.1f det=%.1f line=%.1f tr=%.1f) boxes=%d->%d\n",
 					float64(tm.Total.Microseconds())/1000,
@@ -828,37 +800,40 @@ func run(args []string) int {
 					fmt.Fprintf(os.Stderr, "  deskew=%+.2fdeg(skip, conf=%.2f)\n", tm.DeskewAngle, tm.DeskewConf)
 				}
 			}
-			if rubyCfg.OutputText {
-				if txtErr != nil {
-					fmt.Fprintf(os.Stderr, "WARNING: TXT 書き込み失敗 (%s): %v\n", outTXT, txtErr)
-				} else {
-					fmt.Fprintf(os.Stderr, "  → %s\n", outTXT)
-				}
-			}
-			fmt.Fprintf(os.Stderr, "  → %s\n", outJSON)
-			if mu != nil {
-				mu.Unlock()
-			}
-			if params.SleepWait > 0 && i < total-1 {
-				time.Sleep(time.Duration(params.SleepWait * float64(time.Second)))
-			}
-			return true
+			outMu.Unlock()
+			cntMu.Lock()
+			okCount++
+			cntMu.Unlock()
+			return
 		}
 
-		res, tm, err := p.ProcessImage(imgPath, params, rubyCfg, opts.verbose)
-		if err != nil {
-			if mu != nil {
-				mu.Lock()
-				defer mu.Unlock()
-			}
-			fmt.Fprintf(os.Stderr, "[%d/%d] ERROR: %s: %v\n", i+1, total, imgPath, err)
-			return false
+		outJSON, pathErr := config.ResolveOutputPathWithSuffix(imgPath, outputDir, opts.folioSuffix, override)
+		if pathErr != nil {
+			outMu.Lock()
+			fmt.Fprintf(os.Stderr, "[%d/%d] ERROR: 出力先作成に失敗 (%s): %v\n", i+1, total, imgPath, pathErr)
+			outMu.Unlock()
+			cntMu.Lock()
+			errCount++
+			cntMu.Unlock()
+			return
 		}
-		batchResults[i] = res
-		if mu != nil {
-			mu.Lock()
+		if wErr := ocr.WriteJSON(outJSON, res); wErr != nil {
+			outMu.Lock()
+			fmt.Fprintf(os.Stderr, "[%d/%d] ERROR: JSON 書き込み失敗 (%s): %v\n", i+1, total, outJSON, wErr)
+			outMu.Unlock()
+			cntMu.Lock()
+			errCount++
+			cntMu.Unlock()
+			return
 		}
-		fmt.Fprintf(os.Stderr, "[%d/%d] OCR完了: %s\n", i+1, total, imgPath)
+		var txtErr error
+		outTXT := ""
+		if rubyCfg.OutputText {
+			outTXT = strings.TrimSuffix(outJSON, ".json") + ".txt"
+			txtErr = os.WriteFile(outTXT, []byte(res.Text), 0o644)
+		}
+		outMu.Lock()
+		fmt.Fprintf(os.Stderr, "[%d/%d] 完了: %s\n", i+1, total, imgPath)
 		if opts.verbose {
 			fmt.Fprintf(os.Stderr, "  timing: total=%.1fms (load=%.1f det=%.1f line=%.1f tr=%.1f) boxes=%d->%d\n",
 				float64(tm.Total.Microseconds())/1000,
@@ -875,72 +850,41 @@ func run(args []string) int {
 				fmt.Fprintf(os.Stderr, "  deskew=%+.2fdeg(skip, conf=%.2f)\n", tm.DeskewAngle, tm.DeskewConf)
 			}
 		}
-		if mu != nil {
-			mu.Unlock()
+		if rubyCfg.OutputText {
+			if txtErr != nil {
+				fmt.Fprintf(os.Stderr, "WARNING: TXT 書き込み失敗 (%s): %v\n", outTXT, txtErr)
+			} else {
+				fmt.Fprintf(os.Stderr, "  → %s\n", outTXT)
+			}
 		}
-		if params.SleepWait > 0 && i < total-1 {
-			time.Sleep(time.Duration(params.SleepWait * float64(time.Second)))
-		}
-		return true
+		fmt.Fprintf(os.Stderr, "  → %s\n", outJSON)
+		outMu.Unlock()
+		cntMu.Lock()
+		okCount++
+		cntMu.Unlock()
 	}
 
-	if opts.workers > 1 && total > 1 {
-		nw := min(opts.workers, total)
-		workers := make([]*ocr.Pipeline, nw)
-		workers[0] = pipe
-		nq := pipe.QueueCount()
-		for w := 1; w < nw; w++ {
-			// Distribute workers across hardware compute queues while sharing read-only model weights.
-			qIdx := uint32(0)
-			if nq > 1 {
-				qIdx = uint32(w % nq)
-			}
-			cl, err := pipe.Clone(qIdx)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "ERROR: ワーカー %d 初期化失敗: %v\n", w, err)
-				for k := 1; k < w; k++ {
-					workers[k].Close()
-				}
-				return 1
-			}
-			workers[w] = cl
-			defer cl.Close()
-		}
-		if opts.verbose {
-			fmt.Fprintf(os.Stderr, "[engine] 並列実行: workers=%d (shared-weight queues=%d)\n", nw, min(nw, nq))
-		}
-		jobs := make(chan int, total)
-		for i := 0; i < total; i++ {
-			jobs <- i
-		}
-		close(jobs)
-		var outMu, cntMu sync.Mutex
-		var wg sync.WaitGroup
-		for w := 0; w < nw; w++ {
-			wg.Add(1)
-			go func(wp *ocr.Pipeline) {
-				defer wg.Done()
-				for idx := range jobs {
-					ok := processOne(wp, idx, validInputs[idx], &outMu)
-					cntMu.Lock()
-					if ok {
-						okCount++
-					} else {
-						errCount++
-					}
-					cntMu.Unlock()
-				}
-			}(workers[w])
-		}
-		wg.Wait()
-	} else {
+	if params.SleepWait > 0 || opts.workers == 1 || total == 1 {
 		for i, imgPath := range validInputs {
-			if processOne(pipe, i, imgPath, nil) {
-				okCount++
-			} else {
-				errCount++
+			res, tm, err := pipe.ProcessImage(imgPath, params, rubyCfg, opts.verbose)
+			handleDone(i, imgPath, res, tm, err)
+			if params.SleepWait > 0 && i < total-1 {
+				time.Sleep(time.Duration(params.SleepWait * float64(time.Second)))
 			}
 		}
+	} else {
+		if opts.verbose {
+			mode := "auto"
+			if opts.workers > 1 {
+				mode = fmt.Sprintf("workers=%d", opts.workers)
+			}
+			fmt.Fprintf(os.Stderr, "[engine] ストリーミング並列実行: %s (hardware queues=%d)\n", mode, pipe.QueueCount())
+		}
+		pipe.ProcessBatch(validInputs, params, rubyCfg, ocr.BatchOptions{
+			Workers:    opts.workers,
+			Verbose:    opts.verbose,
+			OnPageDone: handleDone,
+		})
 	}
 
 	if batchPost {

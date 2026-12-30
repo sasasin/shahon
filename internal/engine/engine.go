@@ -729,6 +729,11 @@ func LoadSession(ctx *vk.Context, pipes *Pipelines, modelPath string) (*Session,
 
 // LoadSessionWithBatch is like LoadSession but rewrites leading batch-1 dimensions to batch (>1).
 func LoadSessionWithBatch(ctx *vk.Context, pipes *Pipelines, modelPath string, batch int64) (*Session, error) {
+	return LoadSessionWithBatchOnQueue(ctx, pipes, modelPath, batch, 0)
+}
+
+// LoadSessionWithBatchOnQueue is like LoadSessionWithBatch and binds execution resources to queueIdx.
+func LoadSessionWithBatchOnQueue(ctx *vk.Context, pipes *Pipelines, modelPath string, batch int64, queueIdx uint32) (*Session, error) {
 	m, err := onnx.LoadFile(modelPath)
 	if err != nil {
 		return nil, fmt.Errorf("load %s: %w", modelPath, err)
@@ -1321,11 +1326,19 @@ func LoadSessionWithBatch(ctx *vk.Context, pipes *Pipelines, modelPath string, b
 		entries:    entries,
 		aliases:    aliases,
 	}
-	if err := s.initExecutionResources(0); err != nil {
+	if err := s.initExecutionResources(queueIdx); err != nil {
 		s.Close()
 		return nil, err
 	}
 	return s, nil
+}
+
+// QueueIdx returns the Vulkan hardware queue index bound to this session.
+func (s *Session) QueueIdx() uint32 {
+	if s == nil {
+		return 0
+	}
+	return s.queueIdx
 }
 
 func (s *Session) initExecutionResources(queueIdx uint32) error {

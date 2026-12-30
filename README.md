@@ -119,7 +119,7 @@ ftcn-ocr --strip-folio-mode folio --folio-json mark --folio-suffix .clean ./out/
 | `--page-sep STR` | `--merge-text` のページ区切り（既定: `\n\n`、`\n`/`\t`/`\f` に対応） |
 | `--dry-run` | ファイルを書き出さず、除去レポートのみ表示 |
 | `-v`, `--verbose` | 各段の処理時間などの詳細ログを stderr に表示 |
-| `-j N`, `--workers N` | 並列ワーカー数（既定: `1`） |
+| `-j N`, `--workers N` | 実行モード／CPU ワーカー数（既定: `0` 自動ストリーミング並列、`1` 逐次・省メモリ、`N>=2` CPU ワーカー上限） |
 | `--restart-after N` | 互換オプション（無視） |
 | `--doctor` | Vulkan デバイスと必須モデルの存在を確認 |
 
