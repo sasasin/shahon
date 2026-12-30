@@ -309,8 +309,10 @@ func BuildIm2Col3x3F16() []uint32 {
 }
 
 // buildCoopGEMMF16xF16 generates an FP16 CoopMat GEMM kernel.
-// tileMode: 0 = 64x64 (localX=128), 1 = 128x128 (localX=256), 2 = 128x64 (localX=256).
-func buildCoopGEMMF16xF16(tileMode int, splitK bool, outF16 bool) []uint32 {
+// tileMode: 0 = 64x64 (localX=128), 1 = 128x128 (localX=256), 2 = 128x64 (localX=256), 3 = 64x128 (localX=256).
+// When outF16 is true, writes packed FP16 [B, M, NPad]. When outEpi is also true, applies bias, activation,
+// and optional FP16 residual add (requires N % 2 == 0).
+func buildCoopGEMMF16xF16(tileMode int, splitK bool, outF16 bool, outEpi bool) []uint32 {
 	var localX, tileMSize, tileNSize, subCount, hmCount, hnCount, smBStride, bLoads uint32
 	switch tileMode {
 	case 1: // 128x128
@@ -645,6 +647,7 @@ func buildCoopGEMMF16xF16(tileMode int, splitK bool, outF16 bool) []uint32 {
 				// Coalesced FP16 pair stores into [B, M, NPad] FP16 (u32 packed).
 				nPadHalf := kb.Shr(NPad, kb.C1)
 				baseCU32 := kb.Shr(baseC, kb.C1)
+				resU32Buf := kb.U64ToBuf(kb.PtrBufU32, resAddr)
 				kb.ForU32DontUnroll(kb.C0, kb.M.ConstantU32(kb.TU32, 4), kb.C1, func(e uint32) {
 					pairIdx := kb.IAdd(kb.Shl(e, kb.C5), lane) // 0..127 pairs in 16x16 tile
 					lr := kb.Shr(pairIdx, kb.C3)               // 0..15
@@ -652,12 +655,42 @@ func buildCoopGEMMF16xF16(tileMode int, splitK bool, outF16 bool) []uint32 {
 					lc0 := kb.Shl(lcPair, kb.C1)               // 0,2,4,...,14
 					mGlob := kb.IAdd(tileM, kb.IAdd(subMInWG, kb.IAdd(kb.M.ConstantU32(kb.TU32, hm*16), lr)))
 					nGlob := kb.IAdd(tileN, kb.IAdd(subNInWG, kb.IAdd(kb.M.ConstantU32(kb.TU32, hn*16), lc0)))
-					kb.If(kb.LogAnd(kb.ULt(mGlob, M), kb.ULt(nGlob, NPad)), func() {
+					nLimit := NPad
+					if outEpi {
+						nLimit = N
+					}
+					kb.If(kb.LogAnd(kb.ULt(mGlob, M), kb.ULt(nGlob, nLimit)), func() {
 						smOff0 := kb.IAdd(subCBase, kb.IAdd(kb.Shl(lr, kb.C4), lc0))
 						v0 := kb.U32BitsToF32(kb.LoadSharedU32(smemA, ptrSA, smOff0))
 						v1 := kb.U32BitsToF32(kb.LoadSharedU32(smemA, ptrSA, kb.IAdd(smOff0, kb.C1)))
-						packed := kb.PackHalf2x16(v0, v1)
 						dstIdx := kb.IAdd(baseCU32, kb.IAdd(kb.IMul(mGlob, nPadHalf), kb.Shr(nGlob, kb.C1)))
+						if outEpi {
+							a0 := kb.DeclareLocal(kb.TF32)
+							a1 := kb.DeclareLocal(kb.TF32)
+							kb.StoreLocal(a0, v0)
+							kb.StoreLocal(a1, v1)
+							kb.If(kb.IEq(biasMode, kb.C1), func() {
+								bv := kb.LoadF32(biasBuf, mGlob)
+								kb.StoreLocal(a0, kb.FAdd(kb.LoadLocal(kb.TF32, a0), bv))
+								kb.StoreLocal(a1, kb.FAdd(kb.LoadLocal(kb.TF32, a1), bv))
+							})
+							kb.If(kb.IEq(biasMode, kb.C2), func() {
+								kb.StoreLocal(a0, kb.FAdd(kb.LoadLocal(kb.TF32, a0), kb.LoadF32(biasBuf, nGlob)))
+								kb.StoreLocal(a1, kb.FAdd(kb.LoadLocal(kb.TF32, a1), kb.LoadF32(biasBuf, kb.IAdd(nGlob, kb.C1))))
+							})
+							o0 := kb.DeclareLocal(kb.TF32)
+							o1 := kb.DeclareLocal(kb.TF32)
+							kb.StoreLocal(o0, kb.applyActivation(kb.LoadLocal(kb.TF32, a0), actMode))
+							kb.StoreLocal(o1, kb.applyActivation(kb.LoadLocal(kb.TF32, a1), actMode))
+							kb.If(hasRes, func() {
+								r0, r1 := kb.unpackHalf2(kb.LoadU32(resU32Buf, dstIdx))
+								kb.StoreLocal(o0, kb.FAdd(kb.LoadLocal(kb.TF32, o0), r0))
+								kb.StoreLocal(o1, kb.FAdd(kb.LoadLocal(kb.TF32, o1), r1))
+							})
+							v0 = kb.LoadLocal(kb.TF32, o0)
+							v1 = kb.LoadLocal(kb.TF32, o1)
+						}
+						packed := kb.PackHalf2x16(v0, v1)
 						kb.StoreU32(cU32Buf, dstIdx, packed)
 					})
 				})
@@ -702,43 +735,63 @@ func buildCoopGEMMF16xF16(tileMode int, splitK bool, outF16 bool) []uint32 {
 
 // BuildCoopGEMMF16xF16_64x64 generates a 64x64x32 Wave32 FP16 CoopMat GEMM with 128-bit loads.
 func BuildCoopGEMMF16xF16_64x64() []uint32 {
-	return buildCoopGEMMF16xF16(0, false, false)
+	return buildCoopGEMMF16xF16(0, false, false, false)
 }
 
 // BuildCoopGEMMF16xF16_128x128 generates a 128x128x32 Wave32 FP16 CoopMat GEMM with 128-bit loads.
 func BuildCoopGEMMF16xF16_128x128() []uint32 {
-	return buildCoopGEMMF16xF16(1, false, false)
+	return buildCoopGEMMF16xF16(1, false, false, false)
 }
 
 // BuildCoopGEMMF16xF16_128x64 generates a 128x64x32 Wave32 FP16 CoopMat GEMM with 128-bit loads.
 func BuildCoopGEMMF16xF16_128x64() []uint32 {
-	return buildCoopGEMMF16xF16(2, false, false)
+	return buildCoopGEMMF16xF16(2, false, false, false)
 }
 
 // BuildCoopGEMMF16xF16_64x128 generates a 64x128x32 Wave32 FP16 CoopMat GEMM.
 func BuildCoopGEMMF16xF16_64x128() []uint32 {
-	return buildCoopGEMMF16xF16(3, false, false)
+	return buildCoopGEMMF16xF16(3, false, false, false)
 }
 
 // BuildCoopGEMMF16xF16_64x64_OutF16 outputs packed FP16 [B, M, NPad] without bias/act.
 func BuildCoopGEMMF16xF16_64x64_OutF16() []uint32 {
-	return buildCoopGEMMF16xF16(0, false, true)
+	return buildCoopGEMMF16xF16(0, false, true, false)
 }
 
 // BuildCoopGEMMF16xF16_64x128_OutF16 outputs packed FP16 [B, M, NPad] without bias/act.
 func BuildCoopGEMMF16xF16_64x128_OutF16() []uint32 {
-	return buildCoopGEMMF16xF16(3, false, true)
+	return buildCoopGEMMF16xF16(3, false, true, false)
 }
 
 // BuildCoopGEMMF16xF16_128x128_OutF16 outputs packed FP16 [B, M, NPad] without bias/act.
 func BuildCoopGEMMF16xF16_128x128_OutF16() []uint32 {
-	return buildCoopGEMMF16xF16(1, false, true)
+	return buildCoopGEMMF16xF16(1, false, true, false)
+}
+
+// BuildCoopGEMMF16xF16_64x64_OutF16Epi outputs packed FP16 [B, M, NPad] with bias/act/FP16 residual.
+func BuildCoopGEMMF16xF16_64x64_OutF16Epi() []uint32 {
+	return buildCoopGEMMF16xF16(0, false, true, true)
+}
+
+// BuildCoopGEMMF16xF16_128x128_OutF16Epi outputs packed FP16 [B, M, NPad] with bias/act/FP16 residual.
+func BuildCoopGEMMF16xF16_128x128_OutF16Epi() []uint32 {
+	return buildCoopGEMMF16xF16(1, false, true, true)
+}
+
+// BuildCoopGEMMF16xF16_128x64_OutF16Epi outputs packed FP16 [B, M, NPad] with bias/act/FP16 residual.
+func BuildCoopGEMMF16xF16_128x64_OutF16Epi() []uint32 {
+	return buildCoopGEMMF16xF16(2, false, true, true)
+}
+
+// BuildCoopGEMMF16xF16_64x128_OutF16Epi outputs packed FP16 [B, M, NPad] with bias/act/FP16 residual.
+func BuildCoopGEMMF16xF16_64x128_OutF16Epi() []uint32 {
+	return buildCoopGEMMF16xF16(3, false, true, true)
 }
 
 // BuildCoopGEMMF16xF16SplitK_64x64 generates a 64x64x32 Split-K Wave32 FP16 CoopMat GEMM.
 // Writes raw FP32 partial outputs [SplitK, M, N] without bias or activation.
 func BuildCoopGEMMF16xF16SplitK_64x64() []uint32 {
-	return buildCoopGEMMF16xF16(0, true, false)
+	return buildCoopGEMMF16xF16(0, true, false, false)
 }
 
 // BuildRowGEMVF16 generates a coalesced M == 1 row-vector-matrix product over FP16 A/B -> FP32 C.

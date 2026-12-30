@@ -100,7 +100,31 @@ func TestAllKernelsPassSpirvVal(t *testing.T) {
 
 		// Winograd F(2x2, 3x3) kernels
 		{"winograd_in_f2x2", BuildWinogradInF2x2},
+		{"winograd_in_f2x2_in16", BuildWinogradInF2x2InF16},
 		{"winograd_out_f2x2", BuildWinogradOutF2x2},
+		{"winograd_out_f2x2_out16", BuildWinogradOutF2x2OutF16},
+
+		// Native FP16 intermediate arena kernels
+		{"coop_gemm_f16_64_f16_epi", BuildCoopGEMMF16xF16_64x64_OutF16Epi},
+		{"coop_gemm_f16_128_f16_epi", BuildCoopGEMMF16xF16_128x128_OutF16Epi},
+		{"coop_gemm_f16_128x64_f16_epi", BuildCoopGEMMF16xF16_128x64_OutF16Epi},
+		{"coop_gemm_f16_64x128_f16_epi", BuildCoopGEMMF16xF16_64x128_OutF16Epi},
+		{"conv3x3_f16_64_out16", BuildImplicitConv3x3F16_64_OutF16},
+		{"conv3x3_f16_64_f16", BuildImplicitConv3x3F16_64_F16},
+		{"conv3x3_f16_128_f16", BuildImplicitConv3x3F16_128_F16},
+		{"conv3x3_f16_64x128_f16", BuildImplicitConv3x3F16_64x128_F16},
+		{"conv3x3_f16_96x128_f16", BuildImplicitConv3x3F16_96x128_F16},
+		{"conv3x3_f16_sk_64_in16", BuildImplicitConv3x3F16SplitK_64_InF16},
+		{"conv3x3_f16_sk_128_in16", BuildImplicitConv3x3F16SplitK_128_InF16},
+		{"conv3x3_f16_sk_64x128_in16", BuildImplicitConv3x3F16SplitK_64x128_InF16},
+		{"reduce_splitk_v4_f16", BuildReduceSplitKVec4F16},
+		{"dw_conv3x3_t24_f16", BuildDepthwiseConv3x3Tile24F16},
+		{"conv3x3_smallm_t16_in16", BuildDirectConv3x3SmallMTile16InF16},
+		{"channel_mul_v4_f16", BuildChannelMulVec4F16},
+		{"channel_affine_v4_f16", BuildChannelAffineVec4F16},
+		{"channel_affine_v4_out16", BuildChannelAffineVec4OutF16},
+		{"reduce_mean_hw_v4_in16", BuildReduceMeanHWVec4InF16},
+		{"resize_bilinear_f16", BuildResizeBilinearAlignCornersF16},
 	}
 
 	tmpDir := t.TempDir()

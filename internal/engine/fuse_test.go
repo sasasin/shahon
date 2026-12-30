@@ -270,7 +270,7 @@ func TestPlanConcatZeroCopy(t *testing.T) {
 		"cat_mis":  {name: "cat_mis", size: 256, firstUse: 9, lastUse: 9},
 	}
 	aliases := map[string]aliasInfo{}
-	planConcatZeroCopy(g, si, wtLocs, entries, aliases)
+	planConcatZeroCopy(g, si, wtLocs, nil, entries, aliases)
 
 	if al, ok := aliases["a"]; !ok || al.root != "cat_ok" || al.relOff != 0 {
 		t.Fatalf("expected 'a' aliased to cat_ok+0, got %+v ok=%v", al, ok)

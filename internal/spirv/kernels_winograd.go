@@ -58,7 +58,7 @@ func (kb *KernelBuilder) winogradBtdB(d [4][4]uint32) [16]uint32 {
 // BuildWinogradInF2x2 transforms [Cin, H, W] FP32 chunk -> [16, CinPad, NumTilesPad] FP16.
 // Each thread computes 2 consecutive tiles in flattened chunk order (coalesced u32 stores).
 // Dispatch: gx = (CinPad*(NumTilesPad/2) + 255) / 256, gy = 1, gz = 1, local_size_x = 256.
-func BuildWinogradInF2x2() []uint32 {
+func buildWinogradInF2x2(inF16 bool) []uint32 {
 	types := []uint32{
 		PCTypeU64, PCTypeU64,
 		PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32,
@@ -68,7 +68,9 @@ func BuildWinogradInF2x2() []uint32 {
 	kb := NewKernelBuilder(256, types, offsets, false)
 	kb.BeginMain(256)
 
-	xBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(0, kb.TU64))
+	xAddr := kb.LoadPC(0, kb.TU64)
+	xBuf := kb.U64ToBuf(kb.PtrBufF32, xAddr)
+	xBufU16 := kb.U64ToBuf(kb.PtrBufU16, xAddr)
 	vBuf := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(1, kb.TU64))
 	cin := kb.LoadPC(2, kb.TU32)
 	cinPad := kb.LoadPC(3, kb.TU32)
@@ -132,7 +134,12 @@ func BuildWinogradInF2x2() []uint32 {
 				for r := 0; r < 4; r++ {
 					for c := 0; c < 4; c++ {
 						ok := kb.LogAnd(yValid[r], xValid[c])
-						val := kb.LoadF32(xBuf, kb.IAdd(yBase[r], xSafe[c]))
+						var val uint32
+						if inF16 {
+							val = kb.UnpackFP16Low(kb.LoadU16AsU32(xBufU16, kb.IAdd(yBase[r], xSafe[c])))
+						} else {
+							val = kb.LoadF32(xBuf, kb.IAdd(yBase[r], xSafe[c]))
+						}
 						d[r][c] = kb.Select(kb.TF32, ok, val, kb.CF0)
 					}
 				}
@@ -174,10 +181,20 @@ func BuildWinogradInF2x2() []uint32 {
 	return kb.EndMain()
 }
 
-// BuildWinogradOutF2x2 transforms [16, Cout, NumTilesPad] FP16 (u32 packed pairs) ->
-// chunk of [Cout, H, W] FP32 with fused bias and activation (2 tiles per thread).
+// BuildWinogradInF2x2 transforms [Cin, H, W] FP32 chunk -> [16, CinPad, NumTilesPad] FP16.
+func BuildWinogradInF2x2() []uint32 {
+	return buildWinogradInF2x2(false)
+}
+
+// BuildWinogradInF2x2InF16 transforms [Cin, H, W] FP16 chunk -> [16, CinPad, NumTilesPad] FP16.
+func BuildWinogradInF2x2InF16() []uint32 {
+	return buildWinogradInF2x2(true)
+}
+
+// buildWinogradOutF2x2 transforms [16, Cout, NumTilesPad] FP16 (u32 packed pairs) ->
+// chunk of [Cout, H, W] FP32 or packed FP16 with fused bias, activation, and optional residual add.
 // Dispatch: gx = (Cout*(NumTilesPad/2) + 255) / 256, gy = 1, gz = 1, local_size_x = 256.
-func BuildWinogradOutF2x2() []uint32 {
+func buildWinogradOutF2x2(outF16 bool) []uint32 {
 	types := []uint32{
 		PCTypeU64, PCTypeU64, PCTypeU64,
 		PCTypeU32, PCTypeU32, PCTypeU32,
@@ -191,7 +208,9 @@ func BuildWinogradOutF2x2() []uint32 {
 
 	mBuf := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(0, kb.TU64))
 	biasBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(1, kb.TU64))
-	yBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(2, kb.TU64))
+	yAddr := kb.LoadPC(2, kb.TU64)
+	yBuf := kb.U64ToBuf(kb.PtrBufF32, yAddr)
+	yBufU32 := kb.U64ToBuf(kb.PtrBufU32, yAddr)
 	cout := kb.LoadPC(3, kb.TU32)
 	h := kb.LoadPC(4, kb.TU32)
 	w := kb.LoadPC(5, kb.TU32)
@@ -204,6 +223,7 @@ func BuildWinogradOutF2x2() []uint32 {
 	resAddr := kb.LoadPC(13, kb.TU64)
 	hasRes := kb.u64NonZero(resAddr)
 	resBuf := kb.U64ToBuf(kb.PtrBufF32, resAddr)
+	resBufU32 := kb.U64ToBuf(kb.PtrBufU32, resAddr)
 
 	numTiles := kb.IMul(tilesH, tilesW)
 	ntPadHalf := kb.Shr(numTilesPad, kb.C1)
@@ -250,27 +270,52 @@ func BuildWinogradOutF2x2() []uint32 {
 					yv[r][0] = kb.FAdd(kb.FAdd(t[r][0], t[r][1]), t[r][2])
 					yv[r][1] = kb.FSub(kb.FSub(t[r][1], t[r][2]), t[r][3])
 				}
-				for r := uint32(0); r < 2; r++ {
-					oh := oh0
-					if r == 1 {
-						oh = kb.IAdd(oh0, kb.C1)
-					}
-					inH := kb.ULt(oh, h)
-					rowBase := kb.IAdd(chanBase, kb.IMul(oh, w))
-					for c := uint32(0); c < 2; c++ {
-						ow := ow0
-						if c == 1 {
-							ow = kb.IAdd(ow0, kb.C1)
+				if outF16 {
+					// W is even, so (ow0, ow0+1) is always a single u32 pair in [Cout, H, W/2].
+					wHalf := kb.Shr(w, kb.C1)
+					chanBaseHalf := kb.IMul(oc, kb.IMul(h, wHalf))
+					for r := uint32(0); r < 2; r++ {
+						oh := oh0
+						if r == 1 {
+							oh = kb.IAdd(oh0, kb.C1)
 						}
-						kb.If(kb.LogAnd(inH, kb.ULt(ow, w)), func() {
-							outVal := kb.DeclareLocal(kb.TF32)
-							kb.StoreLocal(outVal, kb.applyActivation(kb.FAdd(yv[r][c], bv), actMode))
-							yIdx := kb.IAdd(rowBase, ow)
+						kb.If(kb.LogAnd(kb.ULt(oh, h), kb.ULt(ow0, w)), func() {
+							o0 := kb.DeclareLocal(kb.TF32)
+							o1 := kb.DeclareLocal(kb.TF32)
+							kb.StoreLocal(o0, kb.applyActivation(kb.FAdd(yv[r][0], bv), actMode))
+							kb.StoreLocal(o1, kb.applyActivation(kb.FAdd(yv[r][1], bv), actMode))
+							yIdx := kb.IAdd(kb.IAdd(chanBaseHalf, kb.IMul(oh, wHalf)), kb.Shr(ow0, kb.C1))
 							kb.If(hasRes, func() {
-								kb.StoreLocal(outVal, kb.FAdd(kb.LoadLocal(kb.TF32, outVal), kb.LoadF32(resBuf, yIdx)))
+								r0, r1 := kb.unpackHalf2(kb.LoadU32(resBufU32, yIdx))
+								kb.StoreLocal(o0, kb.FAdd(kb.LoadLocal(kb.TF32, o0), r0))
+								kb.StoreLocal(o1, kb.FAdd(kb.LoadLocal(kb.TF32, o1), r1))
 							})
-							kb.StoreF32(yBuf, yIdx, kb.LoadLocal(kb.TF32, outVal))
+							kb.StoreU32(yBufU32, yIdx, kb.PackHalf2x16(kb.LoadLocal(kb.TF32, o0), kb.LoadLocal(kb.TF32, o1)))
 						})
+					}
+				} else {
+					for r := uint32(0); r < 2; r++ {
+						oh := oh0
+						if r == 1 {
+							oh = kb.IAdd(oh0, kb.C1)
+						}
+						inH := kb.ULt(oh, h)
+						rowBase := kb.IAdd(chanBase, kb.IMul(oh, w))
+						for c := uint32(0); c < 2; c++ {
+							ow := ow0
+							if c == 1 {
+								ow = kb.IAdd(ow0, kb.C1)
+							}
+							kb.If(kb.LogAnd(inH, kb.ULt(ow, w)), func() {
+								outVal := kb.DeclareLocal(kb.TF32)
+								kb.StoreLocal(outVal, kb.applyActivation(kb.FAdd(yv[r][c], bv), actMode))
+								yIdx := kb.IAdd(rowBase, ow)
+								kb.If(hasRes, func() {
+									kb.StoreLocal(outVal, kb.FAdd(kb.LoadLocal(kb.TF32, outVal), kb.LoadF32(resBuf, yIdx)))
+								})
+								kb.StoreF32(yBuf, yIdx, kb.LoadLocal(kb.TF32, outVal))
+							})
+						}
 					}
 				}
 			})
@@ -279,4 +324,14 @@ func BuildWinogradOutF2x2() []uint32 {
 		emitTile(t1, m1)
 	})
 	return kb.EndMain()
+}
+
+// BuildWinogradOutF2x2 outputs FP32 [Cout, H, W].
+func BuildWinogradOutF2x2() []uint32 {
+	return buildWinogradOutF2x2(false)
+}
+
+// BuildWinogradOutF2x2OutF16 outputs packed FP16 [Cout, H, W] (requires even W and 4B-aligned Y/Res).
+func BuildWinogradOutF2x2OutF16() []uint32 {
+	return buildWinogradOutF2x2(true)
 }
