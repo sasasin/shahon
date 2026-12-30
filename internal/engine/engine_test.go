@@ -636,12 +636,13 @@ func TestDetectorCompactMatchesRunViewGPU(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RunDetectorCompactView: %v", err)
 	}
-	if len(comp.Heatmap) != len(rawHM) {
-		t.Fatalf("heatmap len=%d want=%d", len(comp.Heatmap), len(rawHM))
+	if len(comp.LineSep) != 2*mapPlane {
+		t.Fatalf("linesep len=%d want=%d", len(comp.LineSep), 2*mapPlane)
 	}
-	for i := range rawHM {
-		if math.Float32bits(comp.Heatmap[i]) != math.Float32bits(rawHM[i]) {
-			t.Fatalf("heatmap bit mismatch at %d: got=%g want=%g", i, comp.Heatmap[i], rawHM[i])
+	for i := 0; i < 2*mapPlane; i++ {
+		want := rawHM[4*mapPlane+i]
+		if math.Float32bits(comp.LineSep[i]) != math.Float32bits(want) {
+			t.Fatalf("linesep bit mismatch at %d: got=%g want=%g", i, comp.LineSep[i], want)
 		}
 	}
 	if comp.TotalPeaks == 0 {
@@ -650,7 +651,7 @@ func TestDetectorCompactMatchesRunViewGPU(t *testing.T) {
 	if comp.TotalPeaks > uint32(len(comp.PeakIdx)) {
 		t.Fatalf("unexpected overflow in synthetic test: total=%d stored=%d", comp.TotalPeaks, len(comp.PeakIdx))
 	}
-	// Verify every pixel with sigmoid(logit) > cutOff is present and features match bit-for-bit.
+	// Verify every pixel with sigmoid(logit) > cutOff is present and features + regs match bit-for-bit.
 	slotByIdx := make(map[int]int, len(comp.PeakIdx))
 	for s, j := range comp.PeakIdx {
 		if s > 0 && j <= comp.PeakIdx[s-1] {
@@ -673,8 +674,15 @@ func TestDetectorCompactMatchesRunViewGPU(t *testing.T) {
 					t.Fatalf("feat mismatch j=%d c=%d: got=%g want=%g", j, c, got, want)
 				}
 			}
+			for c := 0; c < 10; c++ {
+				got := comp.PeakHM[s*10+c]
+				want := rawHM[c*mapPlane+j]
+				if math.Float32bits(got) != math.Float32bits(want) {
+					t.Fatalf("hm mismatch j=%d c=%d: got=%g want=%g", j, c, got, want)
+				}
+			}
 			checked++
 		}
 	}
-	t.Logf("[DET_COMPACT] heatmap=BIT_EXACT total_peaks=%d checked_above_cutoff=%d", comp.TotalPeaks, checked)
+	t.Logf("[DET_COMPACT] linesep+peakhm=BIT_EXACT total_peaks=%d checked_above_cutoff=%d", comp.TotalPeaks, checked)
 }

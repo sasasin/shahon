@@ -415,7 +415,7 @@ func BuildUnpackBGRU8ToCHWF32() []uint32 {
 	return kb.EndMain()
 }
 
-// PackDetPeaksPC is the push-constant layout for BuildPackDetectorPeaks (64 bytes).
+// PackDetPeaksPC is the push-constant layout for BuildPackDetectorPeaks (72 bytes).
 type PackDetPeaksPC struct {
 	AddrHeatmap uint64 // [10, MapPlane] float32 (peak channel is ch=1)
 	AddrFeature uint64 // [FeatDim, MapPlane] float32
@@ -423,6 +423,7 @@ type PackDetPeaksPC struct {
 	AddrOutMeta uint64 // [2] uint32: [0]=totalCount, [1]=storedCount
 	AddrOutIdx  uint64 // [MaxPeaks] uint32 ascending pixel indices j
 	AddrOutFeat uint64 // [MaxPeaks, FeatDim] float32 contiguous per peak
+	AddrOutReg  uint64 // [MaxPeaks, 10] float32 all heatmap channels per peak
 	MapPlane    uint32
 	FeatDim     uint32
 	MaxPeaks    uint32 // <= 1024
@@ -431,14 +432,14 @@ type PackDetPeaksPC struct {
 
 // BuildPackDetectorPeaks compacts TextDetector peak pixel indices (with a conservative 1e-4
 // margin below cutOff so CPU performs exact float64 thresholding) in ascending index order
-// and gathers their feature vectors contiguously on the GPU.
+// and gathers their feature vectors and 10 heatmap channels contiguously on the GPU.
 // Dispatch: gx = 1, gy = 1, gz = 1, local_size_x = 256, reqSubgroupSize = 32.
 func BuildPackDetectorPeaks() []uint32 {
 	types := []uint32{
-		PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64,
+		PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64,
 		PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32,
 	}
-	offsets := []uint32{0, 8, 16, 24, 32, 40, 48, 52, 56, 60}
+	offsets := []uint32{0, 8, 16, 24, 32, 40, 48, 56, 60, 64, 68}
 	kb := NewKernelBuilder(256, types, offsets, true)
 	smemSub, ptrSub := kb.DeclareWorkgroupU32(8)
 	smemIdx, ptrIdx := kb.DeclareWorkgroupU32(1024)
@@ -450,10 +451,12 @@ func BuildPackDetectorPeaks() []uint32 {
 	metaBuf := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(3, kb.TU64))
 	outIdxBuf := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(4, kb.TU64))
 	outFeatBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(5, kb.TU64))
-	mapPlane := kb.LoadPC(6, kb.TU32)
-	featDim := kb.LoadPC(7, kb.TU32)
-	maxPeaksRaw := kb.LoadPC(8, kb.TU32)
+	outRegBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(6, kb.TU64))
+	mapPlane := kb.LoadPC(7, kb.TU32)
+	featDim := kb.LoadPC(8, kb.TU32)
+	maxPeaksRaw := kb.LoadPC(9, kb.TU32)
 
+	c10 := kb.M.ConstantU32(kb.TU32, 10)
 	c256 := kb.M.ConstantU32(kb.TU32, 256)
 	c1024 := kb.M.ConstantU32(kb.TU32, 1024)
 	cLo := kb.M.ConstantF32(kb.TF32, -80.0)
@@ -508,7 +511,7 @@ func BuildPackDetectorPeaks() []uint32 {
 		kb.WorkgroupBarrier()
 	})
 
-	// Pass 2: gather feature vectors contiguously into [stored, FeatDim].
+	// Pass 2: gather feature vectors [stored, FeatDim] and heatmap channels [stored, 10].
 	finalTotal := kb.LoadLocal(kb.TU32, totalCount)
 	stored := kb.UMin(finalTotal, maxPeaks)
 	totalFeat := kb.IMul(stored, featDim)
@@ -517,6 +520,13 @@ func BuildPackDetectorPeaks() []uint32 {
 		c := kb.UMod(t, featDim)
 		j := kb.LoadSharedU32(smemIdx, ptrIdx, p)
 		kb.StoreF32(outFeatBuf, t, kb.LoadF32(featBuf, kb.IAdd(kb.IMul(c, mapPlane), j)))
+	})
+	totalReg := kb.IMul(stored, c10)
+	kb.ForU32(lid, totalReg, c256, func(t uint32) {
+		p := kb.UDiv(t, c10)
+		c := kb.UMod(t, c10)
+		j := kb.LoadSharedU32(smemIdx, ptrIdx, p)
+		kb.StoreF32(outRegBuf, t, kb.LoadF32(hmBuf, kb.IAdd(kb.IMul(c, mapPlane), j)))
 	})
 	kb.If(kb.IEq(lid, kb.C0), func() {
 		kb.StoreU32(metaBuf, kb.C0, finalTotal)

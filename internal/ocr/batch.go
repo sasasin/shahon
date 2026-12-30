@@ -631,8 +631,6 @@ func (p *Pipeline) ProcessBatch(imgPaths []string, params config.ParamConfig, ru
 						const featElems = 100 * mapSize * mapSize
 						maps = outs["heatmap"][b*hmElems : (b+1)*hmElems]
 						fullFeat = outs["feature"][b*featElems : (b+1)*featElems]
-					} else {
-						maps = compact.Heatmap
 					}
 					ps.detInferN.Add(inferPer)
 					ps.prof.Detector.Tiles++

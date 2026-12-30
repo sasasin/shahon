@@ -65,6 +65,8 @@ func TestAllKernelsPassSpirvVal(t *testing.T) {
 		{"gemv", BuildGEMV},
 
 		// kernels_conv3x3.go
+		{"conv3x3_f16_32x128", BuildImplicitConv3x3F16_32x128},
+		{"conv3x3_f16_32x128_f16", BuildImplicitConv3x3F16_32x128_F16},
 		{"conv3x3_f16_64", BuildImplicitConv3x3F16_64},
 		{"conv3x3_f16_128", BuildImplicitConv3x3F16_128},
 		{"conv3x3_f16_sk_64", BuildImplicitConv3x3F16SplitK_64},

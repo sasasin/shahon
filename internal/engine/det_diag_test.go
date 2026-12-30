@@ -125,8 +125,8 @@ func TestDetectorConcurrentDiag(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ref tile %d: %v", i, err)
 		}
-		cp := make([]float32, len(res.Heatmap))
-		copy(cp, res.Heatmap)
+		cp := make([]float32, len(res.LineSep))
+		copy(cp, res.LineSep)
 		refHM[i] = cp
 		t.Logf("ref tile %d: totalPeaks=%d", i, res.TotalPeaks)
 	}
@@ -155,7 +155,7 @@ func TestDetectorConcurrentDiag(t *testing.T) {
 						mu.Unlock()
 						return
 					}
-					d, msg := diffHeatmap(worker, iter, res.Heatmap, refHM[worker], others)
+					d, msg := diffHeatmap(worker, iter, res.LineSep, refHM[worker], others)
 					mu.Lock()
 					if d == 0 {
 						m1OK++
@@ -208,7 +208,7 @@ func TestDetectorConcurrentDiag(t *testing.T) {
 					mu.Unlock()
 					return
 				}
-				d, msg := diffHeatmap(worker, iter, res.Heatmap, refHM[worker], others)
+				d, msg := diffHeatmap(worker, iter, res.LineSep, refHM[worker], others)
 				mu.Lock()
 				if d == 0 {
 					m2OK++

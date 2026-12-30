@@ -1491,10 +1491,12 @@ func TestDetectorCompactKernelsGPU(t *testing.T) {
 			defer ctx.DestroyBuffer(idxB)
 			outFeatB, outFeatS := allocHostF32(t, ctx, make([]float32, tc.maxPeaks*tc.featDim))
 			defer ctx.DestroyBuffer(outFeatB)
+			outRegB, outRegS := allocHostF32(t, ctx, make([]float32, tc.maxPeaks*10))
+			defer ctx.DestroyBuffer(outRegB)
 
 			pc := PackDetPeaksPC{
 				AddrHeatmap: hmB.BDA, AddrFeature: featB.BDA, AddrCutOff: cutB.BDA,
-				AddrOutMeta: metaB.BDA, AddrOutIdx: idxB.BDA, AddrOutFeat: outFeatB.BDA,
+				AddrOutMeta: metaB.BDA, AddrOutIdx: idxB.BDA, AddrOutFeat: outFeatB.BDA, AddrOutReg: outRegB.BDA,
 				MapPlane: uint32(tc.mapPlane), FeatDim: uint32(tc.featDim), MaxPeaks: uint32(tc.maxPeaks),
 			}
 			runKernelTestSubgroup(t, ctx, spvPack, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), 32, 1, 1, 1)
@@ -1513,6 +1515,13 @@ func TestDetectorCompactKernelsGPU(t *testing.T) {
 					got := outFeatS[p*tc.featDim+c]
 					if math.Float32bits(got) != math.Float32bits(want) {
 						t.Fatalf("feat[p=%d,c=%d]: got=%g want=%g", p, c, got, want)
+					}
+				}
+				for c := 0; c < 10; c++ {
+					want := hm[c*tc.mapPlane+j]
+					got := outRegS[p*10+c]
+					if math.Float32bits(got) != math.Float32bits(want) {
+						t.Fatalf("reg[p=%d,c=%d]: got=%g want=%g", p, c, got, want)
 					}
 				}
 			}

@@ -667,6 +667,100 @@ func extractTilePeaks(
 	}
 	var peaks []peak
 
+	// Fast compact mode: line/sep come from compact.LineSep [2*mapPlane],
+	// and peak candidates/regressions come directly from GPU-compacted PeakIdx/PeakHM.
+	if fullFeat == nil {
+		lineSrc := compact.LineSep[:mapPlane]
+		sepSrc := compact.LineSep[mapPlane : 2*mapPlane]
+		yStart, yEnd := 0, mapSize
+		if yi > 0 {
+			yStart = int(math.Ceil(edgeLow))
+		}
+		if yi+tileSize < height {
+			if e := int(math.Floor(edgeHigh)) + 1; e < yEnd {
+				yEnd = e
+			}
+		}
+		if maxY := (height - yi + 3) / 4; maxY < yEnd {
+			yEnd = maxY
+		}
+		xStart, xEnd := 0, mapSize
+		if xi > 0 {
+			xStart = int(math.Ceil(edgeLow))
+		}
+		if xi+tileSize < width {
+			if e := int(math.Floor(edgeHigh)) + 1; e < xEnd {
+				xEnd = e
+			}
+		}
+		if maxX := (width - xi + 3) / 4; maxX < xEnd {
+			xEnd = maxX
+		}
+		xi4 := xi / 4
+		yi4 := yi / 4
+		for y := yStart; y < yEnd; y++ {
+			srcRow := y * mapSize
+			dstRow := (yi4 + y) * imW
+			for x := xStart; x < xEnd; x++ {
+				j := srcRow + x
+				mi := dstRow + xi4 + x
+				if lv := lineSrc[j]; lv > lineLogit[mi] {
+					lineLogit[mi] = lv
+				}
+				if sv := sepSrc[j]; sv > sepLogit[mi] {
+					sepLogit[mi] = sv
+				}
+			}
+		}
+		type cpeak struct {
+			slot int
+			idx  int
+			p    float32
+		}
+		var cpeaks []cpeak
+		for slot, ju := range compact.PeakIdx {
+			j := int(ju)
+			y := j / mapSize
+			x := j - y*mapSize
+			if y < yStart || y >= yEnd || x < xStart || x >= xEnd {
+				continue
+			}
+			pv := compact.PeakHM[slot*10+1]
+			if useLogitFilter && pv <= cutLogit {
+				continue
+			}
+			pk := sigmoid32(pv)
+			if pk > cutOff {
+				cpeaks = append(cpeaks, cpeak{slot: slot, idx: j, p: pk})
+			}
+		}
+		sort.Slice(cpeaks, func(i, j int) bool { return cpeaks[i].p > cpeaks[j].p })
+		for _, pk := range cpeaks {
+			reg := compact.PeakHM[pk.slot*10 : pk.slot*10+10]
+			w := float32(math.Exp(float64(reg[2])-3.0) * 1024.0)
+			h := float32(math.Exp(float64(reg[3])-3.0) * 1024.0)
+			if w*h <= 0 {
+				continue
+			}
+			x := pk.idx % mapSize
+			y := pk.idx / mapSize
+			db := detBox{
+				score: pk.p,
+				cx:    float32(x*4 + xi),
+				cy:    float32(y*4 + yi),
+				w:     w,
+				h:     h,
+				c1:    sigmoid32(reg[6]),
+				c2:    sigmoid32(reg[7]),
+				c4:    sigmoid32(reg[8]),
+				c8:    sigmoid32(reg[9]),
+			}
+			copy(db.feat[:], compact.PeakFeat[pk.slot*100:(pk.slot+1)*100])
+			rawBoxes = append(rawBoxes, db)
+		}
+		return rawBoxes, nil
+	}
+
 	for y := 0; y < mapSize; y++ {
 		if yi+y*4 >= height {
 			continue
@@ -970,8 +1064,6 @@ func (p *Pipeline) runDetector(bgr []byte, width, height int, params config.Para
 				const featElems = 100 * mapSize * mapSize
 				maps = outs["heatmap"][b*hmElems : (b+1)*hmElems]
 				fullFeat = outs["feature"][b*featElems : (b+1)*featElems]
-			} else {
-				maps = compact.Heatmap
 			}
 			rawBoxes, err = extractTilePeaks(
 				maps, fullFeat, compact,

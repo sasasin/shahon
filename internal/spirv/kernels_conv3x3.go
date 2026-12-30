@@ -22,11 +22,26 @@ type ImplicitConv3x3F16PC struct {
 }
 
 // buildImplicitConv3x3F16 builds an implicit 3x3 FP16 CoopMat Conv kernel reading FP32 or FP16 X directly.
-// tileMode: 0 = 64x64 (localX=128), 1 = 128x128 (localX=256), 2 = 64x128 (localX=256), 3 = 96x128 (localX=256).
+// tileMode: 0 = 64x64 (localX=128), 1 = 128x128 (localX=256), 2 = 64x128 (localX=256), 3 = 96x128 (localX=256), 4 = 32x128 (localX=128).
 func buildImplicitConv3x3F16(tileMode int, splitK, inF16, outF16 bool) []uint32 {
 	var localX, tileMSize, tileNSize, subCount, hmCount, hnCount, smBStride, aLoads uint32
 	var pairMask, pairShift uint32
+	bSteps := uint32(8)
+	bRowStep := uint32(4)
 	switch tileMode {
+	case 4: // 32x128: 1x4 subgroups of 32x32, localX=128, zero wasted M-lanes for Cout<=32
+		localX = 128
+		tileMSize = 32
+		tileNSize = 128
+		subCount = 4
+		hmCount = 2
+		hnCount = 2
+		smBStride = 68 // 64 u32 (=128 fp16) + 4 u32 pad
+		aLoads = 1     // 32 rows x 4 uvec4 = 128 threads x 1 load
+		pairMask = 63
+		pairShift = 6
+		bSteps = 16
+		bRowStep = 2
 	case 1: // 128x128
 		localX = 256
 		tileMSize = 128
@@ -110,9 +125,11 @@ func buildImplicitConv3x3F16(tileMode int, splitK, inF16, outF16 bool) []uint32 
 	tMatC := kb.M.TypeCoopMatrix(kb.TF32, kb.CScopeSub, c16, c16, cUseC)
 	cNullC := kb.M.ConstantNull(tMatC)
 
-	smALen := max(tileMSize*20, subCount*256)
-	smemA, ptrSA := kb.DeclareWorkgroupU32(smALen)
-	smemB, ptrSB := kb.DeclareWorkgroupU32(32 * smBStride)
+	smALen := tileMSize * 20
+	smBLen := 32 * smBStride
+	smemA, ptrSA := kb.DeclareWorkgroupU32(max(smALen+smBLen, subCount*256))
+	smemB, ptrSB := smemA, ptrSA
+	smBOff := kb.M.ConstantU32(kb.TU32, smALen)
 
 	kb.BeginMain(localX)
 
@@ -154,6 +171,11 @@ func buildImplicitConv3x3F16(tileMode int, splitK, inF16, outF16 bool) []uint32 
 	subID := kb.Shr(lid, kb.C5)
 	var subM, subN, subMInWG, subNInWG uint32
 	switch tileMode {
+	case 4: // 32x128: 1x4 subgroups of 32x32
+		subM = kb.C0
+		subN = subID
+		subMInWG = kb.C0
+		subNInWG = kb.Shl(subN, kb.C5)
 	case 1: // 128x128: 2x4 subgroups of 64x32
 		subM = kb.Shr(subID, kb.C2)
 		subN = kb.BitAnd(subID, kb.C3)
@@ -257,7 +279,7 @@ func buildImplicitConv3x3F16(tileMode int, splitK, inF16, outF16 bool) []uint32 
 		nColU32 := kb.IAdd(kb.Shr(subNInWG, kb.C1), kb.M.ConstantU32(kb.TU32, hn*8))
 		for ks := uint32(0); ks < 2; ks++ {
 			ptrB[hn][ks] = kb.M.NewID()
-			kb.M.Op(OpAccessChain, ptrSB, ptrB[hn][ks], smemB, kb.IAdd(kb.IMul(kb.M.ConstantU32(kb.TU32, ks*16), cSmBStride), nColU32))
+			kb.M.Op(OpAccessChain, ptrSB, ptrB[hn][ks], smemB, kb.IAdd(smBOff, kb.IAdd(kb.IMul(kb.M.ConstantU32(kb.TU32, ks*16), cSmBStride), nColU32)))
 		}
 	}
 
@@ -290,7 +312,7 @@ func buildImplicitConv3x3F16(tileMode int, splitK, inF16, outF16 bool) []uint32 
 		}
 	}
 
-	smBBase0 := kb.IAdd(kb.IMul(tRow, cSmBStride), tPair)
+	smBBase0 := kb.IAdd(smBOff, kb.IAdd(kb.IMul(tRow, cSmBStride), tPair))
 
 	var icStart, icEnd, sk uint32
 	if splitK {
@@ -305,9 +327,9 @@ func buildImplicitConv3x3F16(tileMode int, splitK, inF16, outF16 bool) []uint32 
 		icEnd = CinPad
 	}
 
-	storeB := func(pB [8]uint32) {
-		for s := uint32(0); s < 8; s++ {
-			kb.StoreSharedU32(smemB, ptrSB, kb.IAdd(smBBase0, kb.M.ConstantU32(kb.TU32, s*4*smBStride)), pB[s])
+	storeB := func(pB []uint32) {
+		for s := uint32(0); s < bSteps; s++ {
+			kb.StoreSharedU32(smemB, ptrSB, kb.IAdd(smBBase0, kb.M.ConstantU32(kb.TU32, s*bRowStep*smBStride)), pB[s])
 		}
 	}
 
@@ -333,10 +355,10 @@ func buildImplicitConv3x3F16(tileMode int, splitK, inF16, outF16 bool) []uint32 
 			safePix1 := kb.Select(kb.TU32, valid1, pix1, kb.C0)
 			kOff := kb.IMul(kIdx, CinPad)
 
-			prefetchBTap := func(icVal uint32) [8]uint32 {
-				var packed [8]uint32
-				for s := uint32(0); s < 8; s++ {
-					rLoc := kb.IAdd(kb.M.ConstantU32(kb.TU32, s*4), tRow)
+			prefetchBTap := func(icVal uint32) []uint32 {
+				packed := make([]uint32, bSteps)
+				for s := uint32(0); s < bSteps; s++ {
+					rLoc := kb.IAdd(kb.M.ConstantU32(kb.TU32, s*bRowStep), tRow)
 					icCur := kb.IAdd(icVal, rLoc)
 					inC := kb.ULt(icCur, Cin)
 					safeIC := kb.UMin(icCur, cinMax)
@@ -499,6 +521,16 @@ func buildImplicitConv3x3F16(tileMode int, splitK, inF16, outF16 bool) []uint32 
 		}
 	}
 	return kb.EndMain()
+}
+
+// BuildImplicitConv3x3F16_32x128 generates a 32x128 implicit 3x3 Wave32 FP16 CoopMat Conv kernel.
+func BuildImplicitConv3x3F16_32x128() []uint32 {
+	return buildImplicitConv3x3F16(4, false, false, false)
+}
+
+// BuildImplicitConv3x3F16_32x128_F16 reads FP16 X and writes FP16 Y.
+func BuildImplicitConv3x3F16_32x128_F16() []uint32 {
+	return buildImplicitConv3x3F16(4, false, true, true)
 }
 
 // BuildImplicitConv3x3F16_64 generates a 64x64 implicit 3x3 Wave32 FP16 CoopMat Conv kernel.
@@ -1095,7 +1127,9 @@ func BuildDirectConv3x3SmallMTile8InF16() []uint32 {
 	kb.BeginMain(64)
 
 	wBuf := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(0, kb.TU64))
-	xBufU16 := kb.U64ToBuf(kb.PtrBufU16, kb.LoadPC(1, kb.TU64))
+	xAddr := kb.LoadPC(1, kb.TU64)
+	xBufU16 := kb.U64ToBuf(kb.PtrBufU16, xAddr)
+	xBufU32 := kb.U64ToBuf(kb.PtrBufU32, xAddr)
 	biasBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(2, kb.TU64))
 	yBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(3, kb.TU64))
 	Cin := kb.LoadPC(5, kb.TU32)
@@ -1109,8 +1143,9 @@ func BuildDirectConv3x3SmallMTile8InF16() []uint32 {
 	c8 := kb.M.ConstantU32(kb.TU32, 8)
 	c9 := kb.M.ConstantU32(kb.TU32, 9)
 	c10 := kb.M.ConstantU32(kb.TU32, 10)
-	c64 := kb.M.ConstantU32(kb.TU32, 64)
-	c100 := kb.M.ConstantU32(kb.TU32, 100)
+	c20 := kb.M.ConstantU32(kb.TU32, 20)
+	c28 := kb.M.ConstantU32(kb.TU32, 28)
+	c36 := kb.M.ConstantU32(kb.TU32, 36)
 	c0s := kb.M.ConstantS32(kb.TS32, 0)
 	c1s := kb.M.ConstantS32(kb.TS32, 1)
 	iHS := kb.S32ToS32(iH)
@@ -1127,8 +1162,52 @@ func BuildDirectConv3x3SmallMTile8InF16() []uint32 {
 	inOut := kb.LogAnd(kb.ULt(oy, iH), kb.ULt(ox, iW))
 
 	iHW := kb.IMul(iH, iW)
+	iWHalf := kb.Shr(iW, kb.C1)
+	iHWU32 := kb.IMul(iH, iWHalf)
 	cinPadHalf := kb.Shr(CinPad, kb.C1)
 	wMBase := kb.IMul(m, kb.IMul(c9, cinPadHalf))
+
+	intIsC1 := kb.UGe(lid, kb.C32)
+	intPair := kb.BitAnd(lid, kb.M.ConstantU32(kb.TU32, 31))
+	intY := kb.Shr(intPair, kb.C2)       // 0..7
+	intXPair := kb.BitAnd(intPair, kb.C3) // 0..3
+	intIH := kb.IAdd(tileY, intY)
+	intIW0 := kb.IAdd(tileX, kb.Shl(intXPair, kb.C1))
+	intInB := kb.LogAnd(kb.ULt(intIH, iH), kb.ULt(intIW0, iW))
+	intPixU32 := kb.IAdd(kb.IMul(intIH, iWHalf), kb.Shr(intIW0, kb.C1))
+	intSIdx := kb.IAdd(kb.IMul(kb.IAdd(intY, kb.C1), c10), kb.IAdd(kb.Shl(intXPair, kb.C1), kb.C1))
+
+	isBorder := kb.ULt(lid, c36)
+	bSy := kb.DeclareLocal(kb.TU32)
+	bSx := kb.DeclareLocal(kb.TU32)
+	kb.If(isBorder, func() {
+		kb.If(kb.ULt(lid, c10), func() {
+			kb.StoreLocal(bSy, kb.C0)
+			kb.StoreLocal(bSx, lid)
+		})
+		kb.If(kb.LogAnd(kb.UGe(lid, c10), kb.ULt(lid, c20)), func() {
+			kb.StoreLocal(bSy, c9)
+			kb.StoreLocal(bSx, kb.ISub(lid, c10))
+		})
+		kb.If(kb.LogAnd(kb.UGe(lid, c20), kb.ULt(lid, c28)), func() {
+			kb.StoreLocal(bSy, kb.IAdd(kb.ISub(lid, c20), kb.C1))
+			kb.StoreLocal(bSx, kb.C0)
+		})
+		kb.If(kb.UGe(lid, c28), func() {
+			kb.StoreLocal(bSy, kb.IAdd(kb.ISub(lid, c28), kb.C1))
+			kb.StoreLocal(bSx, c9)
+		})
+	})
+	bSyV := kb.LoadLocal(kb.TU32, bSy)
+	bSxV := kb.LoadLocal(kb.TU32, bSx)
+	bIHS := kb.SSub(kb.S32ToS32(kb.IAdd(tileY, bSyV)), c1s)
+	bIWS := kb.SSub(kb.S32ToS32(kb.IAdd(tileX, bSxV)), c1s)
+	bInB := kb.LogAnd(
+		kb.LogAnd(kb.SGe(bIHS, c0s), kb.SLt(bIHS, iHS)),
+		kb.LogAnd(kb.SGe(bIWS, c0s), kb.SLt(bIWS, iWS)),
+	)
+	bPix := kb.IAdd(kb.IMul(kb.S32ToU32(bIHS), iW), kb.S32ToU32(bIWS))
+	bSIdx := kb.IAdd(kb.IMul(bSyV, c10), bSxV)
 
 	acc := kb.DeclareLocal(kb.TF32)
 	kb.StoreLocal(acc, kb.CF0)
@@ -1136,39 +1215,43 @@ func BuildDirectConv3x3SmallMTile8InF16() []uint32 {
 		kb.StoreLocal(acc, kb.LoadF32(biasBuf, m))
 	})
 
-	loadHaloPair := func(idx, hasC1, xBase0, xBase1 uint32) {
-		sy := kb.UDiv(idx, c10)
-		sx := kb.UMod(idx, c10)
-		ihS := kb.SSub(kb.S32ToS32(kb.IAdd(tileY, sy)), c1s)
-		iwS := kb.SSub(kb.S32ToS32(kb.IAdd(tileX, sx)), c1s)
-		inB := kb.LogAnd(
-			kb.LogAnd(kb.SGe(ihS, c0s), kb.SLt(ihS, iHS)),
-			kb.LogAnd(kb.SGe(iwS, c0s), kb.SLt(iwS, iWS)),
-		)
-		v0 := kb.DeclareLocal(kb.TF32)
-		v1 := kb.DeclareLocal(kb.TF32)
-		kb.StoreLocal(v0, kb.CF0)
-		kb.StoreLocal(v1, kb.CF0)
-		kb.If(inB, func() {
-			pix := kb.IAdd(kb.IMul(kb.S32ToU32(ihS), iW), kb.S32ToU32(iwS))
-			kb.StoreLocal(v0, kb.UnpackFP16Low(kb.LoadU16AsU32(xBufU16, kb.IAdd(xBase0, pix))))
-			kb.If(hasC1, func() {
-				kb.StoreLocal(v1, kb.UnpackFP16Low(kb.LoadU16AsU32(xBufU16, kb.IAdd(xBase1, pix))))
-			})
-		})
-		kb.StoreSharedF32(smemX0, ptrSX0, idx, kb.LoadLocal(kb.TF32, v0))
-		kb.StoreSharedF32(smemX1, ptrSX1, idx, kb.LoadLocal(kb.TF32, v1))
-	}
-
 	kb.ForU32(kb.C0, Cin, kb.C2, func(ic uint32) {
 		ic1 := kb.IAdd(ic, kb.C1)
 		hasC1 := kb.ULt(ic1, Cin)
 		xBase0 := kb.IMul(ic, iHW)
 		xBase1 := kb.IMul(ic1, iHW)
-		loadHaloPair(lid, hasC1, xBase0, xBase1)
-		idx2 := kb.IAdd(lid, c64)
-		kb.If(kb.ULt(idx2, c100), func() {
-			loadHaloPair(idx2, hasC1, xBase0, xBase1)
+		iv0 := kb.DeclareLocal(kb.TF32)
+		iv1 := kb.DeclareLocal(kb.TF32)
+		kb.StoreLocal(iv0, kb.CF0)
+		kb.StoreLocal(iv1, kb.CF0)
+		kb.If(kb.LogAnd(intInB, kb.LogOr(kb.LogNot(intIsC1), hasC1)), func() {
+			cBaseU32 := kb.Select(kb.TU32, intIsC1, kb.IMul(ic1, iHWU32), kb.IMul(ic, iHWU32))
+			word := kb.LoadU32(xBufU32, kb.IAdd(cBaseU32, intPixU32))
+			lo, hi := kb.unpackHalf2(word)
+			kb.StoreLocal(iv0, lo)
+			kb.StoreLocal(iv1, hi)
+		})
+		kb.If(kb.LogNot(intIsC1), func() {
+			kb.StoreSharedF32(smemX0, ptrSX0, intSIdx, kb.LoadLocal(kb.TF32, iv0))
+			kb.StoreSharedF32(smemX0, ptrSX0, kb.IAdd(intSIdx, kb.C1), kb.LoadLocal(kb.TF32, iv1))
+		})
+		kb.If(intIsC1, func() {
+			kb.StoreSharedF32(smemX1, ptrSX1, intSIdx, kb.LoadLocal(kb.TF32, iv0))
+			kb.StoreSharedF32(smemX1, ptrSX1, kb.IAdd(intSIdx, kb.C1), kb.LoadLocal(kb.TF32, iv1))
+		})
+		kb.If(isBorder, func() {
+			bv0 := kb.DeclareLocal(kb.TF32)
+			bv1 := kb.DeclareLocal(kb.TF32)
+			kb.StoreLocal(bv0, kb.CF0)
+			kb.StoreLocal(bv1, kb.CF0)
+			kb.If(bInB, func() {
+				kb.StoreLocal(bv0, kb.UnpackFP16Low(kb.LoadU16AsU32(xBufU16, kb.IAdd(xBase0, bPix))))
+				kb.If(hasC1, func() {
+					kb.StoreLocal(bv1, kb.UnpackFP16Low(kb.LoadU16AsU32(xBufU16, kb.IAdd(xBase1, bPix))))
+				})
+			})
+			kb.StoreSharedF32(smemX0, ptrSX0, bSIdx, kb.LoadLocal(kb.TF32, bv0))
+			kb.StoreSharedF32(smemX1, ptrSX1, bSIdx, kb.LoadLocal(kb.TF32, bv1))
 		})
 		kb.WorkgroupBarrier()
 

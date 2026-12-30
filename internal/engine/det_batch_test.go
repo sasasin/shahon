@@ -54,17 +54,19 @@ func TestDetectorBatch2MatchesBatch1(t *testing.T) {
 	if err != nil {
 		t.Fatalf("B=1 tile0: %v", err)
 	}
-	hm0 := append([]float32(nil), r0.Heatmap...)
+	hm0 := append([]float32(nil), r0.LineSep...)
 	pk0Idx := append([]uint32(nil), r0.PeakIdx...)
 	pk0Feat := append([]float32(nil), r0.PeakFeat...)
+	pk0HM := append([]float32(nil), r0.PeakHM...)
 
 	r1, err := s1.RunDetectorCompactView(tile1, cutOff)
 	if err != nil {
 		t.Fatalf("B=1 tile1: %v", err)
 	}
-	hm1 := append([]float32(nil), r1.Heatmap...)
+	hm1 := append([]float32(nil), r1.LineSep...)
 	pk1Idx := append([]uint32(nil), r1.PeakIdx...)
 	pk1Feat := append([]float32(nil), r1.PeakFeat...)
+	pk1HM := append([]float32(nil), r1.PeakHM...)
 
 	// Warmup + timed B=1 vs B=2.
 	_, _ = s2.RunDetectorCompactBatchView([][]byte{tile0, tile1}, cutOff)
@@ -103,12 +105,13 @@ func TestDetectorBatch2MatchesBatch1(t *testing.T) {
 	wantHM := [][]float32{hm0, hm1}
 	wantIdx := [][]uint32{pk0Idx, pk1Idx}
 	wantFeat := [][]float32{pk0Feat, pk1Feat}
+	wantPeakHM := [][]float32{pk0HM, pk1HM}
 	for b := 0; b < 2; b++ {
 		maxDiff := 0.0
 		mismatches := 0
 		for i := range wantHM[b] {
 			w := wantHM[b][i]
-			g := got[b].Heatmap[i]
+			g := got[b].LineSep[i]
 			if math.IsInf(float64(w), 0) || math.IsInf(float64(g), 0) {
 				if w != g {
 					mismatches++
@@ -136,6 +139,16 @@ func TestDetectorBatch2MatchesBatch1(t *testing.T) {
 		}
 		if maxFeat > 1e-4 {
 			t.Fatalf("batch[%d] peak feat max_diff=%g", b, maxFeat)
+		}
+		maxPHM := 0.0
+		for i := range wantPeakHM[b] {
+			d := math.Abs(float64(got[b].PeakHM[i] - wantPeakHM[b][i]))
+			if d > maxPHM {
+				maxPHM = d
+			}
+		}
+		if maxPHM > 1e-4 {
+			t.Fatalf("batch[%d] peak hm max_diff=%g", b, maxPHM)
 		}
 	}
 }

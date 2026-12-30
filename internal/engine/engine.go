@@ -84,8 +84,11 @@ func isWinogradF2x2Eligible(n *onnx.Node, xVI, wVI, outVI onnx.ValueInfo) bool {
 }
 
 // chooseConv3x3Plan returns (tileMode, splitK) for implicit 3x3 FP16 CoopMat Conv.
-// tileMode: 0 = 64x64, 1 = 128x128, 2 = 64x128, 3 = 96x128.
+// tileMode: 0 = 64x64, 1 = 128x128, 2 = 64x128, 3 = 96x128, 4 = 32x128.
 func chooseConv3x3Plan(cout, N, cinPad uint32) (tileMode int, splitK uint32) {
+	if cout <= 32 && N >= 128 && (N+127)/128 >= 64 {
+		return 4, 1
+	}
 	if cout >= 96 && N >= 128 && cout%96 == 0 && cout%128 != 0 {
 		wgs96 := ((N + 127) / 128) * ((cout + 95) / 96)
 		if wgs96 >= 64 {
@@ -302,6 +305,8 @@ type Pipelines struct {
 	winogradInF2x2In16    *vk.ComputePipeline
 	winogradOutF2x2       *vk.ComputePipeline
 	winogradOutF2x2Out16  *vk.ComputePipeline
+	conv3x3F16_32x128     *vk.ComputePipeline
+	conv3x3F16_32x128_F16 *vk.ComputePipeline
 	conv3x3F16_64         *vk.ComputePipeline
 	conv3x3F16_128        *vk.ComputePipeline
 	conv3x3F16_64x128     *vk.ComputePipeline
@@ -567,6 +572,8 @@ func NewPipelines(ctx *vk.Context) (*Pipelines, error) {
 			{&p.winogradInF2x2In16, spirv.BuildWinogradInF2x2InF16(), uint32(unsafe.Sizeof(spirv.WinogradInF2x2PC{})), 0, "winograd_in_f2x2_in16"},
 			{&p.winogradOutF2x2, spirv.BuildWinogradOutF2x2(), uint32(unsafe.Sizeof(spirv.WinogradOutF2x2PC{})), 0, "winograd_out_f2x2"},
 			{&p.winogradOutF2x2Out16, spirv.BuildWinogradOutF2x2OutF16(), uint32(unsafe.Sizeof(spirv.WinogradOutF2x2PC{})), 0, "winograd_out_f2x2_out16"},
+			{&p.conv3x3F16_32x128, spirv.BuildImplicitConv3x3F16_32x128(), uint32(unsafe.Sizeof(spirv.ImplicitConv3x3F16PC{})), 32, "conv3x3_f16_32x128"},
+			{&p.conv3x3F16_32x128_F16, spirv.BuildImplicitConv3x3F16_32x128_F16(), uint32(unsafe.Sizeof(spirv.ImplicitConv3x3F16PC{})), 32, "conv3x3_f16_32x128_f16"},
 			{&p.conv3x3F16_64, spirv.BuildImplicitConv3x3F16_64(), uint32(unsafe.Sizeof(spirv.ImplicitConv3x3F16PC{})), 32, "conv3x3_f16_64"},
 			{&p.conv3x3F16_128, spirv.BuildImplicitConv3x3F16_128(), uint32(unsafe.Sizeof(spirv.ImplicitConv3x3F16PC{})), 32, "conv3x3_f16_128"},
 			{&p.conv3x3F16_64x128, spirv.BuildImplicitConv3x3F16_64x128(), uint32(unsafe.Sizeof(spirv.ImplicitConv3x3F16PC{})), 32, "conv3x3_f16_64x128"},
@@ -651,7 +658,7 @@ func (p *Pipelines) Close() {
 		p.gemmCoopFP8_64, p.gemmCoopFP8_128x64, p.gemmCoopFP8_64x128,
 		p.gemmCoopFP8_64_F16Epi, p.gemmCoopFP8_128x64_F16Epi, p.gemmCoopFP8_64x128_F16Epi, p.gemmCoopFP8SplitK_64,
 		p.winogradInF2x2, p.winogradInF2x2In16, p.winogradOutF2x2, p.winogradOutF2x2Out16,
-		p.conv3x3F16_64, p.conv3x3F16_128, p.conv3x3F16_64x128, p.conv3x3F16_96x128,
+		p.conv3x3F16_32x128, p.conv3x3F16_32x128_F16, p.conv3x3F16_64, p.conv3x3F16_128, p.conv3x3F16_64x128, p.conv3x3F16_96x128,
 		p.conv3x3F16_64_Out16, p.conv3x3F16_64_F16, p.conv3x3F16_128_F16, p.conv3x3F16_64x128_F16, p.conv3x3F16_96x128_F16,
 		p.conv3x3F16SplitK_64, p.conv3x3F16SplitK_128, p.conv3x3F16SplitK_64x128,
 		p.conv3x3F16SplitK_64_In16, p.conv3x3F16SplitK_128_In16, p.conv3x3F16SplitK_64x128_In16,
@@ -683,10 +690,11 @@ type TopK5Result struct {
 
 // DetectorCompactResult holds zero-copy views from compact GPU TextDetector execution.
 type DetectorCompactResult struct {
-	Heatmap    []float32 // [10 * 192 * 192]
+	LineSep    []float32 // [2 * 192 * 192]: line (ch4) then sep (ch5) logits
 	TotalPeaks uint32
 	PeakIdx    []uint32  // ascending pixel indices [0..StoredPeaks-1]
 	PeakFeat   []float32 // [StoredPeaks * 100] contiguous per peak
+	PeakHM     []float32 // [StoredPeaks * 10] all heatmap channels contiguous per peak
 }
 
 type aliasInfo struct {
@@ -781,6 +789,7 @@ type Session struct {
 	detMetaOff         uint64
 	detIdxOff          uint64
 	detFeatOff         uint64
+	detRegOff          uint64
 	detPeakTotalSz     uint64
 	detInDevBuf        *vk.Buffer
 	detInStageBuf      *vk.Buffer
@@ -2866,6 +2875,8 @@ func (s *Session) recordNodes(
 								}
 								if inF16 && outF16 {
 									switch tileMode {
+									case 4:
+										ctx.CmdBindDispatch(cb, p.conv3x3F16_32x128_F16, unsafe.Pointer(&ipc), uint32(unsafe.Sizeof(ipc)), (N+127)/128, (cout+31)/32, 1)
 									case 1:
 										ctx.CmdBindDispatch(cb, p.conv3x3F16_128_F16, unsafe.Pointer(&ipc), uint32(unsafe.Sizeof(ipc)), (N+127)/128, (cout+127)/128, 1)
 									case 2:
@@ -2879,6 +2890,8 @@ func (s *Session) recordNodes(
 									ctx.CmdBindDispatch(cb, p.conv3x3F16_64_Out16, unsafe.Pointer(&ipc), uint32(unsafe.Sizeof(ipc)), (N+63)/64, (cout+63)/64, 1)
 								} else {
 									switch tileMode {
+									case 4:
+										ctx.CmdBindDispatch(cb, p.conv3x3F16_32x128, unsafe.Pointer(&ipc), uint32(unsafe.Sizeof(ipc)), (N+127)/128, (cout+31)/32, 1)
 									case 1:
 										ctx.CmdBindDispatch(cb, p.conv3x3F16_128, unsafe.Pointer(&ipc), uint32(unsafe.Sizeof(ipc)), (N+127)/128, (cout+127)/128, 1)
 									case 2:
@@ -3898,12 +3911,14 @@ func (s *Session) EnableDetectorCompact(maxPeaks uint32) error {
 	metaOff := uint64(0)
 	idxOff := alignUp(8, alignBytes)
 	featOff := alignUp(idxOff+uint64(maxPeaks)*4, alignBytes)
-	peakSlotSz := alignUp(featOff+uint64(maxPeaks)*uint64(featDim)*4, alignBytes)
+	regOff := alignUp(featOff+uint64(maxPeaks)*uint64(featDim)*4, alignBytes)
+	peakSlotSz := alignUp(regOff+uint64(maxPeaks)*10*4, alignBytes)
 	peakTotalSz := B * peakSlotSz
 
 	hmTileBytes := hmB.byteSize / B
+	lineSepBytes := uint64(2) * uint64(mapPlane) * 4
 	hmStageOff := uint64(0)
-	peakStageOff := alignUp(hmB.byteSize, alignBytes)
+	peakStageOff := alignUp(B*lineSepBytes, alignBytes)
 	outAllocSz := alignUp(peakStageOff+peakTotalSz, alignBytes)
 
 	var err error
@@ -3962,12 +3977,13 @@ func (s *Session) EnableDetectorCompact(maxPeaks uint32) error {
 	s.detCutOffOff = cutOffOff
 	s.detLUTOff = lutOff
 	s.detInCopySz = inCopySz
-	s.detHMBytes = hmTileBytes
+	s.detHMBytes = lineSepBytes
 	s.detHMStageOff = hmStageOff
 	s.detPeakStageOff = peakStageOff
 	s.detMetaOff = metaOff
 	s.detIdxOff = idxOff
 	s.detFeatOff = featOff
+	s.detRegOff = regOff
 	s.detPeakTotalSz = peakTotalSz
 
 	imgTileBytes := imgB.byteSize / B
@@ -4007,6 +4023,7 @@ func (s *Session) EnableDetectorCompact(maxPeaks uint32) error {
 			AddrOutMeta: s.detPeakDevBuf.BDA + bi*peakSlotSz + s.detMetaOff,
 			AddrOutIdx:  s.detPeakDevBuf.BDA + bi*peakSlotSz + s.detIdxOff,
 			AddrOutFeat: s.detPeakDevBuf.BDA + bi*peakSlotSz + s.detFeatOff,
+			AddrOutReg:  s.detPeakDevBuf.BDA + bi*peakSlotSz + s.detRegOff,
 			MapPlane:    s.detMapPlane,
 			FeatDim:     s.detFeatDim,
 			MaxPeaks:    s.detCompactMaxPeaks,
@@ -4014,7 +4031,10 @@ func (s *Session) EnableDetectorCompact(maxPeaks uint32) error {
 		s.ctx.CmdBindDispatch(s.detCompactCB, s.pipes.packDetPeaks, unsafe.Pointer(&ppc), uint32(unsafe.Sizeof(ppc)), 1, 1, 1)
 	}
 	s.ctx.CmdBarrierAll(s.detCompactCB)
-	s.ctx.CmdCopyBuffer(s.detCompactCB, hmB.actBuf, hmB.actOffset, s.detOutStageBuf, s.detHMStageOff, hmB.byteSize)
+	lineSepSrcOff := uint64(4) * uint64(s.detMapPlane) * 4
+	for bi := uint64(0); bi < B; bi++ {
+		s.ctx.CmdCopyBuffer(s.detCompactCB, hmB.actBuf, hmB.actOffset+bi*hmTileBytes+lineSepSrcOff, s.detOutStageBuf, s.detHMStageOff+bi*s.detHMBytes, s.detHMBytes)
+	}
 	s.ctx.CmdCopyBuffer(s.detCompactCB, s.detPeakDevBuf, 0, s.detOutStageBuf, s.detPeakStageOff, s.detPeakTotalSz)
 	s.ctx.CmdBarrierAll(s.detCompactCB)
 	return s.ctx.EndCmd(s.detCompactCB)
@@ -4023,18 +4043,20 @@ func (s *Session) EnableDetectorCompact(maxPeaks uint32) error {
 func (s *Session) detCompactSlotView(bi int) DetectorCompactResult {
 	B := uint64(max(1, s.BatchSize))
 	peakSlotSz := s.detPeakTotalSz / B
-	hm := unsafe.Slice((*float32)(unsafe.Add(s.detOutStagePtr, s.detHMStageOff+uint64(bi)*s.detHMBytes)), int(s.detHMBytes/4))
+	lineSep := unsafe.Slice((*float32)(unsafe.Add(s.detOutStagePtr, s.detHMStageOff+uint64(bi)*s.detHMBytes)), int(s.detHMBytes/4))
 	peakBase := unsafe.Add(s.detOutStagePtr, s.detPeakStageOff+uint64(bi)*peakSlotSz)
 	meta := unsafe.Slice((*uint32)(unsafe.Add(peakBase, s.detMetaOff)), 2)
 	total := meta[0]
 	stored := min(meta[1], s.detCompactMaxPeaks)
 	idx := unsafe.Slice((*uint32)(unsafe.Add(peakBase, s.detIdxOff)), int(stored))
 	feat := unsafe.Slice((*float32)(unsafe.Add(peakBase, s.detFeatOff)), int(stored*s.detFeatDim))
+	hm := unsafe.Slice((*float32)(unsafe.Add(peakBase, s.detRegOff)), int(stored*10))
 	return DetectorCompactResult{
-		Heatmap:    hm,
+		LineSep:    lineSep,
 		TotalPeaks: total,
 		PeakIdx:    idx,
 		PeakFeat:   feat,
+		PeakHM:     hm,
 	}
 }
 
@@ -4161,6 +4183,7 @@ func (s *Session) RunDetectorCompactBatchViewProfiled(prof *GPUProfiler, scope s
 			AddrOutMeta: s.detPeakDevBuf.BDA + bi*peakSlotSz + s.detMetaOff,
 			AddrOutIdx:  s.detPeakDevBuf.BDA + bi*peakSlotSz + s.detIdxOff,
 			AddrOutFeat: s.detPeakDevBuf.BDA + bi*peakSlotSz + s.detFeatOff,
+			AddrOutReg:  s.detPeakDevBuf.BDA + bi*peakSlotSz + s.detRegOff,
 			MapPlane:    s.detMapPlane,
 			FeatDim:     s.detFeatDim,
 			MaxPeaks:    s.detCompactMaxPeaks,
@@ -4168,8 +4191,11 @@ func (s *Session) RunDetectorCompactBatchViewProfiled(prof *GPUProfiler, scope s
 		s.ctx.CmdBindDispatch(s.detCompactProfCB, s.pipes.packDetPeaks, unsafe.Pointer(&ppc), uint32(unsafe.Sizeof(ppc)), 1, 1, 1)
 	}
 	s.ctx.CmdBarrierAll(s.detCompactProfCB)
-	prof.SetDetail("copyOut[heatmap]", 0, hmB.byteSize*2)
-	s.ctx.CmdCopyBuffer(s.detCompactProfCB, hmB.actBuf, hmB.actOffset, s.detOutStageBuf, s.detHMStageOff, hmB.byteSize)
+	prof.SetDetail("copyOut[linesep]", 0, B*s.detHMBytes*2)
+	lineSepSrcOff := uint64(4) * uint64(s.detMapPlane) * 4
+	for bi := uint64(0); bi < B; bi++ {
+		s.ctx.CmdCopyBuffer(s.detCompactProfCB, hmB.actBuf, hmB.actOffset+bi*hmTileBytes+lineSepSrcOff, s.detOutStageBuf, s.detHMStageOff+bi*s.detHMBytes, s.detHMBytes)
+	}
 	prof.SetDetail("copyOut[peaks]", 0, s.detPeakTotalSz*2)
 	s.ctx.CmdCopyBuffer(s.detCompactProfCB, s.detPeakDevBuf, 0, s.detOutStageBuf, s.detPeakStageOff, s.detPeakTotalSz)
 	s.ctx.CmdBarrierAll(s.detCompactProfCB)
