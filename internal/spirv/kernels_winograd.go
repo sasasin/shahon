@@ -1,39 +1,44 @@
 package spirv
 
-// WinogradInF2x2PC is the push-constant layout for BuildWinogradInF2x2 (48 bytes).
+// WinogradInF2x2PC is the push-constant layout for BuildWinogradInF2x2 (56 bytes).
 // Transforms a spatial tile-row chunk [TileYStart, TileYStart+TilesHChunk) of
-// [Cin, H, W] FP32 -> [16, CinPad, NumTilesPad] FP16 (u32 packed pairs).
+// [Cin, H, W] FP32 -> [16, CinPad, ColStrideU32*2] FP16 (u32 packed pairs).
+// When ColStrideU32 is 0 it defaults to NumTilesPad/2 (single-batch compact layout).
 type WinogradInF2x2PC struct {
-	AddrX       uint64
-	AddrV       uint64
-	Cin         uint32
-	CinPad      uint32
-	H           uint32
-	W           uint32
-	TilesH      uint32 // chunk height in 2x2 output tiles
-	TilesW      uint32
-	NumTilesPad uint32 // alignUp(TilesH*TilesW, 8)
-	TileYStart  uint32
+	AddrX        uint64
+	AddrV        uint64
+	Cin          uint32
+	CinPad       uint32
+	H            uint32
+	W            uint32
+	TilesH       uint32 // chunk height in 2x2 output tiles
+	TilesW       uint32
+	NumTilesPad  uint32 // alignUp(TilesH*TilesW, 8)
+	TileYStart   uint32
+	ColStrideU32 uint32 // optional total u32 columns per channel (0 = NumTilesPad/2)
+	BaseColU32   uint32 // optional starting u32 column for this batch slot
 }
 
-// WinogradOutF2x2PC is the push-constant layout for BuildWinogradOutF2x2 (72 bytes).
-// Transforms [16, Cout, NumTilesPad] FP16 (u32 packed pairs) -> spatial tile-row chunk
+// WinogradOutF2x2PC is the push-constant layout for BuildWinogradOutF2x2 (80 bytes).
+// Transforms [16, Cout, ColStrideU32*2] FP16 (u32 packed pairs) -> spatial tile-row chunk
 // of [Cout, H, W] FP32 with optional fused bias, activation, and residual add.
 type WinogradOutF2x2PC struct {
-	AddrM       uint64
-	AddrBias    uint64
-	AddrY       uint64
-	Cout        uint32
-	H           uint32
-	W           uint32
-	TilesH      uint32 // chunk height in 2x2 output tiles
-	TilesW      uint32
-	NumTilesPad uint32 // alignUp(TilesH*TilesW, 8)
-	HasBias     uint32
-	ActMode     uint32
-	TileYStart  uint32
-	Pad0        uint32
-	AddrRes     uint64 // optional [Cout, H, W] FP32 residual (0 = disabled)
+	AddrM        uint64
+	AddrBias     uint64
+	AddrY        uint64
+	Cout         uint32
+	H            uint32
+	W            uint32
+	TilesH       uint32 // chunk height in 2x2 output tiles
+	TilesW       uint32
+	NumTilesPad  uint32 // alignUp(TilesH*TilesW, 8)
+	HasBias      uint32
+	ActMode      uint32
+	TileYStart   uint32
+	Pad0         uint32
+	AddrRes      uint64 // optional [Cout, H, W] FP32 residual (0 = disabled)
+	ColStrideU32 uint32 // optional total u32 columns per channel (0 = NumTilesPad/2)
+	BaseColU32   uint32 // optional starting u32 column for this batch slot
 }
 
 // winogradBtdB computes the 16-element Winograd F(2x2, 3x3) input transform V = B^T d B.
@@ -63,8 +68,9 @@ func buildWinogradInF2x2(inF16 bool) []uint32 {
 		PCTypeU64, PCTypeU64,
 		PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32,
 		PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32,
+		PCTypeU32, PCTypeU32,
 	}
-	offsets := []uint32{0, 8, 16, 20, 24, 28, 32, 36, 40, 44}
+	offsets := []uint32{0, 8, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52}
 	kb := NewKernelBuilder(256, types, offsets, false)
 	kb.BeginMain(256)
 
@@ -80,15 +86,20 @@ func buildWinogradInF2x2(inF16 bool) []uint32 {
 	tilesW := kb.LoadPC(7, kb.TU32)
 	numTilesPad := kb.LoadPC(8, kb.TU32)
 	tileYStart := kb.LoadPC(9, kb.TU32)
+	colStridePC := kb.LoadPC(10, kb.TU32)
+	baseColU32 := kb.LoadPC(11, kb.TU32)
 
 	numTiles := kb.IMul(tilesH, tilesW)
 	ntPadHalf := kb.Shr(numTilesPad, kb.C1)
-	freqStride := kb.IMul(cinPad, ntPadHalf) // u32 elements per frequency p in [0..15]
+	colStride := kb.Select(kb.TU32, kb.INe(colStridePC, kb.C0), colStridePC, ntPadHalf)
+	totalWork := kb.IMul(cinPad, ntPadHalf)
+	freqStride := kb.IMul(cinPad, colStride) // u32 elements per frequency p in [0..15]
 	gid := kb.GIdX()
 
-	kb.If(kb.ULt(gid, freqStride), func() {
+	kb.If(kb.ULt(gid, totalWork), func() {
 		ic := kb.UDiv(gid, ntPadHalf)
 		pair := kb.UMod(gid, ntPadHalf)
+		dstCol := kb.IAdd(kb.IMul(ic, colStride), kb.IAdd(baseColU32, pair))
 		t0 := kb.Shl(pair, kb.C1)
 		t1 := kb.IAdd(t0, kb.C1)
 
@@ -167,13 +178,13 @@ func buildWinogradInF2x2(inF16 bool) []uint32 {
 			})
 			for p := 0; p < 16; p++ {
 				packed := kb.PackHalf2x16(kb.LoadLocal(kb.TF32, v0[p]), kb.LoadLocal(kb.TF32, v1[p]))
-				dstIdx := kb.IAdd(kb.IMul(kb.M.ConstantU32(kb.TU32, uint32(p)), freqStride), gid)
+				dstIdx := kb.IAdd(kb.IMul(kb.M.ConstantU32(kb.TU32, uint32(p)), freqStride), dstCol)
 				kb.StoreU32(vBuf, dstIdx, packed)
 			}
 		})
 		kb.If(kb.LogNot(active), func() {
 			for p := 0; p < 16; p++ {
-				dstIdx := kb.IAdd(kb.IMul(kb.M.ConstantU32(kb.TU32, uint32(p)), freqStride), gid)
+				dstIdx := kb.IAdd(kb.IMul(kb.M.ConstantU32(kb.TU32, uint32(p)), freqStride), dstCol)
 				kb.StoreU32(vBuf, dstIdx, kb.C0)
 			}
 		})
@@ -201,8 +212,9 @@ func buildWinogradOutF2x2(outF16 bool) []uint32 {
 		PCTypeU32, PCTypeU32, PCTypeU32,
 		PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32,
 		PCTypeU64,
+		PCTypeU32, PCTypeU32,
 	}
-	offsets := []uint32{0, 8, 16, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60, 64}
+	offsets := []uint32{0, 8, 16, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60, 64, 72, 76}
 	kb := NewKernelBuilder(256, types, offsets, false)
 	kb.BeginMain(256)
 
@@ -224,15 +236,20 @@ func buildWinogradOutF2x2(outF16 bool) []uint32 {
 	hasRes := kb.u64NonZero(resAddr)
 	resBuf := kb.U64ToBuf(kb.PtrBufF32, resAddr)
 	resBufU32 := kb.U64ToBuf(kb.PtrBufU32, resAddr)
+	colStridePC := kb.LoadPC(14, kb.TU32)
+	baseColU32 := kb.LoadPC(15, kb.TU32)
 
 	numTiles := kb.IMul(tilesH, tilesW)
 	ntPadHalf := kb.Shr(numTilesPad, kb.C1)
-	freqStride := kb.IMul(cout, ntPadHalf)
+	colStride := kb.Select(kb.TU32, kb.INe(colStridePC, kb.C0), colStridePC, ntPadHalf)
+	totalWork := kb.IMul(cout, ntPadHalf)
+	freqStride := kb.IMul(cout, colStride)
 	gid := kb.GIdX()
 
-	kb.If(kb.ULt(gid, freqStride), func() {
+	kb.If(kb.ULt(gid, totalWork), func() {
 		oc := kb.UDiv(gid, ntPadHalf)
 		pair := kb.UMod(gid, ntPadHalf)
+		srcCol := kb.IAdd(kb.IMul(oc, colStride), kb.IAdd(baseColU32, pair))
 		t0 := kb.Shl(pair, kb.C1)
 		t1 := kb.IAdd(t0, kb.C1)
 
@@ -240,7 +257,7 @@ func buildWinogradOutF2x2(outF16 bool) []uint32 {
 		for r := 0; r < 4; r++ {
 			for c := 0; c < 4; c++ {
 				p := uint32(r*4 + c)
-				packed := kb.LoadU32(mBuf, kb.IAdd(kb.IMul(kb.M.ConstantU32(kb.TU32, p), freqStride), gid))
+				packed := kb.LoadU32(mBuf, kb.IAdd(kb.IMul(kb.M.ConstantU32(kb.TU32, p), freqStride), srcCol))
 				m0[r][c], m1[r][c] = kb.unpackHalf2(packed)
 			}
 		}

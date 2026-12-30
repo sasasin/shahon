@@ -174,8 +174,9 @@ func (p *Pipeline) ProcessBatch(imgPaths []string, params config.ParamConfig, ru
 		}
 	}
 
+	detB := max(1, int(p.det.BatchSize))
 	pageSem := make(chan struct{}, maxInFlightPages)
-	tileCh := make(chan tileJob, numDet*4)
+	tileCh := make(chan tileJob, max(numDet*detB*4, 16))
 	postDetCh := make(chan *pageState, maxInFlightPages+2)
 	trInCh := make(chan *pageState, maxInFlightPages+2)
 	reconCh := make(chan *pageState, maxInFlightPages+2)
@@ -524,84 +525,137 @@ func (p *Pipeline) ProcessBatch(imgPaths []string, params config.ParamConfig, ru
 		}()
 	}
 
-	// Stage 2: Shared-weight multi-queue GPU TextDetector tile pool.
+	// Stage 2: Shared-weight multi-queue GPU TextDetector batched tile pool.
 	var detWG sync.WaitGroup
 	const plane = tileSize * tileSize
 	for s := 0; s < numDet; s++ {
 		detWG.Add(1)
 		go func(sess *engine.Session) {
 			defer detWG.Done()
-			tileU8 := make([]byte, 3*plane)
+			bCap := max(1, int(sess.BatchSize))
+			tileBufs := make([][]byte, bCap)
+			for b := range tileBufs {
+				tileBufs[b] = make([]byte, 3*plane)
+			}
+			batch := make([]tileJob, 0, bCap)
 			var tileF32 []float32
-			for job := range tileCh {
-				ps := job.page
-				if ps.detErr.Load() != nil {
-					if ps.remTiles.Add(-1) == 0 {
-						postDetCh <- ps
+			for {
+				job0, ok := <-tileCh
+				if !ok {
+					return
+				}
+				batch = batch[:0]
+				if job0.page.detErr.Load() != nil {
+					if job0.page.remTiles.Add(-1) == 0 {
+						postDetCh <- job0.page
 					}
 					continue
 				}
+				batch = append(batch, job0)
+				for len(batch) < bCap {
+					select {
+					case j, ok := <-tileCh:
+						if !ok {
+							goto runBatch
+						}
+						if j.page.detErr.Load() != nil {
+							if j.page.remTiles.Add(-1) == 0 {
+								postDetCh <- j.page
+							}
+							continue
+						}
+						batch = append(batch, j)
+					default:
+						goto runBatch
+					}
+				}
+			runBatch:
+				n := len(batch)
 				tPrep := time.Now()
-				prepTileU8(tileU8, ps.bgr, ps.width, ps.height, job.xi, job.yi)
-				ps.tilePrepN.Add(time.Since(tPrep).Nanoseconds())
+				for b := 0; b < n; b++ {
+					j := batch[b]
+					prepTileU8(tileBufs[b], j.page.bgr, j.page.width, j.page.height, j.xi, j.yi)
+				}
+				for b := n; b < bCap; b++ {
+					copy(tileBufs[b], tileBufs[0])
+				}
+				prepPer := time.Since(tPrep).Nanoseconds() / int64(n)
+				for b := 0; b < n; b++ {
+					batch[b].page.tilePrepN.Add(prepPer)
+				}
 
 				tInfer := time.Now()
-				compact, err := sess.RunDetectorCompactView(tileU8, params.DetectCutOff)
+				compacts, err := sess.RunDetectorCompactBatchView(tileBufs, params.DetectCutOff)
+				inferPer := time.Since(tInfer).Nanoseconds() / int64(n)
 				if err != nil {
-					e := err
-					ps.detErr.CompareAndSwap(nil, &e)
-					if ps.remTiles.Add(-1) == 0 {
-						postDetCh <- ps
-					}
-					continue
-				}
-				var maps []float32
-				var fullFeat []float32
-				if compact.TotalPeaks > uint32(len(compact.PeakIdx)) {
-					if tileF32 == nil {
-						tileF32 = make([]float32, 3*plane)
-					}
-					for pix := 0; pix < plane; pix++ {
-						si := pix * 3
-						tileF32[pix] = u8NormLUT[tileU8[si]]
-						tileF32[plane+pix] = u8NormLUT[tileU8[si+1]]
-						tileF32[2*plane+pix] = u8NormLUT[tileU8[si+2]]
-					}
-					outs, err := sess.RunView(map[string]any{"image": tileF32})
-					if err != nil {
+					for b := 0; b < n; b++ {
 						e := err
+						ps := batch[b].page
 						ps.detErr.CompareAndSwap(nil, &e)
 						if ps.remTiles.Add(-1) == 0 {
 							postDetCh <- ps
 						}
-						continue
 					}
-					maps = outs["heatmap"]
-					fullFeat = outs["feature"]
-				} else {
-					maps = compact.Heatmap
+					continue
 				}
-				ps.detInferN.Add(time.Since(tInfer).Nanoseconds())
-				ps.prof.Detector.Tiles++
+				for b := 0; b < n; b++ {
+					j := batch[b]
+					ps := j.page
+					compact := compacts[b]
+					var maps []float32
+					var fullFeat []float32
+					if compact.TotalPeaks > uint32(len(compact.PeakIdx)) {
+						if tileF32 == nil {
+							tileF32 = make([]float32, bCap*3*plane)
+						}
+						for sb := 0; sb < bCap; sb++ {
+							tb := tileBufs[sb]
+							base := sb * 3 * plane
+							for pix := 0; pix < plane; pix++ {
+								si := pix * 3
+								tileF32[base+pix] = u8NormLUT[tb[si]]
+								tileF32[base+plane+pix] = u8NormLUT[tb[si+1]]
+								tileF32[base+2*plane+pix] = u8NormLUT[tb[si+2]]
+							}
+						}
+						outs, err := sess.RunView(map[string]any{"image": tileF32})
+						if err != nil {
+							e := err
+							ps.detErr.CompareAndSwap(nil, &e)
+							if ps.remTiles.Add(-1) == 0 {
+								postDetCh <- ps
+							}
+							continue
+						}
+						const hmElems = 10 * mapSize * mapSize
+						const featElems = 100 * mapSize * mapSize
+						maps = outs["heatmap"][b*hmElems : (b+1)*hmElems]
+						fullFeat = outs["feature"][b*featElems : (b+1)*featElems]
+					} else {
+						maps = compact.Heatmap
+					}
+					ps.detInferN.Add(inferPer)
+					ps.prof.Detector.Tiles++
 
-				tPeak := time.Now()
-				ps.mu.Lock()
-				ps.rawBoxes, err = extractTilePeaks(
-					maps, fullFeat, compact,
-					job.xi, job.yi, ps.width, ps.height, ps.imW,
-					edgeLow, edgeHigh,
-					params.DetectCutOff, cutLogit, useLogitFilter,
-					ps.lineLogit, ps.sepLogit, ps.rawBoxes,
-				)
-				ps.mu.Unlock()
-				ps.peakN.Add(time.Since(tPeak).Nanoseconds())
-				if err != nil {
-					e := err
-					ps.detErr.CompareAndSwap(nil, &e)
-				}
-				if ps.remTiles.Add(-1) == 0 {
-					ps.detEnd = time.Now()
-					postDetCh <- ps
+					tPeak := time.Now()
+					ps.mu.Lock()
+					ps.rawBoxes, err = extractTilePeaks(
+						maps, fullFeat, compact,
+						j.xi, j.yi, ps.width, ps.height, ps.imW,
+						edgeLow, edgeHigh,
+						params.DetectCutOff, cutLogit, useLogitFilter,
+						ps.lineLogit, ps.sepLogit, ps.rawBoxes,
+					)
+					ps.mu.Unlock()
+					ps.peakN.Add(time.Since(tPeak).Nanoseconds())
+					if err != nil {
+						e := err
+						ps.detErr.CompareAndSwap(nil, &e)
+					}
+					if ps.remTiles.Add(-1) == 0 {
+						ps.detEnd = time.Now()
+						postDetCh <- ps
+					}
 				}
 			}
 		}(detSessions[s])

@@ -29,6 +29,7 @@ const (
 	encoderDim              = 106
 	encoderOutDim           = 512
 	defaultTransformerBatch = 8
+	defaultDetectorBatch    = 1
 	decoderSOT              = 1
 	decoderEOT              = 2
 	decoderMSK              = 3
@@ -42,6 +43,18 @@ func transformerBatchSize() int64 {
 		}
 	}
 	return defaultTransformerBatch
+}
+
+func detectorBatchSize() int64 {
+	if raw := strings.TrimSpace(os.Getenv("FTCN_OCR_DET_BATCH")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n >= 1 {
+			if n > 4 {
+				return 4
+			}
+			return int64(n)
+		}
+	}
+	return defaultDetectorBatch
 }
 
 var (
@@ -194,7 +207,8 @@ func NewPipelineWithOptions(modelDir string, capturePipeStats bool) (*Pipeline, 
 		return nil, err
 	}
 	p := &Pipeline{ctx: ctx, pipes: pipes, ownsCtx: true}
-	if p.det, err = engine.LoadSession(ctx, pipes, filepath.Join(modelDir, "TextDetector.onnx")); err != nil {
+	detBatch := detectorBatchSize()
+	if p.det, err = engine.LoadSessionWithBatch(ctx, pipes, filepath.Join(modelDir, "TextDetector.onnx"), detBatch); err != nil {
 		p.Close()
 		return nil, err
 	}
@@ -856,7 +870,6 @@ func (p *Pipeline) runDetector(bgr []byte, width, height int, params config.Para
 	lineImg := initLogitPlane(imW * imH)
 	sepImg := initLogitPlane(imW * imH)
 
-	tileU8 := make([]byte, 3*tileSize*tileSize)
 	const plane = tileSize * tileSize
 	var rawBoxes []detBox
 	tileCount := 0
@@ -867,48 +880,82 @@ func (p *Pipeline) runDetector(bgr []byte, width, height int, params config.Para
 
 	xs := tileStarts(width)
 	ys := tileStarts(height)
+	type tileCoord struct{ xi, yi int }
+	coords := make([]tileCoord, 0, len(xs)*len(ys))
 	for _, yi := range ys {
 		for _, xi := range xs {
-			tileCount++
-			var tTilePrep time.Time
-			if p.prof != nil || p.stageProf != nil {
-				tTilePrep = time.Now()
-			}
-			prepTileU8(tileU8, bgr, width, height, xi, yi)
-			if p.prof != nil || p.stageProf != nil {
-				dt := time.Since(tTilePrep)
-				if p.prof != nil {
-					p.prof.RecordCPU("CPU", "DetTilePrep", float64(dt.Nanoseconds())/1000.0)
-				}
-				if p.stageProf != nil {
-					p.stageProf.Detector.TilePrepMS += float64(dt.Nanoseconds()) / 1e6
-				}
-			}
-
-			var tInfer time.Time
-			if p.stageProf != nil {
-				tInfer = time.Now()
-			}
-			var compact engine.DetectorCompactResult
-			var err error
+			coords = append(coords, tileCoord{xi, yi})
+		}
+	}
+	detB := max(1, int(p.det.BatchSize))
+	tileBufs := make([][]byte, detB)
+	for b := range tileBufs {
+		tileBufs[b] = make([]byte, 3*plane)
+	}
+	for i0 := 0; i0 < len(coords); i0 += detB {
+		n := min(detB, len(coords)-i0)
+		tileCount += n
+		var tTilePrep time.Time
+		if p.prof != nil || p.stageProf != nil {
+			tTilePrep = time.Now()
+		}
+		for b := 0; b < n; b++ {
+			c := coords[i0+b]
+			prepTileU8(tileBufs[b], bgr, width, height, c.xi, c.yi)
+		}
+		for b := n; b < detB; b++ {
+			copy(tileBufs[b], tileBufs[0])
+		}
+		if p.prof != nil || p.stageProf != nil {
+			dt := time.Since(tTilePrep)
 			if p.prof != nil {
-				compact, err = p.det.RunDetectorCompactViewProfiled(p.prof, "TextDetector", tileU8, params.DetectCutOff)
-			} else {
-				compact, err = p.det.RunDetectorCompactView(tileU8, params.DetectCutOff)
+				p.prof.RecordCPU("CPU", "DetTilePrep", float64(dt.Nanoseconds())/1000.0)
 			}
-			if err != nil {
-				return 0, 0, nil, nil, nil, tileCount, err
+			if p.stageProf != nil {
+				p.stageProf.Detector.TilePrepMS += float64(dt.Nanoseconds()) / 1e6
 			}
+		}
+
+		var tInfer time.Time
+		if p.stageProf != nil {
+			tInfer = time.Now()
+		}
+		var compacts []engine.DetectorCompactResult
+		var err error
+		if p.prof != nil {
+			compacts, err = p.det.RunDetectorCompactBatchViewProfiled(p.prof, "TextDetector", tileBufs, params.DetectCutOff)
+		} else {
+			compacts, err = p.det.RunDetectorCompactBatchView(tileBufs, params.DetectCutOff)
+		}
+		if err != nil {
+			return 0, 0, nil, nil, nil, tileCount, err
+		}
+		if p.stageProf != nil {
+			p.stageProf.Detector.InferMS += float64(time.Since(tInfer).Nanoseconds()) / 1e6
+			p.stageProf.Detector.Tiles += n
+		}
+
+		var tPeak time.Time
+		if p.prof != nil || p.stageProf != nil {
+			tPeak = time.Now()
+		}
+		for b := 0; b < n; b++ {
+			c := coords[i0+b]
+			compact := compacts[b]
 			var maps []float32
 			var fullFeat []float32
 			if compact.TotalPeaks > uint32(len(compact.PeakIdx)) {
 				// Rare >1024 peaks fallback: run standard FP32 path to guarantee zero dropped peaks.
-				tileF32 := make([]float32, 3*plane)
-				for pix := 0; pix < plane; pix++ {
-					si := pix * 3
-					tileF32[pix] = u8NormLUT[tileU8[si]]
-					tileF32[plane+pix] = u8NormLUT[tileU8[si+1]]
-					tileF32[2*plane+pix] = u8NormLUT[tileU8[si+2]]
+				tileF32 := make([]float32, detB*3*plane)
+				for sb := 0; sb < detB; sb++ {
+					tb := tileBufs[sb]
+					base := sb * 3 * plane
+					for pix := 0; pix < plane; pix++ {
+						si := pix * 3
+						tileF32[base+pix] = u8NormLUT[tb[si]]
+						tileF32[base+plane+pix] = u8NormLUT[tb[si+1]]
+						tileF32[base+2*plane+pix] = u8NormLUT[tb[si+2]]
+					}
 				}
 				var outs map[string][]float32
 				if p.prof != nil {
@@ -919,23 +966,16 @@ func (p *Pipeline) runDetector(bgr []byte, width, height int, params config.Para
 				if err != nil {
 					return 0, 0, nil, nil, nil, tileCount, err
 				}
-				maps = outs["heatmap"]
-				fullFeat = outs["feature"]
+				const hmElems = 10 * mapSize * mapSize
+				const featElems = 100 * mapSize * mapSize
+				maps = outs["heatmap"][b*hmElems : (b+1)*hmElems]
+				fullFeat = outs["feature"][b*featElems : (b+1)*featElems]
 			} else {
 				maps = compact.Heatmap
 			}
-			if p.stageProf != nil {
-				p.stageProf.Detector.InferMS += float64(time.Since(tInfer).Nanoseconds()) / 1e6
-				p.stageProf.Detector.Tiles++
-			}
-
-			var tPeak time.Time
-			if p.prof != nil || p.stageProf != nil {
-				tPeak = time.Now()
-			}
 			rawBoxes, err = extractTilePeaks(
 				maps, fullFeat, compact,
-				xi, yi, width, height, imW,
+				c.xi, c.yi, width, height, imW,
 				edgeLow, edgeHigh,
 				params.DetectCutOff, cutLogit, useLogitFilter,
 				lineImg, sepImg, rawBoxes,
@@ -943,14 +983,14 @@ func (p *Pipeline) runDetector(bgr []byte, width, height int, params config.Para
 			if err != nil {
 				return 0, 0, nil, nil, nil, tileCount, err
 			}
-			if p.prof != nil || p.stageProf != nil {
-				dt := time.Since(tPeak)
-				if p.prof != nil {
-					p.prof.RecordCPU("CPU", "DetPeakPostProc", float64(dt.Nanoseconds())/1000.0)
-				}
-				if p.stageProf != nil {
-					p.stageProf.Detector.PeakExtractMS += float64(dt.Nanoseconds()) / 1e6
-				}
+		}
+		if p.prof != nil || p.stageProf != nil {
+			dt := time.Since(tPeak)
+			if p.prof != nil {
+				p.prof.RecordCPU("CPU", "DetPeakPostProc", float64(dt.Nanoseconds())/1000.0)
+			}
+			if p.stageProf != nil {
+				p.stageProf.Detector.PeakExtractMS += float64(dt.Nanoseconds()) / 1e6
 			}
 		}
 	}

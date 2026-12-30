@@ -5,7 +5,7 @@ import (
 )
 
 func isChanMulShape(aSh, bSh []int64) (c, hw uint32, swap bool, ok bool) {
-	if len(aSh) == 4 && len(bSh) == 4 && aSh[0] == 1 && bSh[0] == 1 && aSh[1] == bSh[1] && aSh[1] > 1 {
+	if len(aSh) == 4 && len(bSh) == 4 && aSh[0] == bSh[0] && aSh[0] >= 1 && aSh[1] == bSh[1] && aSh[1] > 1 {
 		if bSh[2] == 1 && bSh[3] == 1 && aSh[2]*aSh[3] > 1 {
 			return uint32(aSh[1]), uint32(aSh[2] * aSh[3]), false, true
 		}
@@ -55,7 +55,7 @@ func planTensorF16(g *onnx.Graph, si *onnx.ShapeInfo, useCoopF16 bool) map[strin
 			continue
 		}
 		outVI, ok := si.Values[outName]
-		if !ok || outVI.DataType != onnx.DTypeFloat || len(outVI.Shape) != 4 || outVI.Shape[0] != 1 {
+		if !ok || outVI.DataType != onnx.DTypeFloat || len(outVI.Shape) != 4 || outVI.Shape[0] < 1 {
 			continue
 		}
 		switch n.OpType {

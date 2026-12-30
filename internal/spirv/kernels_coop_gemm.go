@@ -471,10 +471,18 @@ func buildCoopGEMMF16xF16(tileMode int, splitK bool, outF16 bool, outEpi bool) [
 	}
 	var baseAV4, baseBV4, baseC, sk uint32
 	if splitK {
-		sk = kb.WGIdZ()
+		// SplitK encodes optional batch count in upper 16 bits: SplitK = (B<<16) | sk (B=0 means 1).
+		// Output partial sums have layout [B, sk, M, N] with per-batch stride StrideC.
+		wgZ := kb.WGIdZ()
+		skCount := kb.BitAnd(pcSplitK, kb.M.ConstantU32(kb.TU32, 0xFFFF))
+		bRaw := kb.Shr(pcSplitK, kb.C16)
+		bCnt := kb.Select(kb.TU32, kb.INe(bRaw, kb.C0), bRaw, kb.C1)
+		sk = kb.UDiv(wgZ, bCnt)
+		batch := kb.UMod(wgZ, bCnt)
 		baseAV4 = kb.C0
-		baseBV4 = kb.C0
-		baseC = kb.IMul(sk, kb.IMul(M, N))
+		baseBV4 = kb.IMul(batch, kb.Shr(strideB, kb.C3))
+		baseC = kb.IAdd(kb.IMul(batch, strideC), kb.IMul(sk, kb.IMul(M, N)))
+		pcSplitK = skCount
 	} else {
 		batch := kb.WGIdZ()
 		baseAV4 = kb.IMul(batch, kb.Shr(strideA, kb.C3))
