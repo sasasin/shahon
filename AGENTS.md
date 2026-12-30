@@ -23,9 +23,9 @@
 - `internal/imgutil`: Go 標準ライブラリによる JPEG / PNG / GIF デコードと自前 EXIF Orientation 回転、リサイズ
 - `internal/config`: `param.config` / `ruby.config` / `path.config` 互換ローダ・ルビ整形・出力パス解決
 - `internal/ocr`: タイル分割検出・NMS・`textline` 連携・Transformer 反復デコード・JSON/TXT 出力、軽量ステージ別プロファイラ (`profile.go`)、ルーン単位 CER 計測 (`cer.go`)
+- `internal/folio`: 全ページ横断のノンブル・柱自動検出と除去、JSON/テキスト後処理
 - `tools/oracle`: CPU オラクル（PEP 723 `uv run`、推論バイナリ本体からは非依存）
 - `tools/verify`: 排他ロック付き品質ゲート・ベンチマーク・差分集計ランナー（ログ保存先: `verifylogs/`）
-- `docs/hardware-roofline.md`: ターゲット環境のハードウェア上限性能・3 モデル計算量・帯域下限定義
 
 ## 3. 検証コマンド
 
@@ -50,7 +50,7 @@ go run ./tools/verify report --diff verifylogs/<base> verifylogs/latest
 uv run tools/oracle/oracle.py --help
 ```
 
-モデルディレクトリは `FTCN_OCR_MODEL_DIR` 環境変数で指定可能（既定値: `/home/sasasin/src/github.com/sasasin/bunkoOCR-models/bunkoOCR_20250314/bin`）。
+モデルディレクトリは `FTCN_OCR_MODEL_DIR`（既定 `./models`）で指定可能です。`tools/verify` は起動時にリポジトリ直下の `.env`（`.gitignore` 対象）が存在すれば自動読み込みするため、ローカルのモデル・データセットパス（`FTCN_OCR_MODEL_DIR`, `FTCN_OCR_TESTDATA_DIR`, `FTCN_OCR_BENCH_DIR`, `FTCN_OCR_REAL_PAGES_DIR`, `FTCN_OCR_GOLDEN_DIR`）は `.env` に配置します。
 
 ## 4. GPU・テスト・品質ルール
 
@@ -61,8 +61,8 @@ uv run tools/oracle/oracle.py --help
 - 数値精度・品質ゲート（`go run ./tools/verify gate` 全 9 ステップ）:
   - 二段オラクル: 純 FP32 経路（`TestRealModelsMatchCPUOracleFP32`、`max_abs_diff < 1e-3`, `rmse < 1e-4`, `cos >= 0.999999`, `-inf` 位置完全一致）と既定精度経路（`TestRealModelsMatchCPUOracleDefault`）
   - 公式 `testdata` 3 件の `.txt` 完全一致・`.json` 構造/フラグ一致・座標差 `<= 3.0 px`
-  - ルビ付き 12 タイル実ページ PNG 2 枚の CPU オラクル基準テキスト完全一致（`verifylogs/golden/real_png/`）
-  - `verify bench` は `verifylogs/golden/9784480093523/` 存在時に自動 CER 照合を行い、`FTCN_OCR_MAX_CER`（既定 `0.0`）超過で即 FAIL する
+  - ルビ付き実ページ PNG の CPU オラクル基準テキスト完全一致（ローカルの `FTCN_OCR_REAL_PAGES_DIR` および `verifylogs/golden/real_png/` 存在時）
+  - `verify bench` は `FTCN_OCR_GOLDEN_DIR`（既定 `verifylogs/golden/book`）存在時に自動 CER 照合を行い、`FTCN_OCR_MAX_CER`（既定 `0.0`）超過で即 FAIL する
 - 第三者由来のコード・定数・仕様準拠実装を変更した場合は `THIRD_PARTY_NOTICES.md` を更新する。
 - `README.md` には開発状況・マイルストーン番号・歴史的経緯を書かない。
 - `push`・PR 作成・マージは明示指示があるときにのみ実施する。
