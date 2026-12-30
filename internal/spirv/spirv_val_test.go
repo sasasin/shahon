@@ -125,6 +125,11 @@ func TestAllKernelsPassSpirvVal(t *testing.T) {
 		{"channel_affine_v4_out16", BuildChannelAffineVec4OutF16},
 		{"reduce_mean_hw_v4_in16", BuildReduceMeanHWVec4InF16},
 		{"resize_bilinear_f16", BuildResizeBilinearAlignCornersF16},
+
+		// Wave32 Transformer fast kernels
+		{"layernorm_w32", BuildLayerNormWave32},
+		{"layernorm_v4_d512_w32", BuildLayerNormVec4D512Wave32},
+		{"softmax_d128_w32", BuildSoftmaxLastAxisD128Wave32},
 	}
 
 	tmpDir := t.TempDir()

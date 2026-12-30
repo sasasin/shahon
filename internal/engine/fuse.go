@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"encoding/binary"
 	"math"
 
 	"github.com/sasasin/ftcn-ocr/internal/onnx"
@@ -8,8 +9,10 @@ import (
 )
 
 const (
-	attrFusedAct = "ftcn_act"
-	attrFusedRes = "ftcn_res"
+	attrFusedAct  = "ftcn_act"
+	attrFusedRes  = "ftcn_res"
+	attrFusedAdd  = "ftcn_add"
+	attrFusedMask = "ftcn_mask"
 )
 
 // FusionStats summarizes how many operator fusions were applied to a graph.
@@ -25,6 +28,9 @@ type FusionStats struct {
 	StandaloneSiLU int
 	StandaloneGELU int
 	ConvRes        int
+	LNAdd          int
+	SoftmaxMask    int
+	FoldedMulScale int
 	RemovedNodes   int
 }
 
@@ -654,6 +660,286 @@ func FuseGraph(g *onnx.Graph, si *onnx.ShapeInfo) FusionStats {
 			n.Outputs[0] = add.Outputs[0]
 			removed[addIdx] = true
 			stats.ConvRes++
+		}
+		stats.RemovedNodes += compactNodes(g, removed)
+	}
+
+	// Pass 7: Add + LayerNormalization (same-shape residual add before norm).
+	// Stores the second addend in n.Inputs[3] and sets attrFusedAdd = 1.
+	{
+		uses := buildUseCounts(g)
+		byOut, _ := buildNodeIndex(g)
+		removed := make([]bool, len(g.Nodes))
+		for i, n := range g.Nodes {
+			if removed[i] || n.OpType != "LayerNormalization" || len(n.Inputs) < 3 || len(n.Outputs) != 1 {
+				continue
+			}
+			if n.AttrInt(attrFusedAdd, 0) != 0 {
+				continue
+			}
+			xName := n.Inputs[0]
+			if uses[xName] != 1 {
+				continue
+			}
+			addIdx, okP := byOut[xName]
+			if !okP || addIdx >= i || removed[addIdx] {
+				continue
+			}
+			add := g.Nodes[addIdx]
+			if add.OpType != "Add" || len(add.Inputs) != 2 || len(add.Outputs) != 1 {
+				continue
+			}
+			aName, bName := add.Inputs[0], add.Inputs[1]
+			aVI, okA := si.Values[aName]
+			bVI, okB := si.Values[bName]
+			xVI, okX := si.Values[xName]
+			if !okA || !okB || !okX || len(aVI.Shape) != len(bVI.Shape) || len(aVI.Shape) != len(xVI.Shape) {
+				continue
+			}
+			same := true
+			for k := range xVI.Shape {
+				if aVI.Shape[k] != xVI.Shape[k] || bVI.Shape[k] != xVI.Shape[k] {
+					same = false
+					break
+				}
+			}
+			if !same {
+				continue
+			}
+			if pA, ok := byOut[aName]; ok && pA >= i {
+				continue
+			}
+			if pB, ok := byOut[bName]; ok && pB >= i {
+				continue
+			}
+			n.Inputs[0] = aName
+			n.Inputs = append(n.Inputs[:3], bName)
+			if n.Attrs == nil {
+				n.Attrs = make(map[string]*onnx.Attribute, 1)
+			}
+			n.Attrs[attrFusedAdd] = &onnx.Attribute{Name: attrFusedAdd, Type: onnx.AttrInt, I: 1}
+			removed[addIdx] = true
+			stats.LNAdd++
+		}
+		stats.RemovedNodes += compactNodes(g, removed)
+	}
+
+	// Pass 8: Add(QK, mask) [-> Cast(same dtype)] -> Softmax.
+	// Stores the broadcast mask tensor in n.Inputs[1] and sets attrFusedMask = 1.
+	{
+		uses := buildUseCounts(g)
+		byOut, _ := buildNodeIndex(g)
+		removed := make([]bool, len(g.Nodes))
+		for i, n := range g.Nodes {
+			if removed[i] || n.OpType != "Softmax" || len(n.Inputs) != 1 || len(n.Outputs) != 1 {
+				continue
+			}
+			if n.AttrInt(attrFusedMask, 0) != 0 {
+				continue
+			}
+			cur := n.Inputs[0]
+			castIdx := -1
+			if ci, okC := byOut[cur]; okC && !removed[ci] && g.Nodes[ci].OpType == "Cast" && uses[cur] == 1 {
+				cn := g.Nodes[ci]
+				inVI, ok1 := si.Values[cn.Inputs[0]]
+				outVI, ok2 := si.Values[cur]
+				if ok1 && ok2 && inVI.DataType == outVI.DataType && inVI.DataType == onnx.DTypeFloat {
+					castIdx = ci
+					cur = cn.Inputs[0]
+				}
+			}
+			if uses[cur] != 1 {
+				continue
+			}
+			addIdx, okP := byOut[cur]
+			if !okP || addIdx >= i || removed[addIdx] {
+				continue
+			}
+			add := g.Nodes[addIdx]
+			if add.OpType != "Add" || len(add.Inputs) != 2 || len(add.Outputs) != 1 {
+				continue
+			}
+			aName, bName := add.Inputs[0], add.Inputs[1]
+			aVI, okA := si.Values[aName]
+			bVI, okB := si.Values[bName]
+			oVI, okO := si.Values[cur]
+			if !okA || !okB || !okO || len(oVI.Shape) != 4 || len(aVI.Shape) != 4 || len(bVI.Shape) != 4 {
+				continue
+			}
+			// Expect one input full shape [B, H, Q, D] and the other broadcast mask [B, 1, 1, D].
+			isFull := func(s []int64) bool {
+				return s[0] == oVI.Shape[0] && s[1] == oVI.Shape[1] && s[2] == oVI.Shape[2] && s[3] == oVI.Shape[3]
+			}
+			isMask := func(s []int64) bool {
+				return s[0] == oVI.Shape[0] && s[1] == 1 && s[2] == 1 && s[3] == oVI.Shape[3]
+			}
+			var qk, mask string
+			if isFull(aVI.Shape) && isMask(bVI.Shape) {
+				qk, mask = aName, bName
+			} else if isFull(bVI.Shape) && isMask(aVI.Shape) {
+				qk, mask = bName, aName
+			} else {
+				continue
+			}
+			n.Inputs = []string{qk, mask}
+			if n.Attrs == nil {
+				n.Attrs = make(map[string]*onnx.Attribute, 1)
+			}
+			n.Attrs[attrFusedMask] = &onnx.Attribute{Name: attrFusedMask, Type: onnx.AttrInt, I: 1}
+			removed[addIdx] = true
+			if castIdx >= 0 {
+				removed[castIdx] = true
+			}
+			stats.SoftmaxMask++
+		}
+		stats.RemovedNodes += compactNodes(g, removed)
+	}
+
+	// Pass 9: Fold scalar Mul constants into adjacent MatMul weights (Transformer attention scale).
+	// Pattern A: MatMul(x, W) -> Reshape -> Transpose -> Mul(scalar)
+	// Pattern B: Mul(x, scalar) -> Transpose -> Reshape -> MatMul(h, W)
+	{
+		uses := buildUseCounts(g)
+		byOut, consumers := buildNodeIndex(g)
+		removed := make([]bool, len(g.Nodes))
+		scaleInit := func(wName string, scale float32) bool {
+			if uses[wName] != 1 {
+				return false
+			}
+			t, ok := si.Constants[wName]
+			if !ok || t.DataType != onnx.DTypeFloat {
+				return false
+			}
+			fs, err := t.AsFloat32()
+			if err != nil {
+				return false
+			}
+			scaled := make([]float32, len(fs))
+			for k, v := range fs {
+				scaled[k] = v * scale
+			}
+			raw := make([]byte, len(scaled)*4)
+			for k, v := range scaled {
+				binary.LittleEndian.PutUint32(raw[k*4:k*4+4], math.Float32bits(v))
+			}
+			nt := &onnx.Tensor{
+				Name:     t.Name,
+				Dims:     t.Dims,
+				DataType: onnx.DTypeFloat,
+				RawData:  raw,
+			}
+			found := false
+			for idx, init := range g.Initializers {
+				if init.Name == wName {
+					g.Initializers[idx] = nt
+					found = true
+					break
+				}
+			}
+			if !found {
+				return false
+			}
+			si.Constants[wName] = nt
+			return true
+		}
+		getScalarConst := func(name string) (float32, bool) {
+			t, ok := si.Constants[name]
+			if !ok || t.DataType != onnx.DTypeFloat || t.NumElements() != 1 {
+				return 0, false
+			}
+			fs, err := t.AsFloat32()
+			if err != nil || len(fs) != 1 {
+				return 0, false
+			}
+			return fs[0], true
+		}
+
+		for i, n := range g.Nodes {
+			if removed[i] || n.OpType != "Mul" || len(n.Inputs) != 2 || len(n.Outputs) != 1 {
+				continue
+			}
+			var xName string
+			var scale float32
+			if s, ok := getScalarConst(n.Inputs[1]); ok {
+				xName, scale = n.Inputs[0], s
+			} else if s, ok := getScalarConst(n.Inputs[0]); ok {
+				xName, scale = n.Inputs[1], s
+			} else {
+				continue
+			}
+
+			// Pattern A: MatMul(x, W) [-> Reshape/Transpose]* -> Mul(scalar)
+			matched := false
+			cur := xName
+			for hops := 0; hops < 4; hops++ {
+				if uses[cur] != 1 {
+					break
+				}
+				pIdx, okP := byOut[cur]
+				if !okP || removed[pIdx] {
+					break
+				}
+				pn := g.Nodes[pIdx]
+				if pn.OpType == "Reshape" || pn.OpType == "Transpose" || pn.OpType == "Identity" {
+					cur = pn.Inputs[0]
+					continue
+				}
+				if pn.OpType == "MatMul" && len(pn.Inputs) == 2 && scaleInit(pn.Inputs[1], scale) {
+					// Bypass Mul: point consumers of Mul output directly at xName (or rename Mul output).
+					mulOut := n.Outputs[0]
+					for _, cIdx := range consumers[mulOut] {
+						cn := g.Nodes[cIdx]
+						for k := range cn.Inputs {
+							if cn.Inputs[k] == mulOut {
+								cn.Inputs[k] = xName
+							}
+						}
+					}
+					for k := range g.Outputs {
+						if g.Outputs[k].Name == mulOut {
+							g.Outputs[k].Name = xName
+						}
+					}
+					removed[i] = true
+					stats.FoldedMulScale++
+					matched = true
+				}
+				break
+			}
+			if matched {
+				continue
+			}
+
+			// Pattern B: Mul(x, scalar) [-> Transpose/Reshape]* -> MatMul(h, W)
+			curOut := n.Outputs[0]
+			for hops := 0; hops < 4; hops++ {
+				if uses[curOut] != 1 || len(consumers[curOut]) != 1 {
+					break
+				}
+				cIdx := consumers[curOut][0]
+				if removed[cIdx] {
+					break
+				}
+				cn := g.Nodes[cIdx]
+				if cn.OpType == "Reshape" || cn.OpType == "Transpose" || cn.OpType == "Identity" {
+					curOut = cn.Outputs[0]
+					continue
+				}
+				if cn.OpType == "MatMul" && len(cn.Inputs) >= 2 && cn.Inputs[0] == curOut && scaleInit(cn.Inputs[1], scale) {
+					mulOut := n.Outputs[0]
+					for _, c2 := range consumers[mulOut] {
+						c2n := g.Nodes[c2]
+						for k := range c2n.Inputs {
+							if c2n.Inputs[k] == mulOut {
+								c2n.Inputs[k] = xName
+							}
+						}
+					}
+					removed[i] = true
+					stats.FoldedMulScale++
+				}
+				break
+			}
 		}
 		stats.RemovedNodes += compactNodes(g, removed)
 	}

@@ -307,9 +307,12 @@ type Pipelines struct {
 	resizeF16             *vk.ComputePipeline
 	pad2d      *vk.ComputePipeline
 	maxPool3x3 *vk.ComputePipeline
-	layerNorm    *vk.ComputePipeline
-	softmax      *vk.ComputePipeline
-	softmaxTopK5 *vk.ComputePipeline
+	layerNorm         *vk.ComputePipeline
+	layerNormW32      *vk.ComputePipeline
+	layerNormV4D512W32 *vk.ComputePipeline
+	softmax           *vk.ComputePipeline
+	softmaxD128W32    *vk.ComputePipeline
+	softmaxTopK5      *vk.ComputePipeline
 	unpackBGRU8  *vk.ComputePipeline
 	packDetPeaks *vk.ComputePipeline
 	transpose    *vk.ComputePipeline
@@ -427,6 +430,33 @@ func NewPipelines(ctx *vk.Context) (*Pipelines, error) {
 	p.named = append(p.named, reduceMeanV4In16Pipe)
 	p.reduceMeanV4In16 = reduceMeanV4In16Pipe
 
+	layerNormW32Pipe, err := ctx.CreateComputePipeline(spirv.BuildLayerNormWave32(), uint32(unsafe.Sizeof(spirv.LayerNormPC{})), 32)
+	if err != nil {
+		p.Close()
+		return nil, fmt.Errorf("compile pipeline layernorm_w32: %w", err)
+	}
+	ctx.SetPipelineName(layerNormW32Pipe, "layernorm_w32")
+	p.named = append(p.named, layerNormW32Pipe)
+	p.layerNormW32 = layerNormW32Pipe
+
+	layerNormD512Pipe, err := ctx.CreateComputePipeline(spirv.BuildLayerNormVec4D512Wave32(), uint32(unsafe.Sizeof(spirv.LayerNormPC{})), 32)
+	if err != nil {
+		p.Close()
+		return nil, fmt.Errorf("compile pipeline layernorm_v4_d512_w32: %w", err)
+	}
+	ctx.SetPipelineName(layerNormD512Pipe, "layernorm_v4_d512_w32")
+	p.named = append(p.named, layerNormD512Pipe)
+	p.layerNormV4D512W32 = layerNormD512Pipe
+
+	softmaxD128Pipe, err := ctx.CreateComputePipeline(spirv.BuildSoftmaxLastAxisD128Wave32(), uint32(unsafe.Sizeof(spirv.SoftmaxPC{})), 32)
+	if err != nil {
+		p.Close()
+		return nil, fmt.Errorf("compile pipeline softmax_d128_w32: %w", err)
+	}
+	ctx.SetPipelineName(softmaxD128Pipe, "softmax_d128_w32")
+	p.named = append(p.named, softmaxD128Pipe)
+	p.softmaxD128W32 = softmaxD128Pipe
+
 	topKPipe, err := ctx.CreateComputePipeline(spirv.BuildSoftmaxTopK5(), uint32(unsafe.Sizeof(spirv.SoftmaxTopK5PC{})), 32)
 	if err != nil {
 		p.Close()
@@ -537,7 +567,7 @@ func (p *Pipelines) Close() {
 		p.conv3x3F16SplitK_64_In16, p.conv3x3F16SplitK_128_In16, p.conv3x3F16SplitK_64x128_In16,
 		p.reduceSplitK, p.reduceSplitKV4, p.reduceSplitKV4F16, p.conv3x3SmallM, p.conv3x3SmallMT16, p.conv3x3SmallMT16In16, p.castF16Pad, p.castF16PadV4, p.im2col3x3F16, p.rowGemvF16,
 		p.gemv, p.gemvV4, p.gemvV4W32, p.im2col3x3, p.dwConv3x3, p.dwConv3x3Tile16, p.dwConv3x3Tile24, p.dwConv3x3Tile24F16, p.chanAffine, p.chanAffineV4, p.chanAffineV4F16, p.chanAffineV4Out16, p.reduceMean, p.reduceMeanV4, p.reduceMeanV4In16,
-		p.resize, p.resizeF16, p.pad2d, p.maxPool3x3, p.layerNorm, p.softmax, p.softmaxTopK5,
+		p.resize, p.resizeF16, p.pad2d, p.maxPool3x3, p.layerNorm, p.layerNormW32, p.layerNormV4D512W32, p.softmax, p.softmaxD128W32, p.softmaxTopK5,
 		p.unpackBGRU8, p.packDetPeaks,
 		p.transpose, p.modI64, p.gatherA0, p.gatherSc,
 	} {
@@ -2350,31 +2380,72 @@ func (s *Session) recordNodes(
 			xVI := si.Values[n.Inputs[0]]
 			D := uint32(xVI.Shape[len(xVI.Shape)-1])
 			rows := outN / D
+			xL := locOf(n.Inputs[0])
+			gL := locOf(n.Inputs[1])
+			bL := locOf(n.Inputs[2])
+			var addBDA uint64
+			var addR memRange
+			reads := []memRange{tRange(n.Inputs[0]), tRange(n.Inputs[1]), tRange(n.Inputs[2])}
+			if n.AttrInt(attrFusedAdd, 0) != 0 && len(n.Inputs) >= 4 && n.Inputs[3] != "" {
+				addBDA = locOf(n.Inputs[3]).bda
+				addR = tRange(n.Inputs[3])
+				reads = append(reads, addR)
+			}
 			pc := spirv.LayerNormPC{
-				AddrX:     locOf(n.Inputs[0]).bda,
-				AddrGamma: locOf(n.Inputs[1]).bda,
-				AddrBeta:  locOf(n.Inputs[2]).bda,
+				AddrX:     xL.bda,
+				AddrGamma: gL.bda,
+				AddrBeta:  bL.bda,
 				AddrY:     outL.bda,
 				Rows:      rows, D: D, Eps: n.AttrFloat("epsilon", 1e-5),
+				AddrAdd: addBDA,
 			}
 			if prof != nil {
-				prof.SetDetail(fmt.Sprintf("ln[R=%d,D=%d]", rows, D), 0, uint64(outN)*8+uint64(D)*8)
+				addB := uint64(0)
+				if addBDA != 0 {
+					addB = uint64(outN) * 4
+				}
+				prof.SetDetail(fmt.Sprintf("ln[R=%d,D=%d]", rows, D), 0, uint64(outN)*8+uint64(D)*8+addB)
 			}
-			beforeDispatch([]memRange{tRange(n.Inputs[0]), tRange(n.Inputs[1]), tRange(n.Inputs[2])}, []memRange{outR})
-			ctx.CmdBindDispatch(cb, p.layerNorm, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), rows, 1, 1)
+			beforeDispatch(reads, []memRange{outR})
+			if D == 512 && xL.bda%16 == 0 && gL.bda%16 == 0 && bL.bda%16 == 0 && outL.bda%16 == 0 && (addBDA == 0 || addBDA%16 == 0) {
+				ctx.CmdBindDispatch(cb, p.layerNormV4D512W32, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), rows, 1, 1)
+			} else {
+				ctx.CmdBindDispatch(cb, p.layerNormW32, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), rows, 1, 1)
+			}
 
 		case "Softmax":
 			xVI := si.Values[n.Inputs[0]]
 			D := uint32(xVI.Shape[len(xVI.Shape)-1])
 			rows := outN / D
+			var maskBDA uint64
+			var rowsPerMask uint32
+			reads := []memRange{tRange(n.Inputs[0])}
+			if n.AttrInt(attrFusedMask, 0) != 0 && len(n.Inputs) >= 2 && n.Inputs[1] != "" {
+				maskVI := si.Values[n.Inputs[1]]
+				maskBDA = locOf(n.Inputs[1]).bda
+				maskRows := uint32(numElems(maskVI.Shape)) / D
+				if maskRows > 0 {
+					rowsPerMask = rows / maskRows
+				}
+				reads = append(reads, tRange(n.Inputs[1]))
+			}
 			pc := spirv.SoftmaxPC{
 				AddrX: locOf(n.Inputs[0]).bda, AddrY: outL.bda, Rows: rows, D: D,
+				AddrMask: maskBDA, RowsPerMask: rowsPerMask,
 			}
 			if prof != nil {
-				prof.SetDetail(fmt.Sprintf("softmax[R=%d,D=%d]", rows, D), 0, uint64(outN)*8)
+				maskB := uint64(0)
+				if maskBDA != 0 {
+					maskB = uint64(numElems(si.Values[n.Inputs[1]].Shape)) * 4
+				}
+				prof.SetDetail(fmt.Sprintf("softmax[R=%d,D=%d]", rows, D), 0, uint64(outN)*8+maskB)
 			}
-			beforeDispatch([]memRange{tRange(n.Inputs[0])}, []memRange{outR})
-			ctx.CmdBindDispatch(cb, p.softmax, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), rows, 1, 1)
+			beforeDispatch(reads, []memRange{outR})
+			if D <= 128 {
+				ctx.CmdBindDispatch(cb, p.softmaxD128W32, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), rows, 1, 1)
+			} else {
+				ctx.CmdBindDispatch(cb, p.softmax, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), rows, 1, 1)
+			}
 
 		case "Transpose":
 			inVI := si.Values[n.Inputs[0]]

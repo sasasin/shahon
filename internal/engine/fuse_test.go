@@ -227,6 +227,54 @@ func TestFuseGraphPatterns(t *testing.T) {
 			t.Fatalf("expected ConvRes=0 when skip is produced after Conv, got %+v nodes=%d", st, len(g.Nodes))
 		}
 	})
+
+	t.Run("TransformerLNAddSoftmaxMaskAndMulScale", func(t *testing.T) {
+		wq := &onnx.Tensor{Name: "wq", Dims: []int64{2, 2}, DataType: onnx.DTypeFloat, FloatData: []float32{2, 4, 6, 8}}
+		wo := &onnx.Tensor{Name: "wo", Dims: []int64{2, 2}, DataType: onnx.DTypeFloat, FloatData: []float32{1, 2, 3, 4}}
+		scQ := scalarF32Tensor("scQ", 0.5)
+		scO := scalarF32Tensor("scO", 2.0)
+		g := &onnx.Graph{
+			Initializers: []*onnx.Tensor{wq, wo},
+			Nodes: []*onnx.Node{
+				{OpType: "MatMul", Inputs: []string{"x", "wq"}, Outputs: []string{"mmq"}},
+				{OpType: "Reshape", Inputs: []string{"mmq"}, Outputs: []string{"rq"}},
+				{OpType: "Transpose", Inputs: []string{"rq"}, Outputs: []string{"tq"}},
+				{OpType: "Mul", Inputs: []string{"tq", "scQ"}, Outputs: []string{"q_scaled"}},
+				{OpType: "Add", Inputs: []string{"q_scaled", "mask"}, Outputs: []string{"qk_m"}},
+				{OpType: "Cast", Inputs: []string{"qk_m"}, Outputs: []string{"qk_c"}},
+				{OpType: "Softmax", Inputs: []string{"qk_c"}, Outputs: []string{"sm"}},
+				{OpType: "Mul", Inputs: []string{"sm", "scO"}, Outputs: []string{"sm_s"}},
+				{OpType: "Transpose", Inputs: []string{"sm_s"}, Outputs: []string{"ts"}},
+				{OpType: "Reshape", Inputs: []string{"ts"}, Outputs: []string{"rs"}},
+				{OpType: "MatMul", Inputs: []string{"rs", "wo"}, Outputs: []string{"mmo"}},
+				{OpType: "Add", Inputs: []string{"mmo", "x"}, Outputs: []string{"ln_in"}},
+				{OpType: "LayerNormalization", Inputs: []string{"ln_in", "gamma", "beta"}, Outputs: []string{"out"}},
+			},
+			Outputs: []onnx.ValueInfo{{Name: "out"}},
+		}
+		sh4 := []int64{1, 2, 4, 4}
+		maskSh := []int64{1, 1, 1, 4}
+		si := makeTestSI(map[string][]int64{
+			"x": sh4, "wq": {2, 2}, "wo": {2, 2}, "scQ": {1}, "scO": {1},
+			"mmq": sh4, "rq": sh4, "tq": sh4, "q_scaled": sh4,
+			"mask": maskSh, "qk_m": sh4, "qk_c": sh4, "sm": sh4,
+			"sm_s": sh4, "ts": sh4, "rs": sh4, "mmo": sh4,
+			"ln_in": sh4, "gamma": {4}, "beta": {4}, "out": sh4,
+		}, map[string]*onnx.Tensor{"wq": wq, "wo": wo, "scQ": scQ, "scO": scO})
+
+		st := FuseGraph(g, si)
+		if st.LNAdd != 1 || st.SoftmaxMask != 1 || st.FoldedMulScale != 2 {
+			t.Fatalf("unexpected Transformer fusion stats: %+v", st)
+		}
+		wqGot, _ := si.Constants["wq"].AsFloat32()
+		woGot, _ := si.Constants["wo"].AsFloat32()
+		if wqGot[0] != 1 || wqGot[3] != 4 {
+			t.Fatalf("expected wq scaled by 0.5, got %v", wqGot)
+		}
+		if woGot[0] != 2 || woGot[3] != 8 {
+			t.Fatalf("expected wo scaled by 2.0, got %v", woGot)
+		}
+	})
 }
 
 func TestPlanConcatZeroCopy(t *testing.T) {

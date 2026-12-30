@@ -808,7 +808,7 @@ func BuildMaxPool3x3() []uint32 {
 	return kb.EndMain()
 }
 
-// LayerNormPC is the push-constant layout for BuildLayerNorm (44 bytes).
+// LayerNormPC is the push-constant layout for BuildLayerNorm (56 bytes).
 type LayerNormPC struct {
 	AddrX     uint64
 	AddrGamma uint64
@@ -817,12 +817,18 @@ type LayerNormPC struct {
 	Rows      uint32
 	D         uint32
 	Eps       float32
+	Pad0      uint32
+	AddrAdd   uint64 // optional [Rows, D] FP32 residual added before norm (0 = disabled)
 }
 
 // BuildLayerNorm normalizes each row of length D with one workgroup (64 threads) per row.
 func BuildLayerNorm() []uint32 {
-	types := []uint32{PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU32, PCTypeU32, PCTypeF32}
-	offsets := []uint32{0, 8, 16, 24, 32, 36, 40}
+	types := []uint32{
+		PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64,
+		PCTypeU32, PCTypeU32, PCTypeF32, PCTypeU32,
+		PCTypeU64,
+	}
+	offsets := []uint32{0, 8, 16, 24, 32, 36, 40, 44, 48}
 	kb := NewKernelBuilder(64, types, offsets, false)
 	smem, ptrS := kb.DeclareWorkgroupF32(64)
 	kb.BeginMain(64)
@@ -833,15 +839,27 @@ func BuildLayerNorm() []uint32 {
 	yBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(3, kb.TU64))
 	D := kb.LoadPC(5, kb.TU32)
 	eps := kb.LoadPC(6, kb.TF32)
+	addAddr := kb.LoadPC(8, kb.TU64)
+	hasAdd := kb.u64NonZero(addAddr)
+	addBuf := kb.U64ToBuf(kb.PtrBufF32, addAddr)
 	row := kb.WGIdX()
 	lid := kb.LocalIdx()
 	base := kb.IMul(row, D)
 	c64 := kb.M.ConstantU32(kb.TU32, 64)
 	dF := kb.U32ToF32(D)
 
+	loadVal := func(idx uint32) uint32 {
+		v := kb.DeclareLocal(kb.TF32)
+		kb.StoreLocal(v, kb.LoadF32(xBuf, idx))
+		kb.If(hasAdd, func() {
+			kb.StoreLocal(v, kb.FAdd(kb.LoadLocal(kb.TF32, v), kb.LoadF32(addBuf, idx)))
+		})
+		return kb.LoadLocal(kb.TF32, v)
+	}
+
 	// Mean
 	s := kb.ForU32Accum(lid, D, c64, kb.CF0, func(i, acc uint32) uint32 {
-		return kb.FAdd(acc, kb.LoadF32(xBuf, kb.IAdd(base, i)))
+		return kb.FAdd(acc, loadVal(kb.IAdd(base, i)))
 	})
 	kb.StoreSharedF32(smem, ptrS, lid, s)
 	kb.WorkgroupBarrier()
@@ -857,7 +875,7 @@ func BuildLayerNorm() []uint32 {
 
 	// Variance
 	vs := kb.ForU32Accum(lid, D, c64, kb.CF0, func(i, acc uint32) uint32 {
-		diff := kb.FSub(kb.LoadF32(xBuf, kb.IAdd(base, i)), mean)
+		diff := kb.FSub(loadVal(kb.IAdd(base, i)), mean)
 		return kb.FMA(diff, diff, acc)
 	})
 	kb.StoreSharedF32(smem, ptrS, lid, vs)
@@ -873,38 +891,67 @@ func BuildLayerNorm() []uint32 {
 
 	kb.ForU32(lid, D, c64, func(i uint32) {
 		idx := kb.IAdd(base, i)
-		norm := kb.FMul(kb.FSub(kb.LoadF32(xBuf, idx), mean), invStd)
+		norm := kb.FMul(kb.FSub(loadVal(idx), mean), invStd)
 		out := kb.FMA(norm, kb.LoadF32(gBuf, i), kb.LoadF32(bBuf, i))
 		kb.StoreF32(yBuf, idx, out)
 	})
 	return kb.EndMain()
 }
 
-// SoftmaxPC is the push-constant layout for BuildSoftmaxLastAxis (24 bytes).
+// SoftmaxPC is the push-constant layout for BuildSoftmaxLastAxis (40 bytes).
 type SoftmaxPC struct {
-	AddrX uint64
-	AddrY uint64
-	Rows  uint32
-	D     uint32
+	AddrX       uint64
+	AddrY       uint64
+	Rows        uint32
+	D           uint32
+	AddrMask    uint64 // optional [Rows/RowsPerMask, D] FP32 mask added before softmax (0 = disabled)
+	RowsPerMask uint32
+	Pad0        uint32
 }
 
 // BuildSoftmaxLastAxis computes numerically stable Softmax along the last axis (64 threads/row).
 func BuildSoftmaxLastAxis() []uint32 {
-	kb := NewKernelBuilder(64, []uint32{PCTypeU64, PCTypeU64, PCTypeU32, PCTypeU32}, []uint32{0, 8, 16, 20}, false)
+	types := []uint32{
+		PCTypeU64, PCTypeU64, PCTypeU32, PCTypeU32,
+		PCTypeU64, PCTypeU32, PCTypeU32,
+	}
+	offsets := []uint32{0, 8, 16, 20, 24, 32, 36}
+	kb := NewKernelBuilder(64, types, offsets, false)
 	smem, ptrS := kb.DeclareWorkgroupF32(64)
 	kb.BeginMain(64)
 
 	xBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(0, kb.TU64))
 	yBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(1, kb.TU64))
 	D := kb.LoadPC(3, kb.TU32)
+	maskAddr := kb.LoadPC(4, kb.TU64)
+	rowsPerMask := kb.LoadPC(5, kb.TU32)
+	hasMask := kb.u64NonZero(maskAddr)
+	maskBuf := kb.U64ToBuf(kb.PtrBufF32, maskAddr)
 	row := kb.WGIdX()
 	lid := kb.LocalIdx()
 	base := kb.IMul(row, D)
 	c64 := kb.M.ConstantU32(kb.TU32, 64)
 	negInf := kb.M.ConstantF32(kb.TF32, float32(math.Inf(-1)))
 
+	mBaseVar := kb.DeclareLocal(kb.TU32)
+	kb.StoreLocal(mBaseVar, kb.C0)
+	kb.If(hasMask, func() {
+		safeRPM := kb.Select(kb.TU32, kb.INe(rowsPerMask, kb.C0), rowsPerMask, kb.C1)
+		kb.StoreLocal(mBaseVar, kb.IMul(kb.UDiv(row, safeRPM), D))
+	})
+	mBase := kb.LoadLocal(kb.TU32, mBaseVar)
+
+	loadVal := func(i uint32) uint32 {
+		v := kb.DeclareLocal(kb.TF32)
+		kb.StoreLocal(v, kb.LoadF32(xBuf, kb.IAdd(base, i)))
+		kb.If(hasMask, func() {
+			kb.StoreLocal(v, kb.FAdd(kb.LoadLocal(kb.TF32, v), kb.LoadF32(maskBuf, kb.IAdd(mBase, i))))
+		})
+		return kb.LoadLocal(kb.TF32, v)
+	}
+
 	mx := kb.ForU32Accum(lid, D, c64, negInf, func(i, acc uint32) uint32 {
-		return kb.FMax(acc, kb.LoadF32(xBuf, kb.IAdd(base, i)))
+		return kb.FMax(acc, loadVal(i))
 	})
 	kb.StoreSharedF32(smem, ptrS, lid, mx)
 	kb.WorkgroupBarrier()
@@ -921,7 +968,7 @@ func BuildSoftmaxLastAxis() []uint32 {
 	safeMax := kb.Select(kb.TF32, allNegInf, kb.CF0, rowMax)
 
 	es := kb.ForU32Accum(lid, D, c64, kb.CF0, func(i, acc uint32) uint32 {
-		v := kb.Select(kb.TF32, allNegInf, kb.CF0, kb.Exp(kb.FSub(kb.LoadF32(xBuf, kb.IAdd(base, i)), safeMax)))
+		v := kb.Select(kb.TF32, allNegInf, kb.CF0, kb.Exp(kb.FSub(loadVal(i), safeMax)))
 		return kb.FAdd(acc, v)
 	})
 	kb.StoreSharedF32(smem, ptrS, lid, es)
@@ -938,7 +985,7 @@ func BuildSoftmaxLastAxis() []uint32 {
 
 	kb.ForU32(lid, D, c64, func(i uint32) {
 		idx := kb.IAdd(base, i)
-		v := kb.Select(kb.TF32, allNegInf, kb.CF0, kb.Exp(kb.FSub(kb.LoadF32(xBuf, idx), safeMax)))
+		v := kb.Select(kb.TF32, allNegInf, kb.CF0, kb.Exp(kb.FSub(loadVal(i), safeMax)))
 		kb.StoreF32(yBuf, idx, kb.FMul(v, invSum))
 	})
 	return kb.EndMain()
