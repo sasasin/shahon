@@ -1039,21 +1039,18 @@ func BuildGEMVVec4Wave32() []uint32 {
 
 // buildGEMVVec4F16 generates a 128-bit LoadVec4U32 (8 FP16 weights per load) GEMV kernel
 // with FP32 activations and FP32 accumulation for N == 1 and K % 8 == 0.
-func buildGEMVVec4F16(singleWave bool) []uint32 {
-	localX := uint32(256)
-	if singleWave {
-		localX = 32
-	}
+// Uses LDS tree reduction without subgroup ops (avoids RADV's 96-VGPR subgroup floor -> W/SM=32).
+//   - multiRow=false: 1 row/WG, local_size_x = 128 (for K > 256). Dispatch: gx = M.
+//   - multiRow=true:  4 rows/WG (32 threads/row), local_size_x = 128 (for K <= 256). Dispatch: gx = (M+3)/4.
+func buildGEMVVec4F16(multiRow bool) []uint32 {
+	const localX = uint32(128)
 	types := []uint32{
 		PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64,
 		PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32,
 	}
 	offsets := []uint32{0, 8, 16, 24, 32, 36, 40, 44}
-	kb := NewKernelBuilder(localX, types, offsets, true)
-	var smem, ptrS uint32
-	if !singleWave {
-		smem, ptrS = kb.DeclareWorkgroupF32(8)
-	}
+	kb := NewKernelBuilder(localX, types, offsets, false)
+	smem, ptrS := kb.DeclareWorkgroupF32(localX)
 	kb.BeginMain(localX)
 
 	aV4 := kb.U64ToBuf(kb.PtrBufVec4U32, kb.LoadPC(0, kb.TU64))
@@ -1065,18 +1062,28 @@ func buildGEMVVec4F16(singleWave bool) []uint32 {
 	hasBias := kb.LoadPC(6, kb.TU32)
 	actMode := kb.LoadPC(7, kb.TU32)
 
-	m := kb.WGIdX()
 	lid := kb.LocalIdx()
-	lane := kb.SubLane()
 	k8 := kb.Shr(K, kb.C3)
-	step := kb.M.ConstantU32(kb.TU32, localX)
-	start := lid
-	if singleWave {
+
+	var m, start, step, lane uint32
+	if multiRow {
+		rowInWG := kb.Shr(lid, kb.C5) // 0..3
+		lane = kb.BitAnd(lid, kb.M.ConstantU32(kb.TU32, 31))
+		m = kb.IAdd(kb.Shl(kb.WGIdX(), kb.C2), rowInWG)
 		start = lane
+		step = kb.C32
+	} else {
+		lane = lid
+		m = kb.WGIdX()
+		start = lid
+		step = kb.M.ConstantU32(kb.TU32, localX)
 	}
 
-	dotLoop := func(rowBase uint32) uint32 {
-		return kb.ForU32Accum(start, k8, step, kb.CF0, func(i, acc uint32) uint32 {
+	part := kb.DeclareLocal(kb.TF32)
+	kb.StoreLocal(part, kb.CF0)
+	kb.If(kb.ULt(m, M), func() {
+		rowBase := kb.IMul(m, k8)
+		s := kb.ForU32Accum(start, k8, step, kb.CF0, func(i, acc uint32) uint32 {
 			av := kb.LoadVec4U32(aV4, kb.IAdd(rowBase, i))
 			i2 := kb.Shl(i, kb.C1)
 			xv0 := kb.LoadVec4F32(xV4, i2)
@@ -1094,51 +1101,107 @@ func buildGEMVVec4F16(singleWave bool) []uint32 {
 			a = kb.FMA(w6, kb.Extract(kb.TF32, xv1, 2), a)
 			return kb.FMA(w7, kb.Extract(kb.TF32, xv1, 3), a)
 		})
-	}
+		kb.StoreLocal(part, s)
+	})
+	kb.StoreSharedF32(smem, ptrS, lid, kb.LoadLocal(kb.TF32, part))
+	kb.WorkgroupBarrier()
 
-	if singleWave {
-		kb.If(kb.ULt(m, M), func() {
-			total := kb.SubgroupFAdd(dotLoop(kb.IMul(m, k8)))
-			kb.If(kb.IEq(lane, kb.C0), func() {
-				acc := kb.DeclareLocal(kb.TF32)
-				kb.StoreLocal(acc, total)
-				kb.If(kb.INe(hasBias, kb.C0), func() {
-					kb.StoreLocal(acc, kb.FAdd(kb.LoadLocal(kb.TF32, acc), kb.LoadF32(biasBuf, m)))
-				})
-				kb.StoreF32(yBuf, m, kb.applyActivation(kb.LoadLocal(kb.TF32, acc), actMode))
-			})
-		})
-	} else {
-		subID := kb.Shr(lid, kb.C5)
-		kb.If(kb.ULt(m, M), func() {
-			sSum := kb.SubgroupFAdd(dotLoop(kb.IMul(m, k8)))
-			kb.If(kb.IEq(lane, kb.C0), func() {
-				kb.StoreSharedF32(smem, ptrS, subID, sSum)
-			})
-		})
-		kb.WorkgroupBarrier()
-		kb.If(kb.LogAnd(kb.ULt(m, M), kb.IEq(lid, kb.C0)), func() {
-			total := kb.LoadSharedF32(smem, ptrS, kb.C0)
-			for k := uint32(1); k < 8; k++ {
-				total = kb.FAdd(total, kb.LoadSharedF32(smem, ptrS, kb.M.ConstantU32(kb.TU32, k)))
-			}
-			acc := kb.DeclareLocal(kb.TF32)
-			kb.StoreLocal(acc, total)
-			kb.If(kb.INe(hasBias, kb.C0), func() {
-				kb.StoreLocal(acc, kb.FAdd(kb.LoadLocal(kb.TF32, acc), kb.LoadF32(biasBuf, m)))
-			})
-			kb.StoreF32(yBuf, m, kb.applyActivation(kb.LoadLocal(kb.TF32, acc), actMode))
-		})
+	initStride := uint32(localX / 2)
+	if multiRow {
+		initStride = 16
 	}
+	for stride := initStride; stride >= 1; stride >>= 1 {
+		cs := kb.M.ConstantU32(kb.TU32, stride)
+		kb.If(kb.ULt(lane, cs), func() {
+			s := kb.FAdd(kb.LoadSharedF32(smem, ptrS, lid), kb.LoadSharedF32(smem, ptrS, kb.IAdd(lid, cs)))
+			kb.StoreSharedF32(smem, ptrS, lid, s)
+		})
+		if stride > 1 {
+			kb.WorkgroupBarrier()
+		}
+	}
+	kb.If(kb.LogAnd(kb.ULt(m, M), kb.IEq(lane, kb.C0)), func() {
+		acc := kb.DeclareLocal(kb.TF32)
+		kb.StoreLocal(acc, kb.LoadSharedF32(smem, ptrS, lid))
+		kb.If(kb.INe(hasBias, kb.C0), func() {
+			kb.StoreLocal(acc, kb.FAdd(kb.LoadLocal(kb.TF32, acc), kb.LoadF32(biasBuf, m)))
+		})
+		kb.StoreF32(yBuf, m, kb.applyActivation(kb.LoadLocal(kb.TF32, acc), actMode))
+	})
 	return kb.EndMain()
 }
 
-// BuildGEMVVec4F16 uses 256 threads with 8 FP16 weights per LoadVec4U32 (for K > 256, K % 8 == 0).
+// BuildGEMVVec4F16 uses 256 threads/row with 8 FP16 weights per LoadVec4U32 (for K > 256, K % 8 == 0).
 func BuildGEMVVec4F16() []uint32 {
-	return buildGEMVVec4F16(false)
+	const localX = uint32(256)
+	types := []uint32{
+		PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64,
+		PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32,
+	}
+	offsets := []uint32{0, 8, 16, 24, 32, 36, 40, 44}
+	kb := NewKernelBuilder(localX, types, offsets, true)
+	smem, ptrS := kb.DeclareWorkgroupF32(8)
+	kb.BeginMain(localX)
+
+	aV4 := kb.U64ToBuf(kb.PtrBufVec4U32, kb.LoadPC(0, kb.TU64))
+	xV4 := kb.U64ToBuf(kb.PtrBufVec4F32, kb.LoadPC(1, kb.TU64))
+	biasBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(2, kb.TU64))
+	yBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(3, kb.TU64))
+	M := kb.LoadPC(4, kb.TU32)
+	K := kb.LoadPC(5, kb.TU32)
+	hasBias := kb.LoadPC(6, kb.TU32)
+	actMode := kb.LoadPC(7, kb.TU32)
+
+	m := kb.WGIdX()
+	lid := kb.LocalIdx()
+	lane := kb.SubLane()
+	subID := kb.Shr(lid, kb.C5)
+	k8 := kb.Shr(K, kb.C3)
+	step := kb.M.ConstantU32(kb.TU32, localX)
+
+	kb.If(kb.ULt(m, M), func() {
+		rowBase := kb.IMul(m, k8)
+		s := kb.ForU32Accum(lid, k8, step, kb.CF0, func(i, acc uint32) uint32 {
+			av := kb.LoadVec4U32(aV4, kb.IAdd(rowBase, i))
+			i2 := kb.Shl(i, kb.C1)
+			xv0 := kb.LoadVec4F32(xV4, i2)
+			xv1 := kb.LoadVec4F32(xV4, kb.IAdd(i2, kb.C1))
+			w0, w1 := kb.unpackHalf2(kb.Extract(kb.TU32, av, 0))
+			w2, w3 := kb.unpackHalf2(kb.Extract(kb.TU32, av, 1))
+			w4, w5 := kb.unpackHalf2(kb.Extract(kb.TU32, av, 2))
+			w6, w7 := kb.unpackHalf2(kb.Extract(kb.TU32, av, 3))
+			a := kb.FMA(w0, kb.Extract(kb.TF32, xv0, 0), acc)
+			a = kb.FMA(w1, kb.Extract(kb.TF32, xv0, 1), a)
+			a = kb.FMA(w2, kb.Extract(kb.TF32, xv0, 2), a)
+			a = kb.FMA(w3, kb.Extract(kb.TF32, xv0, 3), a)
+			a = kb.FMA(w4, kb.Extract(kb.TF32, xv1, 0), a)
+			a = kb.FMA(w5, kb.Extract(kb.TF32, xv1, 1), a)
+			a = kb.FMA(w6, kb.Extract(kb.TF32, xv1, 2), a)
+			return kb.FMA(w7, kb.Extract(kb.TF32, xv1, 3), a)
+		})
+		sSum := kb.SubgroupFAdd(s)
+		kb.If(kb.IEq(lane, kb.C0), func() {
+			kb.StoreSharedF32(smem, ptrS, subID, sSum)
+		})
+	})
+	kb.WorkgroupBarrier()
+	kb.If(kb.LogAnd(kb.ULt(m, M), kb.IEq(lid, kb.C0)), func() {
+		total := kb.LoadSharedF32(smem, ptrS, kb.C0)
+		for k := uint32(1); k < 8; k++ {
+			total = kb.FAdd(total, kb.LoadSharedF32(smem, ptrS, kb.M.ConstantU32(kb.TU32, k)))
+		}
+		acc := kb.DeclareLocal(kb.TF32)
+		kb.StoreLocal(acc, total)
+		kb.If(kb.INe(hasBias, kb.C0), func() {
+			kb.StoreLocal(acc, kb.FAdd(kb.LoadLocal(kb.TF32, acc), kb.LoadF32(biasBuf, m)))
+		})
+		kb.StoreF32(yBuf, m, kb.applyActivation(kb.LoadLocal(kb.TF32, acc), actMode))
+	})
+	return kb.EndMain()
 }
 
-// BuildGEMVVec4Wave32F16 uses a single Wave32 with zero LDS/barriers (for K <= 256, K % 8 == 0).
+// BuildGEMVVec4Wave32F16 packs 4 rows per 128-thread WG (32 threads/row) without subgroup ops (for K <= 256, K % 8 == 0).
+// Dispatch: gx = (M+3)/4, gy = 1, gz = 1, local_size_x = 128.
 func BuildGEMVVec4Wave32F16() []uint32 {
 	return buildGEMVVec4F16(true)
 }

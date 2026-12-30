@@ -536,7 +536,7 @@ func NewPipelines(ctx *vk.Context) (*Pipelines, error) {
 	p.named = append(p.named, gemvV4F16Pipe)
 	p.gemvV4F16 = gemvV4F16Pipe
 
-	gemvV4W32F16Pipe, err := ctx.CreateComputePipeline(spirv.BuildGEMVVec4Wave32F16(), uint32(unsafe.Sizeof(spirv.GEMVPC{})), 32)
+	gemvV4W32F16Pipe, err := ctx.CreateComputePipeline(spirv.BuildGEMVVec4Wave32F16(), uint32(unsafe.Sizeof(spirv.GEMVPC{})), 0)
 	if err != nil {
 		p.Close()
 		return nil, fmt.Errorf("compile pipeline gemv_v4_w32_f16: %w", err)
@@ -667,7 +667,7 @@ func NewPipelines(ctx *vk.Context) (*Pipelines, error) {
 			{&p.gemmCoopF16_128_F16Epi, spirv.BuildCoopGEMMF16xF16_128x128_OutF16Epi(), uint32(unsafe.Sizeof(spirv.CoopGEMMF16PC{})), 32, "gemm_coop_f16_128_f16_epi"},
 			{&p.gemmCoopF16_128x64_F16Epi, spirv.BuildCoopGEMMF16xF16_128x64_OutF16Epi(), uint32(unsafe.Sizeof(spirv.CoopGEMMF16PC{})), 32, "gemm_coop_f16_128x64_f16_epi"},
 			{&p.gemmCoopF16_64x128_F16Epi, spirv.BuildCoopGEMMF16xF16_64x128_OutF16Epi(), uint32(unsafe.Sizeof(spirv.CoopGEMMF16PC{})), 32, "gemm_coop_f16_64x128_f16_epi"},
-			{&p.dwConv3x3Tile24F16Mean, spirv.BuildDepthwiseConv3x3Tile24F16Mean(), uint32(unsafe.Sizeof(spirv.DepthwiseConv3x3MeanPC{})), 32, "dw_conv3x3_t24_f16_mean"},
+			{&p.dwConv3x3Tile24F16Mean, spirv.BuildDepthwiseConv3x3Tile24F16Mean(), uint32(unsafe.Sizeof(spirv.DepthwiseConv3x3MeanPC{})), 0, "dw_conv3x3_t24_f16_mean"},
 			{&p.gemmCoopF16SplitK_64, spirv.BuildCoopGEMMF16xF16SplitK_64x64(), uint32(unsafe.Sizeof(spirv.CoopGEMMF16PC{})), 32, "gemm_coop_f16_sk_64"},
 			{&p.gemmCoopF16SplitK_64_InScale, spirv.BuildCoopGEMMF16xF16SplitK_64x64_InScale(), uint32(unsafe.Sizeof(spirv.CoopGEMMF16PC{})), 32, "gemm_coop_f16_sk_64_inscale"},
 			{&p.winogradInF2x2, spirv.BuildWinogradInF2x2(), uint32(unsafe.Sizeof(spirv.WinogradInF2x2PC{})), 0, "winograd_in_f2x2"},
@@ -2141,7 +2141,11 @@ func (s *Session) recordNodes(
 		} else if M >= 128 && N >= 64 && N%128 != 0 && N%64 == 0 && ((N+63)/64)*((M+127)/128)*batch >= 64 {
 			ctx.CmdBindDispatch(cb, pipe128x64, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), (N+63)/64, (M+127)/128, batch)
 		} else if M >= 128 && N >= 128 && ((N+127)/128)*((M+127)/128)*batch >= 64 {
-			ctx.CmdBindDispatch(cb, pipe128, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), (N+127)/128, (M+127)/128, batch)
+			if outF16 && kPad <= 256 {
+				ctx.CmdBindDispatch(cb, pipe128x64, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), (N+63)/64, (M+127)/128, batch)
+			} else {
+				ctx.CmdBindDispatch(cb, pipe128, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), (N+127)/128, (M+127)/128, batch)
+			}
 		} else if M >= 64 && N >= 128 && ((N+127)/128)*((M+63)/64)*batch >= 64 {
 			ctx.CmdBindDispatch(cb, pipe64x128, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), (N+127)/128, (M+63)/64, batch)
 		} else {
@@ -2551,7 +2555,7 @@ func (s *Session) recordNodes(
 								M: M, K: K, HasBias: hasBias, ActMode: actMode,
 							}
 							if K <= 256 {
-								ctx.CmdBindDispatch(cb, p.gemvV4W32F16, unsafe.Pointer(&gpc), uint32(unsafe.Sizeof(gpc)), M, 1, 1)
+								ctx.CmdBindDispatch(cb, p.gemvV4W32F16, unsafe.Pointer(&gpc), uint32(unsafe.Sizeof(gpc)), (M+3)/4, 1, 1)
 							} else {
 								ctx.CmdBindDispatch(cb, p.gemvV4F16, unsafe.Pointer(&gpc), uint32(unsafe.Sizeof(gpc)), M, 1, 1)
 							}
