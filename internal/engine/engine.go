@@ -282,7 +282,7 @@ type Pipelines struct {
 	reduceSplitKV4F16     *vk.ComputePipeline
 	conv3x3SmallM         *vk.ComputePipeline
 	conv3x3SmallMT16      *vk.ComputePipeline
-	conv3x3SmallMT16In16  *vk.ComputePipeline
+	conv3x3SmallMT8In16   *vk.ComputePipeline
 	castF16Pad            *vk.ComputePipeline
 	castF16PadV4          *vk.ComputePipeline
 	im2col3x3F16          *vk.ComputePipeline
@@ -532,7 +532,7 @@ func NewPipelines(ctx *vk.Context) (*Pipelines, error) {
 			{&p.reduceSplitKV4F16, spirv.BuildReduceSplitKVec4F16(), uint32(unsafe.Sizeof(spirv.ReduceSplitKPC{})), 0, "reduce_splitk_v4_f16"},
 			{&p.conv3x3SmallM, spirv.BuildDirectConv3x3SmallM(), uint32(unsafe.Sizeof(spirv.ImplicitConv3x3F16PC{})), 0, "conv3x3_smallm"},
 			{&p.conv3x3SmallMT16, spirv.BuildDirectConv3x3SmallMTile16(), uint32(unsafe.Sizeof(spirv.ImplicitConv3x3F16PC{})), 0, "conv3x3_smallm_t16"},
-			{&p.conv3x3SmallMT16In16, spirv.BuildDirectConv3x3SmallMTile16InF16(), uint32(unsafe.Sizeof(spirv.ImplicitConv3x3F16PC{})), 0, "conv3x3_smallm_t16_in16"},
+			{&p.conv3x3SmallMT8In16, spirv.BuildDirectConv3x3SmallMTile8InF16(), uint32(unsafe.Sizeof(spirv.ImplicitConv3x3F16PC{})), 0, "conv3x3_smallm_t8_in16"},
 		}
 		for _, cs := range coopSpecs {
 			cp, err := ctx.CreateComputePipeline(cs.spv, cs.size, cs.sg)
@@ -565,7 +565,7 @@ func (p *Pipelines) Close() {
 		p.conv3x3F16_64_Out16, p.conv3x3F16_64_F16, p.conv3x3F16_128_F16, p.conv3x3F16_64x128_F16, p.conv3x3F16_96x128_F16,
 		p.conv3x3F16SplitK_64, p.conv3x3F16SplitK_128, p.conv3x3F16SplitK_64x128,
 		p.conv3x3F16SplitK_64_In16, p.conv3x3F16SplitK_128_In16, p.conv3x3F16SplitK_64x128_In16,
-		p.reduceSplitK, p.reduceSplitKV4, p.reduceSplitKV4F16, p.conv3x3SmallM, p.conv3x3SmallMT16, p.conv3x3SmallMT16In16, p.castF16Pad, p.castF16PadV4, p.im2col3x3F16, p.rowGemvF16,
+		p.reduceSplitK, p.reduceSplitKV4, p.reduceSplitKV4F16, p.conv3x3SmallM, p.conv3x3SmallMT16, p.conv3x3SmallMT8In16, p.castF16Pad, p.castF16PadV4, p.im2col3x3F16, p.rowGemvF16,
 		p.gemv, p.gemvV4, p.gemvV4W32, p.im2col3x3, p.dwConv3x3, p.dwConv3x3Tile16, p.dwConv3x3Tile24, p.dwConv3x3Tile24F16, p.chanAffine, p.chanAffineV4, p.chanAffineV4F16, p.chanAffineV4Out16, p.reduceMean, p.reduceMeanV4, p.reduceMeanV4In16,
 		p.resize, p.resizeF16, p.pad2d, p.maxPool3x3, p.layerNorm, p.layerNormW32, p.layerNormV4D512W32, p.softmax, p.softmaxD128W32, p.softmaxTopK5,
 		p.unpackBGRU8, p.packDetPeaks,
@@ -2200,11 +2200,11 @@ func (s *Session) recordNodes(
 						}
 						beforeDispatch([]memRange{xR, biasR}, []memRange{outR})
 						if sH == 1 && pT == 1 && oH == iH && oW == iW {
-							smPipe := p.conv3x3SmallMT16
 							if inF16 {
-								smPipe = p.conv3x3SmallMT16In16
+								ctx.CmdBindDispatch(cb, p.conv3x3SmallMT8In16, unsafe.Pointer(&ipc), uint32(unsafe.Sizeof(ipc)), (oW+7)/8, (oH+7)/8, cout)
+							} else {
+								ctx.CmdBindDispatch(cb, p.conv3x3SmallMT16, unsafe.Pointer(&ipc), uint32(unsafe.Sizeof(ipc)), (oW+15)/16, (oH+15)/16, cout)
 							}
-							ctx.CmdBindDispatch(cb, smPipe, unsafe.Pointer(&ipc), uint32(unsafe.Sizeof(ipc)), (oW+15)/16, (oH+15)/16, cout)
 						} else {
 							ctx.CmdBindDispatch(cb, p.conv3x3SmallM, unsafe.Pointer(&ipc), uint32(unsafe.Sizeof(ipc)), (N+255)/256, cout, 1)
 						}

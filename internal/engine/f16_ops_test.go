@@ -508,7 +508,7 @@ func TestF16IntermediateKernelsMatchFP32(t *testing.T) {
 		defer ctx.DestroyBuffer(yb)
 		defer ctx.DestroyBuffer(yb32)
 		pc16 := spirv.ImplicitConv3x3F16PC{AddrW: wb.BDA, AddrX: xb.BDA, AddrBias: bb.BDA, AddrY: yb.BDA, Cout: cout, Cin: cin, CinPad: cin, IH: H, IW: W, OH: H, OW: W, Stride: 1, Pad: 1, HasBias: 1, ActMode: spirv.ActNone}
-		run(p.conv3x3SmallMT16In16, unsafe.Pointer(&pc16), uint32(unsafe.Sizeof(pc16)), (W+15)/16, (H+15)/16, cout)
+		run(p.conv3x3SmallMT8In16, unsafe.Pointer(&pc16), uint32(unsafe.Sizeof(pc16)), (W+7)/8, (H+7)/8, cout)
 		pc32 := pc16
 		pc32.AddrX, pc32.AddrY = xb32.BDA, yb32.BDA
 		run(p.conv3x3SmallMT16, unsafe.Pointer(&pc32), uint32(unsafe.Sizeof(pc32)), (W+15)/16, (H+15)/16, cout)
@@ -517,7 +517,7 @@ func TestF16IntermediateKernelsMatchFP32(t *testing.T) {
 		got := unsafe.Slice((*float32)(unsafe.Pointer(&raw16[0])), cout*H*W)
 		want := unsafe.Slice((*float32)(unsafe.Pointer(&raw32[0])), cout*H*W)
 		if d := maxDiff(got, want); d > 5e-3 {
-			t.Fatalf("conv3x3_smallm_t16_in16 max_diff=%g", d)
+			t.Fatalf("conv3x3_smallm_t8_in16 max_diff=%g", d)
 		}
 	})
 }

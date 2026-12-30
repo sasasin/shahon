@@ -120,6 +120,7 @@ func TestAllKernelsPassSpirvVal(t *testing.T) {
 		{"reduce_splitk_v4_f16", BuildReduceSplitKVec4F16},
 		{"dw_conv3x3_t24_f16", BuildDepthwiseConv3x3Tile24F16},
 		{"conv3x3_smallm_t16_in16", BuildDirectConv3x3SmallMTile16InF16},
+		{"conv3x3_smallm_t8_in16", BuildDirectConv3x3SmallMTile8InF16},
 		{"channel_mul_v4_f16", BuildChannelMulVec4F16},
 		{"channel_affine_v4_f16", BuildChannelAffineVec4F16},
 		{"channel_affine_v4_out16", BuildChannelAffineVec4OutF16},

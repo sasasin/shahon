@@ -896,6 +896,128 @@ func BuildDepthwiseConv3x3Tile24F16() []uint32 {
 	return kb.EndMain()
 }
 
+// BuildDirectConv3x3SmallMTile8InF16 generates an 8x8 shared-memory halo-tiled direct 3x3 Conv
+// kernel (FP16 in, FP32 out) for small Cout (M <= 8), specialized for Stride==1, Pad==1, OH==IH, OW==IW.
+// Uses 64 threads/WG and 800 B LDS/WG so 192x192 launches 576 WGs (vs 144 WGs for 16x16).
+// Dispatch: gx = (OW+7)/8, gy = (OH+7)/8, gz = Cout, local_size_x = 64.
+func BuildDirectConv3x3SmallMTile8InF16() []uint32 {
+	types := []uint32{
+		PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64,
+		PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32,
+		PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32,
+		PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32,
+		PCTypeU64,
+	}
+	offsets := []uint32{0, 8, 16, 24, 32, 36, 40, 44, 48, 52, 56, 60, 64, 68, 72, 76, 80}
+	kb := NewKernelBuilder(64, types, offsets, false)
+	smemX0, ptrSX0 := kb.DeclareWorkgroupF32(10 * 10)
+	smemX1, ptrSX1 := kb.DeclareWorkgroupF32(10 * 10)
+	kb.BeginMain(64)
+
+	wBuf := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(0, kb.TU64))
+	xBufU16 := kb.U64ToBuf(kb.PtrBufU16, kb.LoadPC(1, kb.TU64))
+	biasBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(2, kb.TU64))
+	yBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(3, kb.TU64))
+	Cin := kb.LoadPC(5, kb.TU32)
+	CinPad := kb.LoadPC(6, kb.TU32)
+	iH := kb.LoadPC(7, kb.TU32)
+	iW := kb.LoadPC(8, kb.TU32)
+	hasBias := kb.LoadPC(13, kb.TU32)
+	actMode := kb.LoadPC(14, kb.TU32)
+
+	c7 := kb.M.ConstantU32(kb.TU32, 7)
+	c8 := kb.M.ConstantU32(kb.TU32, 8)
+	c9 := kb.M.ConstantU32(kb.TU32, 9)
+	c10 := kb.M.ConstantU32(kb.TU32, 10)
+	c64 := kb.M.ConstantU32(kb.TU32, 64)
+	c100 := kb.M.ConstantU32(kb.TU32, 100)
+	c0s := kb.M.ConstantS32(kb.TS32, 0)
+	c1s := kb.M.ConstantS32(kb.TS32, 1)
+	iHS := kb.S32ToS32(iH)
+	iWS := kb.S32ToS32(iW)
+
+	m := kb.WGIdZ()
+	tileX := kb.IMul(kb.WGIdX(), c8)
+	tileY := kb.IMul(kb.WGIdY(), c8)
+	lid := kb.LocalIdx()
+	tx := kb.BitAnd(lid, c7)
+	ty := kb.Shr(lid, kb.C3)
+	oy := kb.IAdd(tileY, ty)
+	ox := kb.IAdd(tileX, tx)
+	inOut := kb.LogAnd(kb.ULt(oy, iH), kb.ULt(ox, iW))
+
+	iHW := kb.IMul(iH, iW)
+	cinPadHalf := kb.Shr(CinPad, kb.C1)
+	wMBase := kb.IMul(m, kb.IMul(c9, cinPadHalf))
+
+	acc := kb.DeclareLocal(kb.TF32)
+	kb.StoreLocal(acc, kb.CF0)
+	kb.If(kb.INe(hasBias, kb.C0), func() {
+		kb.StoreLocal(acc, kb.LoadF32(biasBuf, m))
+	})
+
+	loadHaloPair := func(idx, hasC1, xBase0, xBase1 uint32) {
+		sy := kb.UDiv(idx, c10)
+		sx := kb.UMod(idx, c10)
+		ihS := kb.SSub(kb.S32ToS32(kb.IAdd(tileY, sy)), c1s)
+		iwS := kb.SSub(kb.S32ToS32(kb.IAdd(tileX, sx)), c1s)
+		inB := kb.LogAnd(
+			kb.LogAnd(kb.SGe(ihS, c0s), kb.SLt(ihS, iHS)),
+			kb.LogAnd(kb.SGe(iwS, c0s), kb.SLt(iwS, iWS)),
+		)
+		v0 := kb.DeclareLocal(kb.TF32)
+		v1 := kb.DeclareLocal(kb.TF32)
+		kb.StoreLocal(v0, kb.CF0)
+		kb.StoreLocal(v1, kb.CF0)
+		kb.If(inB, func() {
+			pix := kb.IAdd(kb.IMul(kb.S32ToU32(ihS), iW), kb.S32ToU32(iwS))
+			kb.StoreLocal(v0, kb.UnpackFP16Low(kb.LoadU16AsU32(xBufU16, kb.IAdd(xBase0, pix))))
+			kb.If(hasC1, func() {
+				kb.StoreLocal(v1, kb.UnpackFP16Low(kb.LoadU16AsU32(xBufU16, kb.IAdd(xBase1, pix))))
+			})
+		})
+		kb.StoreSharedF32(smemX0, ptrSX0, idx, kb.LoadLocal(kb.TF32, v0))
+		kb.StoreSharedF32(smemX1, ptrSX1, idx, kb.LoadLocal(kb.TF32, v1))
+	}
+
+	kb.ForU32(kb.C0, Cin, kb.C2, func(ic uint32) {
+		ic1 := kb.IAdd(ic, kb.C1)
+		hasC1 := kb.ULt(ic1, Cin)
+		xBase0 := kb.IMul(ic, iHW)
+		xBase1 := kb.IMul(ic1, iHW)
+		loadHaloPair(lid, hasC1, xBase0, xBase1)
+		idx2 := kb.IAdd(lid, c64)
+		kb.If(kb.ULt(idx2, c100), func() {
+			loadHaloPair(idx2, hasC1, xBase0, xBase1)
+		})
+		kb.WorkgroupBarrier()
+
+		kb.If(inOut, func() {
+			icHalf := kb.Shr(ic, kb.C1)
+			wColBase := kb.IAdd(wMBase, icHalf)
+			for kh := uint32(0); kh < 3; kh++ {
+				sRow := kb.IMul(kb.IAdd(ty, kb.M.ConstantU32(kb.TU32, kh)), c10)
+				for kw := uint32(0); kw < 3; kw++ {
+					kIdx := kh*3 + kw
+					wOff := kb.IAdd(wColBase, kb.IMul(kb.M.ConstantU32(kb.TU32, kIdx), cinPadHalf))
+					w0, w1 := kb.unpackHalf2(kb.LoadU32(wBuf, wOff))
+					sIdx := kb.IAdd(sRow, kb.IAdd(tx, kb.M.ConstantU32(kb.TU32, kw)))
+					x0 := kb.LoadSharedF32(smemX0, ptrSX0, sIdx)
+					x1 := kb.LoadSharedF32(smemX1, ptrSX1, sIdx)
+					cur := kb.FMA(x0, w0, kb.LoadLocal(kb.TF32, acc))
+					kb.StoreLocal(acc, kb.FMA(x1, w1, cur))
+				}
+			}
+		})
+		kb.WorkgroupBarrier()
+	})
+
+	kb.If(inOut, func() {
+		kb.StoreF32(yBuf, kb.IAdd(kb.IMul(m, iHW), kb.IAdd(kb.IMul(oy, iW), ox)), kb.applyActivation(kb.LoadLocal(kb.TF32, acc), actMode))
+	})
+	return kb.EndMain()
+}
+
 // BuildDirectConv3x3SmallMTile16InF16 is the FP16-input, FP32-output variant of BuildDirectConv3x3SmallMTile16.
 // Dispatch: gx = (OW+15)/16, gy = (OH+15)/16, gz = Cout, local_size_x = 256.
 func BuildDirectConv3x3SmallMTile16InF16() []uint32 {
