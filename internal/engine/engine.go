@@ -48,6 +48,58 @@ func winogradChunkRows(batch, cout, cin, oH, oW int) (tilesH, tilesW, chunkRows 
 	return tilesH, tilesW, chunkRows
 }
 
+func winograd4ChunkRows(batch, cout, cin, oH, oW, mElem int) (tilesH, tilesW, chunkRows int) {
+	tilesH = (oH + 3) / 4
+	tilesW = (oW + 3) / 4
+	if batch < 1 {
+		batch = 1
+	}
+	if mElem <= 0 {
+		mElem = 2
+	}
+	cinPad := alignUpInt(cin, 32)
+	ntPad := alignUpInt(tilesH*tilesW, 8) * batch
+	totalVM := uint64(36) * (uint64(cinPad)*2 + uint64(cout)*uint64(mElem)) * uint64(ntPad)
+	const l2Target = 56 << 20 // 56 MiB inside 64 MiB L2 Infinity Cache
+	if totalVM <= l2Target {
+		return tilesH, tilesW, tilesH
+	}
+	nChunks := int((totalVM + l2Target - 1) / l2Target)
+	chunkRows = (tilesH + nChunks - 1) / nChunks
+	if chunkRows < 4 {
+		chunkRows = 4
+	}
+	return tilesH, tilesW, chunkRows
+}
+
+func isWinogradF4x4Eligible(scope string, n *onnx.Node, xVI, wVI, outVI onnx.ValueInfo) bool {
+	if scope == "" || !isWinogradF2x2Eligible(n, xVI, wVI, outVI) {
+		return false
+	}
+	oH, oW := outVI.Shape[2], outVI.Shape[3]
+	if oW%2 != 0 {
+		return false
+	}
+	switch scope {
+	case "all", "all_m32":
+		return true
+	case "ge48", "ge48_m32", "ge48_192m32", "ge48_c128m32", "ge48_c64m32":
+		return oH >= 48
+	case "ge48_cin96":
+		return oH >= 48 && xVI.Shape[1] >= 96
+	case "24":
+		return oH <= 24
+	case "48":
+		return oH <= 48
+	case "96":
+		return oH <= 96
+	case "192", "192_m32", "192_c128m32":
+		return oH >= 96
+	default:
+		return false
+	}
+}
+
 func isWinogradF2x2Eligible(n *onnx.Node, xVI, wVI, outVI onnx.ValueInfo) bool {
 	if n.OpType != "Conv" || n.AttrInt("group", 1) != 1 {
 		return false
@@ -254,121 +306,127 @@ func planConcatZeroCopy(
 
 // Pipelines holds the shared set of compiled SPIR-V compute pipelines for all ONNX ops.
 type Pipelines struct {
-	ctx        *vk.Context
-	add        *vk.ComputePipeline
-	sub        *vk.ComputePipeline
-	mul        *vk.ComputePipeline
-	div        *vk.ComputePipeline
-	addFast      *vk.ComputePipeline
-	subFast      *vk.ComputePipeline
-	mulFast      *vk.ComputePipeline
-	divFast      *vk.ComputePipeline
-	addFastV4    *vk.ComputePipeline
-	mulFastV4    *vk.ComputePipeline
-	chanMul      *vk.ComputePipeline
-	chanMulV4             *vk.ComputePipeline
-	chanMulV4F16          *vk.ComputePipeline
-	fastCopy              *vk.ComputePipeline
-	fastCopyV4            *vk.ComputePipeline
-	less                  *vk.ComputePipeline
-	where                 *vk.ComputePipeline
-	sigmoid               *vk.ComputePipeline
-	silu                  *vk.ComputePipeline
-	gelu                  *vk.ComputePipeline
-	exp                   *vk.ComputePipeline
-	erf                   *vk.ComputePipeline
-	gemm                  *vk.ComputePipeline
-	gemmCoopF16_64        *vk.ComputePipeline
-	gemmCoopF16_128       *vk.ComputePipeline
-	gemmCoopF16_128x64    *vk.ComputePipeline
-	gemmCoopF16_64x128    *vk.ComputePipeline
-	gemmCoopF16_64_F16    *vk.ComputePipeline
-	gemmCoopF16_64x128_F16 *vk.ComputePipeline
-	gemmCoopF16_128_F16   *vk.ComputePipeline
-	gemmCoopF16_64_F16Epi *vk.ComputePipeline
-	gemmCoopF16_128_F16Epi *vk.ComputePipeline
-	gemmCoopF16_128x64_F16Epi *vk.ComputePipeline
-	gemmCoopF16_64x128_F16Epi *vk.ComputePipeline
-	gemmCoopF16SplitK_64  *vk.ComputePipeline
+	ctx                          *vk.Context
+	add                          *vk.ComputePipeline
+	sub                          *vk.ComputePipeline
+	mul                          *vk.ComputePipeline
+	div                          *vk.ComputePipeline
+	addFast                      *vk.ComputePipeline
+	subFast                      *vk.ComputePipeline
+	mulFast                      *vk.ComputePipeline
+	divFast                      *vk.ComputePipeline
+	addFastV4                    *vk.ComputePipeline
+	mulFastV4                    *vk.ComputePipeline
+	chanMul                      *vk.ComputePipeline
+	chanMulV4                    *vk.ComputePipeline
+	chanMulV4F16                 *vk.ComputePipeline
+	fastCopy                     *vk.ComputePipeline
+	fastCopyV4                   *vk.ComputePipeline
+	less                         *vk.ComputePipeline
+	where                        *vk.ComputePipeline
+	sigmoid                      *vk.ComputePipeline
+	silu                         *vk.ComputePipeline
+	gelu                         *vk.ComputePipeline
+	exp                          *vk.ComputePipeline
+	erf                          *vk.ComputePipeline
+	gemm                         *vk.ComputePipeline
+	gemmCoopF16_64               *vk.ComputePipeline
+	gemmCoopF16_128              *vk.ComputePipeline
+	gemmCoopF16_128x64           *vk.ComputePipeline
+	gemmCoopF16_64x128           *vk.ComputePipeline
+	gemmCoopF16_64_F16           *vk.ComputePipeline
+	gemmCoopF16_64x128_F16       *vk.ComputePipeline
+	gemmCoopF16_128_F16          *vk.ComputePipeline
+	gemmCoopF16_64_F16Epi        *vk.ComputePipeline
+	gemmCoopF16_128_F16Epi       *vk.ComputePipeline
+	gemmCoopF16_128x64_F16Epi    *vk.ComputePipeline
+	gemmCoopF16_64x128_F16Epi    *vk.ComputePipeline
+	gemmCoopF16SplitK_64         *vk.ComputePipeline
 	gemmCoopF16SplitK_64_InScale *vk.ComputePipeline
-	castF32ToFP8Row       *vk.ComputePipeline
-	castF16MulToFP8Col    *vk.ComputePipeline
-	castF32MulToFP8Col    *vk.ComputePipeline
-	gemmCoopFP8_64        *vk.ComputePipeline
-	gemmCoopFP8_128x64    *vk.ComputePipeline
-	gemmCoopFP8_64x128    *vk.ComputePipeline
-	gemmCoopFP8_64_F16Epi *vk.ComputePipeline
-	gemmCoopFP8_128x64_F16Epi *vk.ComputePipeline
-	gemmCoopFP8_64x128_F16Epi *vk.ComputePipeline
-	gemmCoopFP8SplitK_64  *vk.ComputePipeline
-	winogradInF2x2        *vk.ComputePipeline
-	winogradInF2x2In16    *vk.ComputePipeline
-	winogradOutF2x2       *vk.ComputePipeline
-	winogradOutF2x2Out16  *vk.ComputePipeline
-	conv3x3F16_32x128     *vk.ComputePipeline
-	conv3x3F16_32x128_F16 *vk.ComputePipeline
-	conv3x3F16_64         *vk.ComputePipeline
-	conv3x3F16_128        *vk.ComputePipeline
-	conv3x3F16_64x128     *vk.ComputePipeline
-	conv3x3F16_96x128     *vk.ComputePipeline
-	conv3x3F16_64_Out16   *vk.ComputePipeline
-	conv3x3F16_64_F16     *vk.ComputePipeline
-	conv3x3F16_128_F16    *vk.ComputePipeline
-	conv3x3F16_64x128_F16 *vk.ComputePipeline
-	conv3x3F16_96x128_F16 *vk.ComputePipeline
-	conv3x3F16SplitK_64   *vk.ComputePipeline
-	conv3x3F16SplitK_128  *vk.ComputePipeline
-	conv3x3F16SplitK_64x128 *vk.ComputePipeline
-	conv3x3F16SplitK_64_In16 *vk.ComputePipeline
-	conv3x3F16SplitK_128_In16 *vk.ComputePipeline
+	castF32ToFP8Row              *vk.ComputePipeline
+	castF16MulToFP8Col           *vk.ComputePipeline
+	castF32MulToFP8Col           *vk.ComputePipeline
+	gemmCoopFP8_64               *vk.ComputePipeline
+	gemmCoopFP8_128x64           *vk.ComputePipeline
+	gemmCoopFP8_64x128           *vk.ComputePipeline
+	gemmCoopFP8_64_F16Epi        *vk.ComputePipeline
+	gemmCoopFP8_128x64_F16Epi    *vk.ComputePipeline
+	gemmCoopFP8_64x128_F16Epi    *vk.ComputePipeline
+	gemmCoopFP8SplitK_64         *vk.ComputePipeline
+	winogradInF2x2               *vk.ComputePipeline
+	winogradInF2x2In16           *vk.ComputePipeline
+	winogradOutF2x2              *vk.ComputePipeline
+	winogradOutF2x2Out16         *vk.ComputePipeline
+	winogradInF4x4               *vk.ComputePipeline
+	winogradInF4x4In16           *vk.ComputePipeline
+	winogradOutF4x4          *vk.ComputePipeline
+	winogradOutF4x4Out16     *vk.ComputePipeline
+	winogradOutF4x4In32      *vk.ComputePipeline
+	winogradOutF4x4In32Out16 *vk.ComputePipeline
+	conv3x3F16_32x128            *vk.ComputePipeline
+	conv3x3F16_32x128_F16        *vk.ComputePipeline
+	conv3x3F16_64                *vk.ComputePipeline
+	conv3x3F16_128               *vk.ComputePipeline
+	conv3x3F16_64x128            *vk.ComputePipeline
+	conv3x3F16_96x128            *vk.ComputePipeline
+	conv3x3F16_64_Out16          *vk.ComputePipeline
+	conv3x3F16_64_F16            *vk.ComputePipeline
+	conv3x3F16_128_F16           *vk.ComputePipeline
+	conv3x3F16_64x128_F16        *vk.ComputePipeline
+	conv3x3F16_96x128_F16        *vk.ComputePipeline
+	conv3x3F16SplitK_64          *vk.ComputePipeline
+	conv3x3F16SplitK_128         *vk.ComputePipeline
+	conv3x3F16SplitK_64x128      *vk.ComputePipeline
+	conv3x3F16SplitK_64_In16     *vk.ComputePipeline
+	conv3x3F16SplitK_128_In16    *vk.ComputePipeline
 	conv3x3F16SplitK_64x128_In16 *vk.ComputePipeline
-	reduceSplitK          *vk.ComputePipeline
-	reduceSplitKV4        *vk.ComputePipeline
-	reduceSplitKV4F16     *vk.ComputePipeline
-	conv3x3SmallM         *vk.ComputePipeline
-	conv3x3SmallMT16      *vk.ComputePipeline
-	conv3x3SmallMT8In16   *vk.ComputePipeline
-	castF16Pad            *vk.ComputePipeline
-	castF16PadV4          *vk.ComputePipeline
-	im2col3x3F16          *vk.ComputePipeline
-	rowGemvF16            *vk.ComputePipeline
-	gemv                  *vk.ComputePipeline
-	gemvV4                *vk.ComputePipeline
-	gemvV4W32             *vk.ComputePipeline
-	hasCoopF16            bool
-	hasCoopFP8            bool
-	im2col3x3             *vk.ComputePipeline
-	dwConv3x3             *vk.ComputePipeline
-	dwConv3x3Tile16       *vk.ComputePipeline
-	dwConv3x3Tile24       *vk.ComputePipeline
-	dwConv3x3Tile24F16     *vk.ComputePipeline
-	dwConv3x3Tile24F16Mean *vk.ComputePipeline
-	chanAffine            *vk.ComputePipeline
-	chanAffineV4          *vk.ComputePipeline
-	chanAffineV4F16       *vk.ComputePipeline
-	chanAffineV4Out16     *vk.ComputePipeline
-	reduceMean            *vk.ComputePipeline
-	reduceMeanV4          *vk.ComputePipeline
-	reduceMeanV4In16      *vk.ComputePipeline
-	resize                *vk.ComputePipeline
-	resizeF16             *vk.ComputePipeline
-	pad2d      *vk.ComputePipeline
-	maxPool3x3 *vk.ComputePipeline
-	layerNorm         *vk.ComputePipeline
-	layerNormW32      *vk.ComputePipeline
-	layerNormV4D512W32 *vk.ComputePipeline
-	softmax           *vk.ComputePipeline
-	softmaxD128W32    *vk.ComputePipeline
-	softmaxTopK5      *vk.ComputePipeline
-	flashDiffAttn        *vk.ComputePipeline
-	flashDiffAttnCoopF16 *vk.ComputePipeline
-	unpackBGRU8  *vk.ComputePipeline
-	packDetPeaks *vk.ComputePipeline
-	transpose    *vk.ComputePipeline
-	modI64     *vk.ComputePipeline
-	gatherA0   *vk.ComputePipeline
-	gatherSc   *vk.ComputePipeline
-	named      []*vk.ComputePipeline
+	reduceSplitK                 *vk.ComputePipeline
+	reduceSplitKV4               *vk.ComputePipeline
+	reduceSplitKV4F16            *vk.ComputePipeline
+	conv3x3SmallM                *vk.ComputePipeline
+	conv3x3SmallMT16             *vk.ComputePipeline
+	conv3x3SmallMT8In16          *vk.ComputePipeline
+	castF16Pad                   *vk.ComputePipeline
+	castF16PadV4                 *vk.ComputePipeline
+	im2col3x3F16                 *vk.ComputePipeline
+	rowGemvF16                   *vk.ComputePipeline
+	gemv                         *vk.ComputePipeline
+	gemvV4                       *vk.ComputePipeline
+	gemvV4W32                    *vk.ComputePipeline
+	hasCoopF16                   bool
+	hasCoopFP8                   bool
+	im2col3x3                    *vk.ComputePipeline
+	dwConv3x3                    *vk.ComputePipeline
+	dwConv3x3Tile16              *vk.ComputePipeline
+	dwConv3x3Tile24              *vk.ComputePipeline
+	dwConv3x3Tile24F16           *vk.ComputePipeline
+	dwConv3x3Tile24F16Mean       *vk.ComputePipeline
+	chanAffine                   *vk.ComputePipeline
+	chanAffineV4                 *vk.ComputePipeline
+	chanAffineV4F16              *vk.ComputePipeline
+	chanAffineV4Out16            *vk.ComputePipeline
+	reduceMean                   *vk.ComputePipeline
+	reduceMeanV4                 *vk.ComputePipeline
+	reduceMeanV4In16             *vk.ComputePipeline
+	resize                       *vk.ComputePipeline
+	resizeF16                    *vk.ComputePipeline
+	pad2d                        *vk.ComputePipeline
+	maxPool3x3                   *vk.ComputePipeline
+	layerNorm                    *vk.ComputePipeline
+	layerNormW32                 *vk.ComputePipeline
+	layerNormV4D512W32           *vk.ComputePipeline
+	softmax                      *vk.ComputePipeline
+	softmaxD128W32               *vk.ComputePipeline
+	softmaxTopK5                 *vk.ComputePipeline
+	flashDiffAttn                *vk.ComputePipeline
+	flashDiffAttnCoopF16         *vk.ComputePipeline
+	unpackBGRU8                  *vk.ComputePipeline
+	packDetPeaks                 *vk.ComputePipeline
+	transpose                    *vk.ComputePipeline
+	modI64                       *vk.ComputePipeline
+	gatherA0                     *vk.ComputePipeline
+	gatherSc                     *vk.ComputePipeline
+	named                        []*vk.ComputePipeline
 }
 
 // NewPipelines compiles all SPIR-V compute shaders once for reuse across models.
@@ -572,6 +630,12 @@ func NewPipelines(ctx *vk.Context) (*Pipelines, error) {
 			{&p.winogradInF2x2In16, spirv.BuildWinogradInF2x2InF16(), uint32(unsafe.Sizeof(spirv.WinogradInF2x2PC{})), 0, "winograd_in_f2x2_in16"},
 			{&p.winogradOutF2x2, spirv.BuildWinogradOutF2x2(), uint32(unsafe.Sizeof(spirv.WinogradOutF2x2PC{})), 0, "winograd_out_f2x2"},
 			{&p.winogradOutF2x2Out16, spirv.BuildWinogradOutF2x2OutF16(), uint32(unsafe.Sizeof(spirv.WinogradOutF2x2PC{})), 0, "winograd_out_f2x2_out16"},
+			{&p.winogradInF4x4, spirv.BuildWinogradInF4x4(), uint32(unsafe.Sizeof(spirv.WinogradInF2x2PC{})), 0, "winograd_in_f4x4"},
+			{&p.winogradInF4x4In16, spirv.BuildWinogradInF4x4InF16(), uint32(unsafe.Sizeof(spirv.WinogradInF2x2PC{})), 0, "winograd_in_f4x4_in16"},
+			{&p.winogradOutF4x4, spirv.BuildWinogradOutF4x4(), uint32(unsafe.Sizeof(spirv.WinogradOutF2x2PC{})), 0, "winograd_out_f4x4"},
+			{&p.winogradOutF4x4Out16, spirv.BuildWinogradOutF4x4OutF16(), uint32(unsafe.Sizeof(spirv.WinogradOutF2x2PC{})), 0, "winograd_out_f4x4_out16"},
+			{&p.winogradOutF4x4In32, spirv.BuildWinogradOutF4x4In32(), uint32(unsafe.Sizeof(spirv.WinogradOutF2x2PC{})), 0, "winograd_out_f4x4_in32"},
+			{&p.winogradOutF4x4In32Out16, spirv.BuildWinogradOutF4x4In32OutF16(), uint32(unsafe.Sizeof(spirv.WinogradOutF2x2PC{})), 0, "winograd_out_f4x4_in32_out16"},
 			{&p.conv3x3F16_32x128, spirv.BuildImplicitConv3x3F16_32x128(), uint32(unsafe.Sizeof(spirv.ImplicitConv3x3F16PC{})), 32, "conv3x3_f16_32x128"},
 			{&p.conv3x3F16_32x128_F16, spirv.BuildImplicitConv3x3F16_32x128_F16(), uint32(unsafe.Sizeof(spirv.ImplicitConv3x3F16PC{})), 32, "conv3x3_f16_32x128_f16"},
 			{&p.conv3x3F16_64, spirv.BuildImplicitConv3x3F16_64(), uint32(unsafe.Sizeof(spirv.ImplicitConv3x3F16PC{})), 32, "conv3x3_f16_64"},
@@ -658,6 +722,8 @@ func (p *Pipelines) Close() {
 		p.gemmCoopFP8_64, p.gemmCoopFP8_128x64, p.gemmCoopFP8_64x128,
 		p.gemmCoopFP8_64_F16Epi, p.gemmCoopFP8_128x64_F16Epi, p.gemmCoopFP8_64x128_F16Epi, p.gemmCoopFP8SplitK_64,
 		p.winogradInF2x2, p.winogradInF2x2In16, p.winogradOutF2x2, p.winogradOutF2x2Out16,
+		p.winogradInF4x4, p.winogradInF4x4In16, p.winogradOutF4x4, p.winogradOutF4x4Out16,
+		p.winogradOutF4x4In32, p.winogradOutF4x4In32Out16,
 		p.conv3x3F16_32x128, p.conv3x3F16_32x128_F16, p.conv3x3F16_64, p.conv3x3F16_128, p.conv3x3F16_64x128, p.conv3x3F16_96x128,
 		p.conv3x3F16_64_Out16, p.conv3x3F16_64_F16, p.conv3x3F16_128_F16, p.conv3x3F16_64x128_F16, p.conv3x3F16_96x128_F16,
 		p.conv3x3F16SplitK_64, p.conv3x3F16SplitK_128, p.conv3x3F16SplitK_64x128,
@@ -704,13 +770,13 @@ type aliasInfo struct {
 }
 
 type topKBinding struct {
-	name     string
-	rows     uint32
-	d        uint32
-	srcBuf   *vk.Buffer
-	srcOff   uint64
-	idxOff   uint64
-	probOff  uint64
+	name    string
+	rows    uint32
+	d       uint32
+	srcBuf  *vk.Buffer
+	srcOff  uint64
+	idxOff  uint64
+	probOff uint64
 }
 
 type sessionPlan struct {
@@ -807,6 +873,7 @@ type Session struct {
 	BatchSize     int
 	PrecisionMode string
 	useFP8Tr      bool
+	wino4Scope    string
 }
 
 type tensorLoc struct {
@@ -928,6 +995,8 @@ func LoadSessionWithBatchOnQueue(ctx *vk.Context, pipes *Pipelines, modelPath st
 		fp8DetScope = useFP8DetectorScope(ctx, precMode)
 	}
 	s.useFP8Tr = useFP8Tr
+	wino4Scope := winograd4Scope()
+	s.wino4Scope = wino4Scope
 	fusedInScale := make(map[string]string)
 	fusedMeanOut := make(map[string]string)
 	if useCoopF16 {
@@ -1044,6 +1113,7 @@ func LoadSessionWithBatchOnQueue(ctx *vk.Context, pipes *Pipelines, modelPath st
 	type f16Spec struct {
 		isConv3x3                    bool
 		isWinograd                   bool
+		isWinograd4                  bool
 		fp8PerRow                    bool
 		rows, cols, rowsPad, colsPad int
 		cout, cin, cinPad            int
@@ -1092,7 +1162,8 @@ func LoadSessionWithBatchOnQueue(ctx *vk.Context, pipes *Pipelines, modelPath st
 				M := int(wVI.Shape[0])
 				cin := int(xVI.Shape[1])
 				isWino := isWinogradF2x2Eligible(n, xVI, wVI, outVI)
-				f16Specs[n.Inputs[1]] = f16Spec{isConv3x3: !isWino, isWinograd: isWino, cout: M, cin: cin, cinPad: alignUpInt(cin, 32)}
+				isWino4 := isWinogradF4x4Eligible(wino4Scope, n, xVI, wVI, outVI)
+				f16Specs[n.Inputs[1]] = f16Spec{isConv3x3: !isWino, isWinograd: isWino && !isWino4, isWinograd4: isWino4, cout: M, cin: cin, cinPad: alignUpInt(cin, 32)}
 				continue
 			}
 		}
@@ -1174,7 +1245,9 @@ func LoadSessionWithBatchOnQueue(ctx *vk.Context, pipes *Pipelines, modelPath st
 			}
 			if wantF16 {
 				var raw16 []byte
-				if spec.isWinograd {
+				if spec.isWinograd4 {
+					raw16 = packConv3x3WinogradF4x4F16(fs, spec.cout, spec.cin, spec.cinPad)
+				} else if spec.isWinograd {
 					raw16 = packConv3x3WinogradF16(fs, spec.cout, spec.cin, spec.cinPad)
 				} else if spec.isConv3x3 {
 					raw16 = packConv3x3WeightF16(fs, spec.cout, spec.cin, spec.cinPad)
@@ -1433,7 +1506,22 @@ func LoadSessionWithBatchOnQueue(ctx *vk.Context, pipes *Pipelines, modelPath st
 				} else if kH == 3 && kW == 3 {
 					cout := int(wVI.Shape[0])
 					if useCoopF16 && oHW > 1 {
-						if isWinogradF2x2Eligible(n, xVI, wVI, outVI) {
+						if isWinogradF4x4Eligible(wino4Scope, n, xVI, wVI, outVI) {
+							oH := int(outVI.Shape[2])
+							oW := int(outVI.Shape[3])
+							mElem := uint64(2)
+							if winograd4UseFP32M(wino4Scope, oH, cin) {
+								mElem = 4
+							}
+							_, tilesW, chunkRows := winograd4ChunkRows(bSize, cout, cin, oH, oW, int(mElem))
+							ntPadTotal := alignUpInt(chunkRows*tilesW, 8) * bSize
+							cinPad := alignUpInt(cin, 32)
+							sc := alignUp(uint64(36)*uint64(cinPad)*uint64(ntPadTotal)*2, alignBytes) +
+								alignUp(uint64(36)*uint64(cout)*uint64(ntPadTotal)*mElem, alignBytes)
+							if sc > maxScratch {
+								maxScratch = sc
+							}
+						} else if isWinogradF2x2Eligible(n, xVI, wVI, outVI) {
 							oH := int(outVI.Shape[2])
 							oW := int(outVI.Shape[3])
 							_, tilesW, chunkRows := winogradChunkRows(bSize, cout, cin, oH, oW)
@@ -1818,6 +1906,7 @@ func (s *Session) Clone(queueIdx uint32) (*Session, error) {
 		BatchSize:     s.BatchSize,
 		PrecisionMode: s.PrecisionMode,
 		useFP8Tr:      s.useFP8Tr,
+		wino4Scope:    s.wino4Scope,
 	}
 	if err := cl.initExecutionResources(queueIdx); err != nil {
 		cl.Close()
@@ -2677,7 +2766,7 @@ func (s *Session) recordNodes(
 								AddrX: xL.bda + bi*xBatchBytes,
 								AddrW: wL.bda, AddrBias: biasBDA,
 								AddrY: outL.bda + bi*yBatchBytes,
-								C: cin, IH: iH, IW: iW, OH: oH, OW: oW, Stride: sH, Pad: pT, HasBias: hasBias, ActMode: actMode,
+								C:     cin, IH: iH, IW: iW, OH: oH, OW: oW, Stride: sH, Pad: pT, HasBias: hasBias, ActMode: actMode,
 							},
 							AddrMean: meanL.bda + bi*uint64(cin)*4,
 						}
@@ -2699,7 +2788,7 @@ func (s *Session) recordNodes(
 						AddrX: xL.bda + bi*xBatchBytes,
 						AddrW: wL.bda, AddrBias: biasBDA,
 						AddrY: outL.bda + bi*yBatchBytes,
-						C: cin, IH: iH, IW: iW, OH: oH, OW: oW, Stride: sH, Pad: pT, HasBias: hasBias, ActMode: actMode,
+						C:     cin, IH: iH, IW: iW, OH: oH, OW: oW, Stride: sH, Pad: pT, HasBias: hasBias, ActMode: actMode,
 					}
 					if inF16 && outF16 && sH == 1 && pT == 1 && oH == iH && oW == iW && iH >= 24 && iW >= 24 && iW%2 == 0 {
 						ctx.CmdBindDispatch(cb, p.dwConv3x3Tile24F16, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), (oW+23)/24, (oH+23)/24, cin)
@@ -2713,7 +2802,126 @@ func (s *Session) recordNodes(
 				}
 			} else if group == 1 && kH == 3 && kW == 3 {
 				M, N, K := cout, oH*oW, cin*9
-				if useCoop && isWinogradF2x2Eligible(n, xVI, wVI, outVI) {
+				if useCoop && isWinogradF4x4Eligible(s.wino4Scope, n, xVI, wVI, outVI) {
+					cinPad := uint32(alignUpInt(int(cin), 32))
+					useM32 := winograd4UseFP32M(s.wino4Scope, int(oH), int(cin))
+					mElemB := uint64(2)
+					if useM32 {
+						mElemB = 4
+					}
+					tilesH, tilesW, chunkRows := winograd4ChunkRows(int(B), int(cout), int(cin), int(oH), int(oW), int(mElemB))
+					w16 := wtF16Locs[n.Inputs[1]]
+					xBatchBytes := batchStrideBytes(n.Inputs[0], uint64(cin)*uint64(iH)*uint64(iW)*inElemB)
+					yBatchBytes := batchStrideBytes(outName, uint64(cout)*uint64(oH)*uint64(oW)*outElemB)
+					resBatchBytes := uint64(cout) * uint64(oH) * uint64(oW) * outElemB
+					if resBDA != 0 {
+						resBatchBytes = batchStrideBytes(n.Inputs[3], resBatchBytes)
+					}
+
+					for ty0 := 0; ty0 < tilesH; ty0 += chunkRows {
+						chH := min(chunkRows, tilesH-ty0)
+						numTiles := uint32(chH * tilesW)
+						ntPad := uint32(alignUpInt(int(numTiles), 8))
+						ntPadTotal := ntPad * B
+						vBytes := uint64(36) * uint64(cinPad) * uint64(ntPadTotal) * 2
+						mOff := alignUp(vBytes, alignBytes)
+						mBytes := uint64(36) * uint64(cout) * uint64(ntPadTotal) * mElemB
+						scrVR := rangeFor(s.scratchBuf, 0, vBytes, false)
+						scrMR := rangeFor(s.scratchBuf, mOff, mBytes, false)
+
+						if prof != nil {
+							prof.SetDetail(fmt.Sprintf("wino4_in[C=%d,%dx%d]", cin, iH, iW), 0, uint64(B)*uint64(cin)*uint64(chH*4)*uint64(iW)*inElemB+vBytes)
+						}
+						beforeDispatch([]memRange{xR}, []memRange{scrVR})
+						inPipe := p.winogradInF4x4
+						if inF16 {
+							inPipe = p.winogradInF4x4In16
+						}
+						for bi := uint32(0); bi < B; bi++ {
+							baseCol := uint32(0)
+							cs := uint32(0)
+							if B > 1 {
+								cs = ntPadTotal
+								baseCol = bi * ntPad
+							}
+							inPC := spirv.WinogradInF2x2PC{
+								AddrX: xL.bda + uint64(bi)*xBatchBytes, AddrV: s.scratchBuf.BDA,
+								Cin: cin, CinPad: cinPad, H: iH, W: iW,
+								TilesH: uint32(chH), TilesW: uint32(tilesW), NumTilesPad: ntPad,
+								TileYStart: uint32(ty0), ColStrideU32: cs, BaseColU32: baseCol,
+							}
+							ctx.CmdBindDispatch(cb, inPipe, unsafe.Pointer(&inPC), uint32(unsafe.Sizeof(inPC)), (cinPad*ntPad+255)/256, 1, 1)
+						}
+
+						if prof != nil {
+							flops := 2 * uint64(36) * uint64(cout) * uint64(ntPadTotal) * uint64(cin)
+							bytes := uint64(36)*uint64(cout)*uint64(cinPad)*2 + vBytes + mBytes
+							prof.SetDetail(fmt.Sprintf("wino4_gemm_f16[M=%d,N=%d,C=%d]", cout, ntPadTotal, cin), flops, bytes)
+						}
+						gemmN := numTiles
+						if B > 1 || useM32 {
+							gemmN = ntPadTotal
+						}
+						gpc := spirv.CoopGEMMF16PC{
+							AddrA: s.weightBuf.BDA + w16.offset, AddrB: s.scratchBuf.BDA,
+							AddrBias: biasBDA, AddrC: s.scratchBuf.BDA + mOff,
+							M: cout, N: gemmN, KPad: cinPad, NPad: ntPadTotal,
+							StrideA: cout * cinPad, StrideB: cinPad * ntPadTotal, StrideC: cout * ntPadTotal,
+						}
+						beforeDispatch([]memRange{scrVR}, []memRange{scrMR})
+						if useM32 {
+							if cout >= 64 && gemmN >= 128 && cout%64 == 0 && ((gemmN+127)/128)*((cout+63)/64)*36 >= 64 {
+								ctx.CmdBindDispatch(cb, p.gemmCoopF16_64x128, unsafe.Pointer(&gpc), uint32(unsafe.Sizeof(gpc)), (gemmN+127)/128, (cout+63)/64, 36)
+							} else if cout >= 128 && gemmN >= 128 && ((gemmN+127)/128)*((cout+127)/128)*36 >= 64 {
+								ctx.CmdBindDispatch(cb, p.gemmCoopF16_128, unsafe.Pointer(&gpc), uint32(unsafe.Sizeof(gpc)), (gemmN+127)/128, (cout+127)/128, 36)
+							} else {
+								ctx.CmdBindDispatch(cb, p.gemmCoopF16_64, unsafe.Pointer(&gpc), uint32(unsafe.Sizeof(gpc)), (gemmN+63)/64, (cout+63)/64, 36)
+							}
+						} else if cout >= 64 && gemmN >= 128 && cout%64 == 0 && ((gemmN+127)/128)*((cout+63)/64)*36 >= 64 {
+							ctx.CmdBindDispatch(cb, p.gemmCoopF16_64x128_F16, unsafe.Pointer(&gpc), uint32(unsafe.Sizeof(gpc)), (gemmN+127)/128, (cout+63)/64, 36)
+						} else if cout >= 128 && gemmN >= 128 && ((gemmN+127)/128)*((cout+127)/128)*36 >= 64 {
+							ctx.CmdBindDispatch(cb, p.gemmCoopF16_128_F16, unsafe.Pointer(&gpc), uint32(unsafe.Sizeof(gpc)), (gemmN+127)/128, (cout+127)/128, 36)
+						} else {
+							ctx.CmdBindDispatch(cb, p.gemmCoopF16_64_F16, unsafe.Pointer(&gpc), uint32(unsafe.Sizeof(gpc)), (gemmN+63)/64, (cout+63)/64, 36)
+						}
+
+						if prof != nil {
+							elems := uint64(B) * uint64(cout) * uint64(chH*4) * uint64(oW)
+							prof.SetDetail(fmt.Sprintf("wino4_out_f16[M=%d,%dx%d]", cout, oH, oW), 0, mBytes+elems*outElemB+uint64(B)*resReadBytes(uint64(cout)*uint64(chH*4)*uint64(oW)))
+						}
+						beforeDispatch([]memRange{scrMR, biasR, resR}, []memRange{outR})
+						outPipe := p.winogradOutF4x4
+						if useM32 {
+							outPipe = p.winogradOutF4x4In32
+							if outF16 {
+								outPipe = p.winogradOutF4x4In32Out16
+							}
+						} else if outF16 {
+							outPipe = p.winogradOutF4x4Out16
+						}
+						for bi := uint32(0); bi < B; bi++ {
+							baseCol := uint32(0)
+							cs := uint32(0)
+							if B > 1 {
+								cs = ntPadTotal
+								baseCol = bi * ntPad
+							}
+							resAddrI := uint64(0)
+							if resBDA != 0 {
+								resAddrI = resBDA + uint64(bi)*resBatchBytes
+							}
+							outPC := spirv.WinogradOutF2x2PC{
+								AddrM: s.scratchBuf.BDA + mOff, AddrBias: biasBDA, AddrY: outL.bda + uint64(bi)*yBatchBytes,
+								Cout: cout, H: oH, W: oW,
+								TilesH: uint32(chH), TilesW: uint32(tilesW), NumTilesPad: ntPad,
+								HasBias: hasBias, ActMode: actMode,
+								TileYStart: uint32(ty0),
+								AddrRes:    resAddrI, ColStrideU32: cs, BaseColU32: baseCol,
+							}
+							ctx.CmdBindDispatch(cb, outPipe, unsafe.Pointer(&outPC), uint32(unsafe.Sizeof(outPC)), (cout*ntPad+255)/256, 1, 1)
+						}
+					}
+				} else if useCoop && isWinogradF2x2Eligible(n, xVI, wVI, outVI) {
 					cinPad := uint32(alignUpInt(int(cin), 32))
 					tilesH, tilesW, chunkRows := winogradChunkRows(int(B), int(cout), int(cin), int(oH), int(oW))
 					w16 := wtF16Locs[n.Inputs[1]]
@@ -3073,7 +3281,7 @@ func (s *Session) recordNodes(
 				pc := spirv.Pad2DPC{
 					AddrX: locOf(n.Inputs[0]).bda + bi*uint64(C*iH*iW)*4,
 					AddrY: outL.bda + bi*uint64(outPerBatch)*4,
-					C: C, IH: iH, IW: iW, OH: oH, OW: oW,
+					C:     C, IH: iH, IW: iW, OH: oH, OW: oW,
 					PT: uint32(pads[2]), PL: uint32(pads[3]), PadVal: padVal,
 				}
 				ctx.CmdBindDispatch(cb, p.pad2d, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), (outPerBatch+255)/256, 1, 1)
@@ -3094,7 +3302,7 @@ func (s *Session) recordNodes(
 				pc := spirv.MaxPool3x3PC{
 					AddrX: locOf(n.Inputs[0]).bda + bi*uint64(C*iH*iW)*4,
 					AddrY: outL.bda + bi*uint64(outPerBatch)*4,
-					C: C, IH: iH, IW: iW, OH: oH, OW: oW,
+					C:     C, IH: iH, IW: iW, OH: oH, OW: oW,
 				}
 				ctx.CmdBindDispatch(cb, p.maxPool3x3, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), (outPerBatch+255)/256, 1, 1)
 			}

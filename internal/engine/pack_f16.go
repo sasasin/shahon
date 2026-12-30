@@ -3,6 +3,8 @@ package engine
 import (
 	"encoding/binary"
 	"math"
+
+	"github.com/sasasin/ftcn-ocr/internal/spirv"
 )
 
 // float32ToFloat16 converts IEEE-754 float32 to IEEE-754 binary16 (round-to-nearest-even,
@@ -118,6 +120,33 @@ func packConv3x3WinogradF16(src []float32, cout, cin, cinPad int) []byte {
 				binary.LittleEndian.PutUint16(out[(r*4+1)*freqStride+colBase:], float32ToFloat16(u1))
 				binary.LittleEndian.PutUint16(out[(r*4+2)*freqStride+colBase:], float32ToFloat16(u2))
 				binary.LittleEndian.PutUint16(out[(r*4+3)*freqStride+colBase:], float32ToFloat16(u3))
+			}
+		}
+	}
+	return out
+}
+
+// packConv3x3WinogradF4x4F16 transforms ONNX [cout, cin, 3, 3] FP32 weights into
+// diagonally-normalized Winograd F(4x4, 3x3) domain U = G * g * G^T stored as [36, cout, cinPad] FP16.
+func packConv3x3WinogradF4x4F16(src []float32, cout, cin, cinPad int) []byte {
+	out := make([]byte, 36*cout*cinPad*2)
+	freqStride := cout * cinPad * 2
+	G := spirv.WinogradF4x4G
+	for m := 0; m < cout; m++ {
+		for ic := 0; ic < cin; ic++ {
+			g := src[(m*cin+ic)*9 : (m*cin+ic)*9+9]
+			var t [6][3]float32
+			for r := 0; r < 6; r++ {
+				for c := 0; c < 3; c++ {
+					t[r][c] = G[r][0]*g[c] + G[r][1]*g[3+c] + G[r][2]*g[6+c]
+				}
+			}
+			colBase := (m*cinPad + ic) * 2
+			for r := 0; r < 6; r++ {
+				for c := 0; c < 6; c++ {
+					u := t[r][0]*G[c][0] + t[r][1]*G[c][1] + t[r][2]*G[c][2]
+					binary.LittleEndian.PutUint16(out[(r*6+c)*freqStride+colBase:], float32ToFloat16(u))
+				}
 			}
 		}
 	}

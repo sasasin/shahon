@@ -53,6 +53,42 @@ func useFP8Transformer(ctx *vk.Context, precMode string) bool {
 	return false
 }
 
+// winograd4Scope returns the Winograd F(4x4, 3x3) scope from FTCN_OCR_WINO4.
+// Defaults to "ge48_cin96" (F(4x4) FP16 for oH>=48 && cin>=96, keeping M=256/C=64 and 24x24 on F(2x2)).
+// Supported: ""/"0" (off), "1"/"all" (all eligible), "ge48" (oH>=48), "ge48_m32" (oH>=48 with FP32 M),
+// "all_m32" (all eligible with FP32 M), "ge48_c128m32", "ge48_c64m32", "ge48_cin96",
+// "24"/"48"/"96" (oH<=N), "192" (oH>=96).
+func winograd4Scope() string {
+	raw := strings.ToLower(strings.TrimSpace(os.Getenv("FTCN_OCR_WINO4")))
+	switch raw {
+	case "":
+		return "ge48_cin96"
+	case "0", "false", "off":
+		return ""
+	case "1", "true", "on", "all":
+		return "all"
+	case "24", "48", "96", "192", "ge48", "ge48_m32", "all_m32", "192_m32", "ge48_192m32", "ge48_c128m32", "192_c128m32", "ge48_cin96", "ge48_c64m32":
+		return raw
+	default:
+		return ""
+	}
+}
+
+func winograd4UseFP32M(scope string, oH, cin int) bool {
+	switch scope {
+	case "ge48_m32", "all_m32":
+		return true
+	case "192_m32", "ge48_192m32":
+		return oH >= 192
+	case "ge48_c128m32", "192_c128m32":
+		return oH >= 192 && cin >= 128
+	case "ge48_c64m32":
+		return oH >= 192 && cin < 128
+	default:
+		return false
+	}
+}
+
 // useFP8DetectorScope returns the FP8_E4M3 Conv1x1 scope for TextDetector ("", "24", or "48").
 func useFP8DetectorScope(ctx *vk.Context, precMode string) string {
 	if precMode == PrecisionFP32 || !SupportsCoopFP8E4M3(ctx) {

@@ -118,6 +118,12 @@ func TestAllKernelsPassSpirvVal(t *testing.T) {
 		{"winograd_in_f2x2_in16", BuildWinogradInF2x2InF16},
 		{"winograd_out_f2x2", BuildWinogradOutF2x2},
 		{"winograd_out_f2x2_out16", BuildWinogradOutF2x2OutF16},
+		{"winograd_in_f4x4", BuildWinogradInF4x4},
+		{"winograd_in_f4x4_in16", BuildWinogradInF4x4InF16},
+		{"winograd_out_f4x4", BuildWinogradOutF4x4},
+		{"winograd_out_f4x4_out16", BuildWinogradOutF4x4OutF16},
+		{"winograd_out_f4x4_in32", BuildWinogradOutF4x4In32},
+		{"winograd_out_f4x4_in32_out16", BuildWinogradOutF4x4In32OutF16},
 
 		// Native FP16 intermediate arena kernels
 		{"coop_gemm_f16_64_f16_epi", BuildCoopGEMMF16xF16_64x64_OutF16Epi},
