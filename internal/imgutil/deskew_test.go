@@ -172,3 +172,24 @@ func TestDeskewBlankAndRoundTrip(t *testing.T) {
 		}
 	}
 }
+
+func BenchmarkDeskew(b *testing.B) {
+	base := makeSyntheticHorizPage(1190, 1767)
+	tilted := RotateRGBA(base, -3.5)
+	opts := DefaultDeskewOptions()
+	b.Run("EstimateSkew", func(b *testing.B) {
+		for i := 0; i < b.N; i++ {
+			_ = EstimateSkew(tilted, opts)
+		}
+	})
+	b.Run("RotateRGBA", func(b *testing.B) {
+		for i := 0; i < b.N; i++ {
+			_ = RotateRGBA(tilted, 3.5)
+		}
+	})
+	b.Run("DeskewRGBA", func(b *testing.B) {
+		for i := 0; i < b.N; i++ {
+			_, _ = DeskewRGBA(tilted, opts)
+		}
+	})
+}

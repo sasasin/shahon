@@ -1580,15 +1580,3 @@ func ReadJSON(path string) (*Result, error) {
 	}
 	return &res, nil
 }
-
-// WriteJSON writes res as formatted UTF-8 JSON without HTML escaping.
-func WriteJSON(path string, res *Result) error {
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	enc.SetIndent("", "  ")
-	if err := enc.Encode(res); err != nil {
-		return fmt.Errorf("encode json: %w", err)
-	}
-	return os.WriteFile(path, buf.Bytes(), 0o644)
-}

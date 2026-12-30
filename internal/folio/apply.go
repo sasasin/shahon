@@ -2,8 +2,10 @@ package folio
 
 import (
 	"fmt"
+	"runtime"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/sasasin/ftcn-ocr/internal/ocr"
 )
@@ -151,11 +153,16 @@ func ProcessPages(pages []PageInput, opts Options) ([]*ocr.Result, []PageReport)
 	outResults := make([]*ocr.Result, len(pages))
 	reports := make([]PageReport, len(pages))
 
-	for i, p := range pages {
+	applyOne := func(i int) {
+		p := pages[i]
 		rems := allRemovals[i]
 		remMap := make(map[blKey]Removal, len(rems))
+		hasPartial := false
 		for _, r := range rems {
 			remMap[blKey{r.BlockIdx, r.LineIdx}] = r
+			if r.PartialSide != "" {
+				hasPartial = true
+			}
 		}
 		cleanText := buildCleanText(p.Result, remMap)
 		reports[i] = PageReport{
@@ -168,17 +175,78 @@ func ProcessPages(pages []PageInput, opts Options) ([]*ocr.Result, []PageReport)
 		res := cloneResult(p.Result)
 		if res == nil || len(rems) == 0 || opts.JSONMode == JSONKeep {
 			outResults[i] = res
-			continue
+			return
+		}
+
+		// Index boxes by line once when partial removals are present.
+		var boxesByLine map[blKey][]int
+		if hasPartial {
+			boxesByLine = make(map[blKey][]int, len(rems))
+			for bi := range res.Box {
+				k := blKey{res.Box[bi].BlockIdx, res.Box[bi].LineIdx}
+				if _, ok := remMap[k]; ok {
+					boxesByLine[k] = append(boxesByLine[k], bi)
+				}
+			}
+		}
+
+		markPartial := func(dst map[int]bool, key blKey, side string, nonSpaceRunes int) {
+			if nonSpaceRunes <= 0 {
+				return
+			}
+			lineIdxList := boxesByLine[key]
+			if len(lineIdxList) == 0 {
+				return
+			}
+			if side == "prefix" {
+				counted := 0
+				for p, bi := range lineIdxList {
+					if res.Box[bi].Ruby == 0 {
+						if counted >= nonSpaceRunes {
+							break
+						}
+						dst[bi] = true
+						counted++
+						if res.Box[bi].RubyBase != 0 {
+							for q := p + 1; q < len(lineIdxList) && res.Box[lineIdxList[q]].Ruby != 0; q++ {
+								dst[lineIdxList[q]] = true
+							}
+						}
+					}
+				}
+				return
+			}
+			if side == "suffix" {
+				counted := 0
+				for p := len(lineIdxList) - 1; p >= 0; p-- {
+					bi := lineIdxList[p]
+					if res.Box[bi].Ruby == 0 {
+						if counted >= nonSpaceRunes {
+							break
+						}
+						dst[bi] = true
+						counted++
+						if res.Box[bi].RubyBase != 0 {
+							for q := p + 1; q < len(lineIdxList) && res.Box[lineIdxList[q]].Ruby != 0; q++ {
+								dst[lineIdxList[q]] = true
+							}
+						}
+					}
+				}
+			}
 		}
 
 		if opts.JSONMode == JSONMark {
-			// Mark targeted boxes and lines; mark a block only when all its lines are removed completely.
 			partialBoxes := make(map[int]string)
-			for _, r := range rems {
-				if r.PartialSide != "" {
-					idxs := selectPartialBoxIndices(res.Box, blKey{r.BlockIdx, r.LineIdx}, r.PartialSide, r.RemovedNonSpaceRunes)
-					for bi := range idxs {
-						partialBoxes[bi] = r.Label
+			if hasPartial {
+				tmp := make(map[int]bool)
+				for _, r := range rems {
+					if r.PartialSide != "" {
+						clear(tmp)
+						markPartial(tmp, blKey{r.BlockIdx, r.LineIdx}, r.PartialSide, r.RemovedNonSpaceRunes)
+						for bi := range tmp {
+							partialBoxes[bi] = r.Label
+						}
 					}
 				}
 			}
@@ -218,16 +286,15 @@ func ProcessPages(pages []PageInput, opts Options) ([]*ocr.Result, []PageReport)
 			}
 			res.Text = cleanText
 			outResults[i] = res
-			continue
+			return
 		}
 
 		// JSONRemove: strip targeted boxes/lines and rebuild blocks and top-level text.
 		dropBoxes := make(map[int]bool)
-		for _, r := range rems {
-			if r.PartialSide != "" {
-				idxs := selectPartialBoxIndices(res.Box, blKey{r.BlockIdx, r.LineIdx}, r.PartialSide, r.RemovedNonSpaceRunes)
-				for bi := range idxs {
-					dropBoxes[bi] = true
+		if hasPartial {
+			for _, r := range rems {
+				if r.PartialSide != "" {
+					markPartial(dropBoxes, blKey{r.BlockIdx, r.LineIdx}, r.PartialSide, r.RemovedNonSpaceRunes)
 				}
 			}
 		}
@@ -243,6 +310,17 @@ func ProcessPages(pages []PageInput, opts Options) ([]*ocr.Result, []PageReport)
 			newBoxes = append(newBoxes, bx)
 		}
 
+		var keptByLine map[blKey][]ocr.BoxInfo
+		if hasPartial {
+			keptByLine = make(map[blKey][]ocr.BoxInfo, len(rems))
+			for _, bx := range newBoxes {
+				k := blKey{bx.BlockIdx, bx.LineIdx}
+				if r, ok := remMap[k]; ok && r.PartialSide != "" {
+					keptByLine[k] = append(keptByLine[k], bx)
+				}
+			}
+		}
+
 		newLines := make([]ocr.LineInfo, 0, len(res.Line))
 		for _, ln := range res.Line {
 			k := blKey{ln.BlockIdx, ln.LineIdx}
@@ -255,13 +333,13 @@ func ProcessPages(pages []PageInput, opts Options) ([]*ocr.Result, []PageReport)
 				continue
 			}
 			ln.Text = r.KeptText
-			recomputeLineBounds(&ln, newBoxes)
+			recomputeLineBounds(&ln, keptByLine[k])
 			newLines = append(newLines, ln)
 		}
 
 		// Rebuild blocks from remaining lines.
 		blockOrder := make([]ocr.BlockInfo, 0, len(res.Block))
-		linesByBlock := make(map[int][]ocr.LineInfo)
+		linesByBlock := make(map[int][]ocr.LineInfo, len(res.Block))
 		for _, ln := range newLines {
 			linesByBlock[ln.BlockIdx] = append(linesByBlock[ln.BlockIdx], ln)
 		}
@@ -290,6 +368,30 @@ func ProcessPages(pages []PageInput, opts Options) ([]*ocr.Result, []PageReport)
 		res.Block = blockOrder
 		res.Text = cleanText
 		outResults[i] = res
+	}
+
+	if len(pages) >= 8 {
+		nw := min(runtime.GOMAXPROCS(0), len(pages))
+		jobs := make(chan int, len(pages))
+		for i := range pages {
+			jobs <- i
+		}
+		close(jobs)
+		var wg sync.WaitGroup
+		for w := 0; w < nw; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for i := range jobs {
+					applyOne(i)
+				}
+			}()
+		}
+		wg.Wait()
+	} else {
+		for i := range pages {
+			applyOne(i)
+		}
 	}
 
 	return outResults, reports

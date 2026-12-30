@@ -91,3 +91,32 @@ func TestOrientationAndEXIF(t *testing.T) {
 		t.Fatalf("EXIF orientation got %d, want 6", got)
 	}
 }
+
+func BenchmarkLoadBGR(b *testing.B) {
+	p := "/home/sasasin/src/github.com/sasasin/bunkoOCR-models/9784480093523/9784480093523-004.jpg"
+	if _, err := os.Stat(p); err != nil {
+		b.Skip("benchmark JPEG not present")
+	}
+	b.Run("Plain", func(b *testing.B) {
+		for i := 0; i < b.N; i++ {
+			if _, _, _, err := LoadBGR(p, 1.0); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("Deskew", func(b *testing.B) {
+		opts := DefaultDeskewOptions()
+		for i := 0; i < b.N; i++ {
+			if _, _, _, _, _, _, err := LoadBGRWithOptions(p, 1.0, true, opts); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("Resize0.75", func(b *testing.B) {
+		for i := 0; i < b.N; i++ {
+			if _, _, _, err := LoadBGR(p, 0.75); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}

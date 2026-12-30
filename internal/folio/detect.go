@@ -113,6 +113,7 @@ type parsedText struct {
 	folioPattern string // regex-like dot pattern for OCR-corrupted numerals, e.g. "0.7"
 	folioSide    string // "prefix", "suffix", or "" (whole)
 	headText     string // normalized head text without spaces
+	headRunes    []rune // precomputed ASCII-normalized, space-stripped runes for Levenshtein
 	origFolio    string
 	origHead     string
 	cleanLen     int
@@ -618,6 +619,13 @@ func classifyText(rawLine string) parsedText {
 	return pt
 }
 
+func ensureHeadRunes(pt *parsedText) []rune {
+	if pt.headRunes == nil && pt.headText != "" {
+		pt.headRunes = []rune(normalizeASCII(removeSpaces(pt.headText)))
+	}
+	return pt.headRunes
+}
+
 func patternMatchesNum(pattern string, expected int) bool {
 	if pattern == "" || expected < 0 {
 		return false
@@ -639,24 +647,33 @@ func patternMatchesNum(pattern string, expected int) bool {
 	return true
 }
 
-func levenshtein(a, b []rune) int {
+func levenshteinScratch(a, b []rune, prev, curr []int) (int, []int, []int) {
 	la, lb := len(a), len(b)
 	if la == 0 {
-		return lb
+		return lb, prev, curr
 	}
 	if lb == 0 {
-		return la
+		return la, prev, curr
 	}
-	prev := make([]int, lb+1)
-	curr := make([]int, lb+1)
+	if cap(prev) < lb+1 {
+		prev = make([]int, lb+1)
+	} else {
+		prev = prev[:lb+1]
+	}
+	if cap(curr) < lb+1 {
+		curr = make([]int, lb+1)
+	} else {
+		curr = curr[:lb+1]
+	}
 	for j := 0; j <= lb; j++ {
 		prev[j] = j
 	}
 	for i := 1; i <= la; i++ {
 		curr[0] = i
+		ai := a[i-1]
 		for j := 1; j <= lb; j++ {
 			cost := 0
-			if a[i-1] != b[j-1] {
+			if ai != b[j-1] {
 				cost = 1
 			}
 			m := prev[j] + 1
@@ -670,17 +687,19 @@ func levenshtein(a, b []rune) int {
 		}
 		prev, curr = curr, prev
 	}
-	return prev[lb]
+	return prev[lb], prev, curr
 }
 
-func normEditDist(a, b string) float64 {
-	ra := []rune(normalizeASCII(removeSpaces(a)))
-	rb := []rune(normalizeASCII(removeSpaces(b)))
+func normEditDistRunes(ra, rb []rune, prev, curr []int) (float64, []int, []int) {
 	ml := max(len(ra), len(rb))
 	if ml == 0 {
-		return 0
+		return 0, prev, curr
 	}
-	return float64(levenshtein(ra, rb)) / float64(ml)
+	if slices.Equal(ra, rb) {
+		return 0, prev, curr
+	}
+	d, prev, curr := levenshteinScratch(ra, rb, prev, curr)
+	return float64(d) / float64(ml), prev, curr
 }
 
 func medianFloat32(vals []float32) float32 {
@@ -732,7 +751,14 @@ func buildLineMetas(pages []PageInput, widths, heights []float64) [][]*lineMeta 
 			if cs == 0 {
 				cs = min(ln.X2-ln.X1, ln.Y2-ln.Y1)
 			}
-			clean := strings.TrimSpace(stripRubyMarkup(ln.Text))
+			stripped := stripRubyMarkup(ln.Text)
+			clean := strings.TrimSpace(stripped)
+			nsRunes := 0
+			for _, r := range clean {
+				if !unicode.IsSpace(r) {
+					nsRunes++
+				}
+			}
 			m := &lineMeta{
 				pageIdx:       pi,
 				lineArrIdx:    li,
@@ -740,7 +766,7 @@ func buildLineMetas(pages []PageInput, widths, heights []float64) [][]*lineMeta 
 				lineIdx:       ln.LineIdx,
 				line:          ln,
 				charSize:      cs,
-				nonSpaceRunes: countNonSpaceRunes(ln.Text),
+				nonSpaceRunes: nsRunes,
 				cleanText:     clean,
 				x1:            float64(ln.X1) / w,
 				y1:            float64(ln.Y1) / h,
@@ -1210,33 +1236,53 @@ func clusterCandidates(cands []*candidate, totalPages int, bodyPages []bool, min
 		cl.folioRatio = float64(folioCnt) / float64(len(grp))
 		cl.seqMatches = computeSeqMatches(grp, spreadCnt*2 >= len(grp))
 
-		// Compute headRepeatRatio within ±15 pages.
-		headTotal, headMatched := 0, 0
-		for i, ci := range grp {
-			if ci.parsed.kind != KindHead && ci.parsed.kind != KindFolioAndHead {
-				continue
+		// Compute headRepeatRatio within ±15 pages using page-sorted early exit & reusable scratch.
+		slices.SortFunc(grp, func(a, b *candidate) int {
+			return a.meta.pageIdx - b.meta.pageIdx
+		})
+		headCands := make([]*candidate, 0, len(grp))
+		for _, c := range grp {
+			if (c.parsed.kind == KindHead || c.parsed.kind == KindFolioAndHead) && c.parsed.headText != "" {
+				ensureHeadRunes(&c.parsed)
+				headCands = append(headCands, c)
 			}
-			if ci.parsed.headText == "" {
-				continue
-			}
-			headTotal++
-			for j, cj := range grp {
-				if i == j {
-					continue
-				}
-				if cj.parsed.kind != KindHead && cj.parsed.kind != KindFolioAndHead {
-					continue
-				}
-				if cj.parsed.headText == "" {
-					continue
-				}
-				if math.Abs(float64(ci.meta.pageIdx-cj.meta.pageIdx)) > 15 {
-					continue
-				}
-				if normEditDist(ci.parsed.headText, cj.parsed.headText) <= 0.35 {
-					headMatched++
+		}
+		headTotal, headMatched := len(headCands), 0
+		var levPrev, levCurr []int
+		for i, ci := range headCands {
+			pi := ci.meta.pageIdx
+			ri := ci.parsed.headRunes
+			matched := false
+			// Scan forward within +15 pages.
+			for j := i + 1; j < len(headCands); j++ {
+				cj := headCands[j]
+				if cj.meta.pageIdx-pi > 15 {
 					break
 				}
+				var dist float64
+				dist, levPrev, levCurr = normEditDistRunes(ri, cj.parsed.headRunes, levPrev, levCurr)
+				if dist <= 0.35 {
+					matched = true
+					break
+				}
+			}
+			// Scan backward within -15 pages if not matched yet.
+			if !matched {
+				for j := i - 1; j >= 0; j-- {
+					cj := headCands[j]
+					if pi-cj.meta.pageIdx > 15 {
+						break
+					}
+					var dist float64
+					dist, levPrev, levCurr = normEditDistRunes(ri, cj.parsed.headRunes, levPrev, levCurr)
+					if dist <= 0.35 {
+						matched = true
+						break
+					}
+				}
+			}
+			if matched {
+				headMatched++
 			}
 		}
 		if headTotal > 0 {

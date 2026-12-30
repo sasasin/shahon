@@ -376,3 +376,32 @@ func TestForcedMarginMode(t *testing.T) {
 		t.Fatalf("margin remaining blocks=%+v", out[0].Block)
 	}
 }
+
+func BenchmarkProcessPages(b *testing.B) {
+	var pages []PageInput
+	for i := 0; i < 100; i++ {
+		num := 1 + i
+		folioText := fmt.Sprintf("%03d", num)
+		left := i%2 == 0
+		if left {
+			folioText = fmt.Sprintf("%03d 第一章 はじめに", num)
+		}
+		pages = append(pages, makeVerticalBodyPage(i, fmt.Sprintf("p-%03d.jpg", num), folioText, left))
+	}
+	opts := Options{Mode: ModeBoth, JSONMode: JSONRemove}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_, _ = ProcessPages(pages, opts)
+	}
+}
+
+func BenchmarkWriteJSON(b *testing.B) {
+	pg := makeVerticalBodyPage(0, "p-001.jpg", "001", false)
+	out := b.TempDir() + "/out.json"
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := ocr.WriteJSON(out, pg.Result); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -464,42 +465,78 @@ func writeBatchOutputs(
 
 	if !opts.dryRun {
 		total := len(inputPaths)
-		for i, srcPath := range inputPaths {
+		type outLog struct {
+			errMsg string
+			okMsg  string
+			failed bool
+		}
+		logs := make([]outLog, total)
+		writeOne := func(i int) {
+			srcPath := inputPaths[i]
 			res := results[i]
 			if res == nil {
-				errCount++
-				continue
+				logs[i].failed = true
+				return
 			}
 			outJSON, err := config.ResolveOutputPathWithSuffix(srcPath, outputDir, opts.folioSuffix, override)
 			if err != nil {
-				fmt.Fprintf(os.Stderr, "[%d/%d] ERROR: 出力先作成に失敗 (%s): %v\n", i+1, total, srcPath, err)
-				errCount++
-				continue
+				logs[i] = outLog{errMsg: fmt.Sprintf("[%d/%d] ERROR: 出力先作成に失敗 (%s): %v\n", i+1, total, srcPath, err), failed: true}
+				return
 			}
 			if err := ocr.WriteJSON(outJSON, res); err != nil {
-				fmt.Fprintf(os.Stderr, "[%d/%d] ERROR: JSON 書き込み失敗 (%s): %v\n", i+1, total, outJSON, err)
-				errCount++
-				continue
+				logs[i] = outLog{errMsg: fmt.Sprintf("[%d/%d] ERROR: JSON 書き込み失敗 (%s): %v\n", i+1, total, outJSON, err), failed: true}
+				return
 			}
-			outTXT := ""
-			var txtErr error
+			var sb strings.Builder
+			fmt.Fprintf(&sb, "[%d/%d] 完了: %s\n", i+1, total, srcPath)
 			if rubyCfg.OutputText {
 				txt := res.Text
 				if folioEnabled && folioOpts.JSONMode == folio.JSONKeep {
 					txt = reports[i].CleanText
 				}
-				outTXT = strings.TrimSuffix(outJSON, ".json") + ".txt"
-				txtErr = os.WriteFile(outTXT, []byte(txt), 0o644)
-			}
-			fmt.Fprintf(os.Stderr, "[%d/%d] 完了: %s\n", i+1, total, srcPath)
-			if rubyCfg.OutputText {
-				if txtErr != nil {
-					fmt.Fprintf(os.Stderr, "WARNING: TXT 書き込み失敗 (%s): %v\n", outTXT, txtErr)
+				outTXT := strings.TrimSuffix(outJSON, ".json") + ".txt"
+				if txtErr := os.WriteFile(outTXT, []byte(txt), 0o644); txtErr != nil {
+					fmt.Fprintf(&sb, "WARNING: TXT 書き込み失敗 (%s): %v\n", outTXT, txtErr)
 				} else {
-					fmt.Fprintf(os.Stderr, "  → %s\n", outTXT)
+					fmt.Fprintf(&sb, "  → %s\n", outTXT)
 				}
 			}
-			fmt.Fprintf(os.Stderr, "  → %s\n", outJSON)
+			fmt.Fprintf(&sb, "  → %s\n", outJSON)
+			logs[i].okMsg = sb.String()
+		}
+		if total >= 4 {
+			nw := min(runtime.GOMAXPROCS(0), total)
+			jobs := make(chan int, total)
+			for i := 0; i < total; i++ {
+				jobs <- i
+			}
+			close(jobs)
+			var wg sync.WaitGroup
+			for w := 0; w < nw; w++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for i := range jobs {
+						writeOne(i)
+					}
+				}()
+			}
+			wg.Wait()
+		} else {
+			for i := 0; i < total; i++ {
+				writeOne(i)
+			}
+		}
+		for i := range logs {
+			if logs[i].failed {
+				errCount++
+			}
+			if logs[i].errMsg != "" {
+				fmt.Fprint(os.Stderr, logs[i].errMsg)
+			}
+			if logs[i].okMsg != "" {
+				fmt.Fprint(os.Stderr, logs[i].okMsg)
+			}
 		}
 
 		if opts.mergeText != "" {
