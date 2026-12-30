@@ -9,10 +9,13 @@ import (
 )
 
 const (
-	attrFusedAct  = "ftcn_act"
-	attrFusedRes  = "ftcn_res"
-	attrFusedAdd  = "ftcn_add"
-	attrFusedMask = "ftcn_mask"
+	attrFusedAct   = "ftcn_act"
+	attrFusedRes   = "ftcn_res"
+	attrFusedAdd   = "ftcn_add"
+	attrFusedMask  = "ftcn_mask"
+	attrDiffEps    = "ftcn_eps"
+	attrDiffHeads  = "ftcn_heads"
+	attrDiffLambda = "ftcn_lambda"
 )
 
 // FusionStats summarizes how many operator fusions were applied to a graph.
@@ -28,9 +31,12 @@ type FusionStats struct {
 	StandaloneSiLU int
 	StandaloneGELU int
 	ConvRes        int
+	MatMulRes      int
 	LNAdd          int
 	SoftmaxMask    int
 	FoldedMulScale int
+	FlashDiffAttn  int
+	CSEAddConst    int
 	RemovedNodes   int
 }
 
@@ -940,6 +946,455 @@ func FuseGraph(g *onnx.Graph, si *onnx.ShapeInfo) FusionStats {
 				}
 				break
 			}
+		}
+		stats.RemovedNodes += compactNodes(g, removed)
+	}
+
+	// Pass 10: FlashDiffAttn (Differential Multi-Head Attention + subln LayerNorm).
+	// Matches:
+	//   Q_raw [B,S,H*32] -> Reshape [B,S,2*H,16] -> Transpose [0,2,1,3] \
+	//   K_raw [B,S,H*32] -> Reshape [B,S,2*H,16] -> Transpose [0,2,3,1]  -> MatMul(QK) -> [Cast] -> Softmax([mask]) -> [Cast]
+	//   -> Reshape [B,H,2,S,S] -> Gather(axis=2,0)=p1, Gather(axis=2,1)=p2
+	//   -> Sub(p1, Mul(lambda_const, p2)) -> MatMul(diff, V_T)
+	//   V_raw [B,S,H*32] -> Reshape [B,S,H,32]   -> Transpose [0,2,1,3] /
+	//   -> LayerNorm(subln, gamma[32], beta[32], eps) -> Transpose [0,2,1,3] -> Reshape [B,S,H*32]
+	{
+		uses := buildUseCounts(g)
+		byOut, _ := buildNodeIndex(g)
+		removed := make([]bool, len(g.Nodes))
+
+		isPerm := func(n *onnx.Node, p0, p1, p2, p3 int64) bool {
+			p := n.AttrInts("perm")
+			return len(p) == 4 && p[0] == p0 && p[1] == p1 && p[2] == p2 && p[3] == p3
+		}
+		getConstI64s := func(name string) ([]int64, bool) {
+			t, ok := si.Constants[name]
+			if !ok {
+				return nil, false
+			}
+			is, err := t.AsInt64()
+			if err != nil {
+				return nil, false
+			}
+			return is, true
+		}
+		getScalarF32 := func(name string) (float32, bool) {
+			t, ok := si.Constants[name]
+			if !ok || t.DataType != onnx.DTypeFloat || t.NumElements() != 1 {
+				return 0, false
+			}
+			fs, err := t.AsFloat32()
+			if err != nil || len(fs) != 1 {
+				return 0, false
+			}
+			return fs[0], true
+		}
+		checkConstVec := func(name string, n int64) bool {
+			t, ok := si.Constants[name]
+			return ok && t.DataType == onnx.DTypeFloat && t.NumElements() == n
+		}
+		stepPastNoOpCast := func(name string) (prevName string, castIdx int, ok bool) {
+			idx, has := byOut[name]
+			if !has || removed[idx] || uses[name] != 1 {
+				return name, -1, false
+			}
+			cn := g.Nodes[idx]
+			if cn.OpType != "Cast" || len(cn.Inputs) != 1 {
+				return name, -1, false
+			}
+			inVI, ok1 := si.Values[cn.Inputs[0]]
+			outVI, ok2 := si.Values[name]
+			if !ok1 || !ok2 || inVI.DataType != onnx.DTypeFloat || outVI.DataType != onnx.DTypeFloat {
+				return name, -1, false
+			}
+			return cn.Inputs[0], idx, true
+		}
+
+		for i, n := range g.Nodes {
+			if removed[i] || n.OpType != "Reshape" || len(n.Outputs) != 1 {
+				continue
+			}
+			outVI, okO := si.Values[n.Outputs[0]]
+			if !okO || outVI.DataType != onnx.DTypeFloat || len(outVI.Shape) != 3 {
+				continue
+			}
+			B, S, C := outVI.Shape[0], outVI.Shape[1], outVI.Shape[2]
+			if B < 1 || S < 1 || S > 128 || C%32 != 0 {
+				continue
+			}
+			H := C / 32
+			var dead []int
+
+			// Transpose_3 ([B,H,S,32] -> [B,S,H,32])
+			t3Idx, ok := byOut[n.Inputs[0]]
+			if !ok || removed[t3Idx] || uses[n.Inputs[0]] != 1 {
+				continue
+			}
+			t3 := g.Nodes[t3Idx]
+			if t3.OpType != "Transpose" || !isPerm(t3, 0, 2, 1, 3) {
+				continue
+			}
+			dead = append(dead, t3Idx)
+
+			// LayerNorm subln ([B,H,S,32], gamma[32], beta[32])
+			lnIdx, ok := byOut[t3.Inputs[0]]
+			if !ok || removed[lnIdx] || uses[t3.Inputs[0]] != 1 {
+				continue
+			}
+			ln := g.Nodes[lnIdx]
+			if ln.OpType != "LayerNormalization" || len(ln.Inputs) != 3 || ln.AttrInt(attrFusedAdd, 0) != 0 {
+				continue
+			}
+			gammaName, betaName := ln.Inputs[1], ln.Inputs[2]
+			if !checkConstVec(gammaName, 32) || !checkConstVec(betaName, 32) {
+				continue
+			}
+			eps := ln.AttrFloat("epsilon", 1e-5)
+			dead = append(dead, lnIdx)
+
+			// MatMul_1 (diff [B,H,S,S] x V_T [B,H,S,32] -> [B,H,S,32])
+			mm1Idx, ok := byOut[ln.Inputs[0]]
+			if !ok || removed[mm1Idx] || uses[ln.Inputs[0]] != 1 {
+				continue
+			}
+			mm1 := g.Nodes[mm1Idx]
+			if mm1.OpType != "MatMul" || len(mm1.Inputs) != 2 {
+				continue
+			}
+			diffName, vtName := mm1.Inputs[0], mm1.Inputs[1]
+			dead = append(dead, mm1Idx)
+
+			// V_raw -> Reshape_2 [B,S,H,32] -> Transpose_1 [0,2,1,3]
+			tvIdx, ok := byOut[vtName]
+			if !ok || removed[tvIdx] || uses[vtName] != 1 {
+				continue
+			}
+			tv := g.Nodes[tvIdx]
+			if tv.OpType != "Transpose" || !isPerm(tv, 0, 2, 1, 3) {
+				continue
+			}
+			rvIdx, ok := byOut[tv.Inputs[0]]
+			if !ok || removed[rvIdx] || uses[tv.Inputs[0]] != 1 {
+				continue
+			}
+			rv := g.Nodes[rvIdx]
+			if rv.OpType != "Reshape" {
+				continue
+			}
+			rvVI, ok := si.Values[rv.Outputs[0]]
+			if !ok || len(rvVI.Shape) != 4 || rvVI.Shape[0] != B || rvVI.Shape[1] != S || rvVI.Shape[2] != H || rvVI.Shape[3] != 32 {
+				continue
+			}
+			vRaw := rv.Inputs[0]
+			dead = append(dead, tvIdx, rvIdx)
+
+			// Sub_1 (p1 - Mul_1(lambda, p2))
+			subIdx, ok := byOut[diffName]
+			if !ok || removed[subIdx] || uses[diffName] != 1 {
+				continue
+			}
+			subN := g.Nodes[subIdx]
+			if subN.OpType != "Sub" || len(subN.Inputs) != 2 {
+				continue
+			}
+			p1Name, mulName := subN.Inputs[0], subN.Inputs[1]
+			dead = append(dead, subIdx)
+
+			mulIdx, ok := byOut[mulName]
+			if !ok || removed[mulIdx] || uses[mulName] != 1 {
+				continue
+			}
+			mulN := g.Nodes[mulIdx]
+			if mulN.OpType != "Mul" || len(mulN.Inputs) != 2 {
+				continue
+			}
+			var lambda float32
+			var p2Name string
+			if lv, okL := getScalarF32(mulN.Inputs[0]); okL {
+				lambda, p2Name = lv, mulN.Inputs[1]
+			} else if lv, okL := getScalarF32(mulN.Inputs[1]); okL {
+				lambda, p2Name = lv, mulN.Inputs[0]
+			} else {
+				continue
+			}
+			dead = append(dead, mulIdx)
+
+			// Gather(0, axis=2) and Gather(1, axis=2) from Reshape_3 [B,H,2,S,S]
+			g0Idx, ok0 := byOut[p1Name]
+			g1Idx, ok1 := byOut[p2Name]
+			if !ok0 || !ok1 || removed[g0Idx] || removed[g1Idx] || uses[p1Name] != 1 || uses[p2Name] != 1 {
+				continue
+			}
+			g0, g1 := g.Nodes[g0Idx], g.Nodes[g1Idx]
+			if g0.OpType != "Gather" || g1.OpType != "Gather" || g0.AttrInt("axis", 0) != 2 || g1.AttrInt("axis", 0) != 2 {
+				continue
+			}
+			idx0, okI0 := getConstI64s(g0.Inputs[1])
+			idx1, okI1 := getConstI64s(g1.Inputs[1])
+			if !okI0 || !okI1 || len(idx0) != 1 || len(idx1) != 1 || idx0[0] != 0 || idx1[0] != 1 {
+				continue
+			}
+			if g0.Inputs[0] != g1.Inputs[0] {
+				continue
+			}
+			r3Name := g0.Inputs[0]
+			dead = append(dead, g0Idx, g1Idx)
+
+			// Reshape_3 [B,H,2,S,S]
+			r3Idx, ok := byOut[r3Name]
+			if !ok || removed[r3Idx] || uses[r3Name] != 2 {
+				continue
+			}
+			r3 := g.Nodes[r3Idx]
+			if r3.OpType != "Reshape" {
+				continue
+			}
+			r3VI, ok := si.Values[r3Name]
+			if !ok || len(r3VI.Shape) != 5 || r3VI.Shape[0] != B || r3VI.Shape[1] != H || r3VI.Shape[2] != 2 || r3VI.Shape[3] != S || r3VI.Shape[4] != S {
+				continue
+			}
+			dead = append(dead, r3Idx)
+
+			// Optional no-op Cast after Softmax
+			smName := r3.Inputs[0]
+			if prev, cIdx, okC := stepPastNoOpCast(smName); okC {
+				smName = prev
+				dead = append(dead, cIdx)
+			}
+
+			// Softmax(qk [, mask])
+			smIdx, ok := byOut[smName]
+			if !ok || removed[smIdx] || uses[smName] != 1 {
+				continue
+			}
+			sm := g.Nodes[smIdx]
+			if sm.OpType != "Softmax" || len(sm.Inputs) < 1 || len(sm.Inputs) > 2 {
+				continue
+			}
+			qkName := sm.Inputs[0]
+			maskName := ""
+			if len(sm.Inputs) == 2 && sm.AttrInt(attrFusedMask, 0) != 0 {
+				maskName = sm.Inputs[1]
+				mVI, okM := si.Values[maskName]
+				if !okM || numElems(mVI.Shape) != B*S {
+					continue
+				}
+			}
+			dead = append(dead, smIdx)
+
+			// Optional no-op Cast before Softmax
+			if prev, cIdx, okC := stepPastNoOpCast(qkName); okC {
+				qkName = prev
+				dead = append(dead, cIdx)
+			}
+
+			// MatMul_0 (Q_T [B,2*H,S,16] x K_T [B,2*H,16,S] -> [B,2*H,S,S])
+			mm0Idx, ok := byOut[qkName]
+			if !ok || removed[mm0Idx] || uses[qkName] != 1 {
+				continue
+			}
+			mm0 := g.Nodes[mm0Idx]
+			if mm0.OpType != "MatMul" || len(mm0.Inputs) != 2 {
+				continue
+			}
+			qtName, ktName := mm0.Inputs[0], mm0.Inputs[1]
+			dead = append(dead, mm0Idx)
+
+			// Q_raw -> Reshape [B,S,2*H,16] -> Transpose [0,2,1,3]
+			tqIdx, ok := byOut[qtName]
+			if !ok || removed[tqIdx] || uses[qtName] != 1 {
+				continue
+			}
+			tq := g.Nodes[tqIdx]
+			if tq.OpType != "Transpose" || !isPerm(tq, 0, 2, 1, 3) {
+				continue
+			}
+			rqIdx, ok := byOut[tq.Inputs[0]]
+			if !ok || removed[rqIdx] || uses[tq.Inputs[0]] != 1 {
+				continue
+			}
+			rq := g.Nodes[rqIdx]
+			if rq.OpType != "Reshape" {
+				continue
+			}
+			rqVI, ok := si.Values[rq.Outputs[0]]
+			if !ok || len(rqVI.Shape) != 4 || rqVI.Shape[0] != B || rqVI.Shape[1] != S || rqVI.Shape[2] != 2*H || rqVI.Shape[3] != 16 {
+				continue
+			}
+			qRaw := rq.Inputs[0]
+			dead = append(dead, tqIdx, rqIdx)
+
+			// K_raw -> Reshape [B,S,2*H,16] -> Transpose [0,2,3,1]
+			tkIdx, ok := byOut[ktName]
+			if !ok || removed[tkIdx] || uses[ktName] != 1 {
+				continue
+			}
+			tk := g.Nodes[tkIdx]
+			if tk.OpType != "Transpose" || !isPerm(tk, 0, 2, 3, 1) {
+				continue
+			}
+			rkIdx, ok := byOut[tk.Inputs[0]]
+			if !ok || removed[rkIdx] || uses[tk.Inputs[0]] != 1 {
+				continue
+			}
+			rk := g.Nodes[rkIdx]
+			if rk.OpType != "Reshape" {
+				continue
+			}
+			rkVI, ok := si.Values[rk.Outputs[0]]
+			if !ok || len(rkVI.Shape) != 4 || rkVI.Shape[0] != B || rkVI.Shape[1] != S || rkVI.Shape[2] != 2*H || rkVI.Shape[3] != 16 {
+				continue
+			}
+			kRaw := rk.Inputs[0]
+			dead = append(dead, tkIdx, rkIdx)
+
+			// Rewrite Reshape_4 in place into FlashDiffAttn.
+			n.OpType = "FlashDiffAttn"
+			n.Inputs = []string{qRaw, kRaw, vRaw, maskName, gammaName, betaName}
+			if n.Attrs == nil {
+				n.Attrs = make(map[string]*onnx.Attribute, 3)
+			}
+			n.Attrs[attrDiffEps] = &onnx.Attribute{Name: attrDiffEps, Type: onnx.AttrFloat, F: eps}
+			n.Attrs[attrDiffHeads] = &onnx.Attribute{Name: attrDiffHeads, Type: onnx.AttrInt, I: H}
+			n.Attrs[attrDiffLambda] = &onnx.Attribute{Name: attrDiffLambda, Type: onnx.AttrFloat, F: lambda}
+			for _, di := range dead {
+				removed[di] = true
+			}
+			stats.FlashDiffAttn++
+		}
+		stats.RemovedNodes += compactNodes(g, removed)
+	}
+
+	// Pass 11: CSE identical Add(x, const) nodes (e.g. shared pos_emb_q / pos_emb_k in block 0).
+	{
+		_, consumers := buildNodeIndex(g)
+		removed := make([]bool, len(g.Nodes))
+		type addKey struct {
+			xName  string
+			dt     onnx.DataType
+			dimLen int
+			dim0   int64
+			dim1   int64
+			dim2   int64
+			raw    string
+		}
+		seen := make(map[addKey]string)
+		for i, n := range g.Nodes {
+			if removed[i] || n.OpType != "Add" || len(n.Inputs) != 2 || len(n.Outputs) != 1 {
+				continue
+			}
+			var xName, cName string
+			if _, ok := si.Constants[n.Inputs[1]]; ok {
+				xName, cName = n.Inputs[0], n.Inputs[1]
+			} else if _, ok := si.Constants[n.Inputs[0]]; ok {
+				xName, cName = n.Inputs[1], n.Inputs[0]
+			} else {
+				continue
+			}
+			ct := si.Constants[cName]
+			if len(ct.Dims) > 3 {
+				continue
+			}
+			k := addKey{xName: xName, dt: ct.DataType, dimLen: len(ct.Dims), raw: string(ct.RawData)}
+			if len(ct.Dims) > 0 {
+				k.dim0 = ct.Dims[0]
+			}
+			if len(ct.Dims) > 1 {
+				k.dim1 = ct.Dims[1]
+			}
+			if len(ct.Dims) > 2 {
+				k.dim2 = ct.Dims[2]
+			}
+			if prevOut, ok := seen[k]; ok {
+				dupOut := n.Outputs[0]
+				if ctPrev, okP := si.Values[prevOut]; okP {
+					_ = ctPrev
+					for _, cIdx := range consumers[dupOut] {
+						cn := g.Nodes[cIdx]
+						for j := range cn.Inputs {
+							if cn.Inputs[j] == dupOut {
+								cn.Inputs[j] = prevOut
+							}
+						}
+					}
+					for j := range g.Outputs {
+						if g.Outputs[j].Name == dupOut {
+							g.Outputs[j].Name = prevOut
+						}
+					}
+					removed[i] = true
+					stats.CSEAddConst++
+				}
+			} else {
+				seen[k] = n.Outputs[0]
+			}
+		}
+		stats.RemovedNodes += compactNodes(g, removed)
+	}
+
+	// Pass 12: MatMul (+ optional bias/act) + Residual Add.
+	// Stores the skip tensor in n.Inputs[3] (padding n.Inputs[2] with "" if unbiased)
+	// and sets attrFusedRes = 1.
+	{
+		uses := buildUseCounts(g)
+		byOut, consumers := buildNodeIndex(g)
+		removed := make([]bool, len(g.Nodes))
+		for i, n := range g.Nodes {
+			if removed[i] || n.OpType != "MatMul" || len(n.Inputs) < 2 || len(n.Outputs) != 1 {
+				continue
+			}
+			if n.AttrInt(attrFusedRes, 0) != 0 {
+				continue
+			}
+			mmOut := n.Outputs[0]
+			if uses[mmOut] != 1 || len(consumers[mmOut]) != 1 {
+				continue
+			}
+			addIdx := consumers[mmOut][0]
+			if removed[addIdx] || addIdx <= i {
+				continue
+			}
+			add := g.Nodes[addIdx]
+			if add.OpType != "Add" || len(add.Inputs) != 2 || len(add.Outputs) != 1 {
+				continue
+			}
+			skip, ok := otherInput(add, mmOut)
+			if !ok || skip == mmOut {
+				continue
+			}
+			if _, isConst := si.Constants[skip]; isConst {
+				continue
+			}
+			if pIdx, hasProd := byOut[skip]; hasProd && pIdx >= i {
+				continue
+			}
+			mmVI, okM := si.Values[mmOut]
+			skipVI, okS := si.Values[skip]
+			addVI, okA := si.Values[add.Outputs[0]]
+			if !okM || !okS || !okA || len(mmVI.Shape) != len(skipVI.Shape) || len(mmVI.Shape) != len(addVI.Shape) {
+				continue
+			}
+			sameShape := true
+			for k := range mmVI.Shape {
+				if mmVI.Shape[k] != skipVI.Shape[k] || mmVI.Shape[k] != addVI.Shape[k] {
+					sameShape = false
+					break
+				}
+			}
+			if !sameShape {
+				continue
+			}
+			if len(n.Inputs) < 3 {
+				n.Inputs = append(n.Inputs, "")
+			}
+			n.Inputs = append(n.Inputs[:3], skip)
+			if n.Attrs == nil {
+				n.Attrs = make(map[string]*onnx.Attribute, 1)
+			}
+			n.Attrs[attrFusedRes] = &onnx.Attribute{Name: attrFusedRes, Type: onnx.AttrInt, I: 1}
+			n.Outputs[0] = add.Outputs[0]
+			removed[addIdx] = true
+			stats.MatMulRes++
 		}
 		stats.RemovedNodes += compactNodes(g, removed)
 	}

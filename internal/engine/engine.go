@@ -313,6 +313,8 @@ type Pipelines struct {
 	softmax           *vk.ComputePipeline
 	softmaxD128W32    *vk.ComputePipeline
 	softmaxTopK5      *vk.ComputePipeline
+	flashDiffAttn        *vk.ComputePipeline
+	flashDiffAttnCoopF16 *vk.ComputePipeline
 	unpackBGRU8  *vk.ComputePipeline
 	packDetPeaks *vk.ComputePipeline
 	transpose    *vk.ComputePipeline
@@ -466,6 +468,15 @@ func NewPipelines(ctx *vk.Context) (*Pipelines, error) {
 	p.named = append(p.named, topKPipe)
 	p.softmaxTopK5 = topKPipe
 
+	fdaPipe, err := ctx.CreateComputePipeline(spirv.BuildFlashDiffAttn(), uint32(unsafe.Sizeof(spirv.FlashDiffAttnPC{})), 32)
+	if err != nil {
+		p.Close()
+		return nil, fmt.Errorf("compile pipeline flash_diff_attn: %w", err)
+	}
+	ctx.SetPipelineName(fdaPipe, "flash_diff_attn")
+	p.named = append(p.named, fdaPipe)
+	p.flashDiffAttn = fdaPipe
+
 	unpackPipe, err := ctx.CreateComputePipeline(spirv.BuildUnpackBGRU8ToCHWF32(), uint32(unsafe.Sizeof(spirv.UnpackBGRU8PC{})), 0)
 	if err != nil {
 		p.Close()
@@ -533,6 +544,7 @@ func NewPipelines(ctx *vk.Context) (*Pipelines, error) {
 			{&p.conv3x3SmallM, spirv.BuildDirectConv3x3SmallM(), uint32(unsafe.Sizeof(spirv.ImplicitConv3x3F16PC{})), 0, "conv3x3_smallm"},
 			{&p.conv3x3SmallMT16, spirv.BuildDirectConv3x3SmallMTile16(), uint32(unsafe.Sizeof(spirv.ImplicitConv3x3F16PC{})), 0, "conv3x3_smallm_t16"},
 			{&p.conv3x3SmallMT8In16, spirv.BuildDirectConv3x3SmallMTile8InF16(), uint32(unsafe.Sizeof(spirv.ImplicitConv3x3F16PC{})), 0, "conv3x3_smallm_t8_in16"},
+			{&p.flashDiffAttnCoopF16, spirv.BuildFlashDiffAttnCoopF16(), uint32(unsafe.Sizeof(spirv.FlashDiffAttnPC{})), 32, "flash_diff_attn_coop_f16"},
 		}
 		for _, cs := range coopSpecs {
 			cp, err := ctx.CreateComputePipeline(cs.spv, cs.size, cs.sg)
@@ -567,7 +579,7 @@ func (p *Pipelines) Close() {
 		p.conv3x3F16SplitK_64_In16, p.conv3x3F16SplitK_128_In16, p.conv3x3F16SplitK_64x128_In16,
 		p.reduceSplitK, p.reduceSplitKV4, p.reduceSplitKV4F16, p.conv3x3SmallM, p.conv3x3SmallMT16, p.conv3x3SmallMT8In16, p.castF16Pad, p.castF16PadV4, p.im2col3x3F16, p.rowGemvF16,
 		p.gemv, p.gemvV4, p.gemvV4W32, p.im2col3x3, p.dwConv3x3, p.dwConv3x3Tile16, p.dwConv3x3Tile24, p.dwConv3x3Tile24F16, p.chanAffine, p.chanAffineV4, p.chanAffineV4F16, p.chanAffineV4Out16, p.reduceMean, p.reduceMeanV4, p.reduceMeanV4In16,
-		p.resize, p.resizeF16, p.pad2d, p.maxPool3x3, p.layerNorm, p.layerNormW32, p.layerNormV4D512W32, p.softmax, p.softmaxD128W32, p.softmaxTopK5,
+		p.resize, p.resizeF16, p.pad2d, p.maxPool3x3, p.layerNorm, p.layerNormW32, p.layerNormV4D512W32, p.softmax, p.softmaxD128W32, p.softmaxTopK5, p.flashDiffAttn, p.flashDiffAttnCoopF16,
 		p.unpackBGRU8, p.packDetPeaks,
 		p.transpose, p.modI64, p.gatherA0, p.gatherSc,
 	} {
@@ -871,6 +883,9 @@ func LoadSessionWithBatchOnQueue(ctx *vk.Context, pipes *Pipelines, modelPath st
 					usedFP32[n.Inputs[0]] = true
 					if len(n.Inputs) >= 3 && n.Inputs[2] != "" {
 						usedFP32[n.Inputs[2]] = true
+					}
+					if len(n.Inputs) >= 4 && n.Inputs[3] != "" {
+						usedFP32[n.Inputs[3]] = true
 					}
 					K := int(bVI.Shape[0])
 					N := int(bVI.Shape[1])
@@ -2509,6 +2524,12 @@ func (s *Session) recordNodes(
 				batch = 1
 				strideA = 0
 			}
+			var resBDA uint64
+			var resR memRange
+			if n.AttrInt(attrFusedRes, 0) != 0 && len(n.Inputs) >= 4 && n.Inputs[3] != "" {
+				resBDA = locOf(n.Inputs[3]).bda
+				resR = tRange(n.Inputs[3])
+			}
 			biasMode := uint32(0)
 			biasBDA := s.weightBuf.BDA
 			var biasR memRange
@@ -2552,7 +2573,7 @@ func (s *Session) recordNodes(
 
 				var addrB uint64
 				strideB16 := uint32(0)
-				gemmReads := []memRange{scrRA, biasR}
+				gemmReads := []memRange{scrRA, biasR, resR}
 				if b16, ok := wtF16Locs[n.Inputs[1]]; ok {
 					addrB = s.weightBuf.BDA + b16.offset
 				} else {
@@ -2588,16 +2609,60 @@ func (s *Session) recordNodes(
 				if prof != nil {
 					flops := 2 * uint64(batch) * uint64(M) * uint64(N) * uint64(K)
 					bytes := 2*uint64(batchA*M*kPad) + 2*uint64(kPad*nPad)*uint64(max(1, int(batch))) + 4*uint64(outN)
+					if resBDA != 0 {
+						bytes += 4 * uint64(outN)
+					}
 					prof.SetDetail(fmt.Sprintf("matmul[B=%d,M=%d,N=%d,K=%d]", batch, M, N, K), flops, bytes)
 				}
-				emitCoopF16(addrA, addrB, biasBDA, outL.bda, 0, M, N, kPad, nPad, strideA16, strideB16, M*N, batch, biasMode, actMode, false, gemmReads, []memRange{outR})
+				emitCoopF16(addrA, addrB, biasBDA, outL.bda, resBDA, M, N, kPad, nPad, strideA16, strideB16, M*N, batch, biasMode, actMode, false, gemmReads, []memRange{outR})
 			} else {
 				if prof != nil {
 					flops := 2 * uint64(batch) * uint64(M) * uint64(N) * uint64(K)
 					bytes := 4 * uint64(numElems(aVI.Shape)+numElems(bVI.Shape)+int64(outN))
+					if resBDA != 0 {
+						bytes += 4 * uint64(outN)
+					}
 					prof.SetDetail(fmt.Sprintf("matmul[B=%d,M=%d,N=%d,K=%d]", batch, M, N, K), flops, bytes)
 				}
-				emitFP32GEMM(locOf(n.Inputs[0]).bda, locOf(n.Inputs[1]).bda, biasBDA, outL.bda, 0, M, N, K, strideA, strideB, M*N, batch, biasMode, actMode, []memRange{tRange(n.Inputs[0]), tRange(n.Inputs[1]), biasR}, []memRange{outR})
+				emitFP32GEMM(locOf(n.Inputs[0]).bda, locOf(n.Inputs[1]).bda, biasBDA, outL.bda, resBDA, M, N, K, strideA, strideB, M*N, batch, biasMode, actMode, []memRange{tRange(n.Inputs[0]), tRange(n.Inputs[1]), biasR, resR}, []memRange{outR})
+			}
+
+		case "FlashDiffAttn":
+			B := uint32(outVI.Shape[0])
+			S := uint32(outVI.Shape[1])
+			H := uint32(n.AttrInt(attrDiffHeads, outVI.Shape[2]/32))
+			lambda := n.AttrFloat(attrDiffLambda, 0)
+			eps := n.AttrFloat(attrDiffEps, 1e-5)
+			qL := locOf(n.Inputs[0])
+			kL := locOf(n.Inputs[1])
+			vL := locOf(n.Inputs[2])
+			reads := []memRange{tRange(n.Inputs[0]), tRange(n.Inputs[1]), tRange(n.Inputs[2])}
+			maskBDA := uint64(0)
+			if len(n.Inputs) >= 4 && n.Inputs[3] != "" {
+				maskBDA = locOf(n.Inputs[3]).bda
+				reads = append(reads, tRange(n.Inputs[3]))
+			}
+			gL := locOf(n.Inputs[4])
+			bL := locOf(n.Inputs[5])
+			pc := spirv.FlashDiffAttnPC{
+				AddrQ: qL.bda, AddrK: kL.bda, AddrV: vL.bda, AddrMask: maskBDA,
+				AddrGamma: gL.bda, AddrBeta: bL.bda, AddrOut: outL.bda,
+				S: S, H: H, Lambda: lambda, Eps: eps, QScale: 1.0,
+			}
+			if prof != nil {
+				// 2*B*H*S*S*(16+16) + 2*B*H*S*S*32 = 128*B*H*S*S FLOPs
+				flops := 128 * uint64(B) * uint64(H) * uint64(S) * uint64(S)
+				bytes := uint64(B) * uint64(S) * uint64(H) * 32 * 4 * 4
+				if maskBDA != 0 {
+					bytes += uint64(B) * uint64(S) * 4
+				}
+				prof.SetDetail(fmt.Sprintf("flash_diff_attn[B=%d,H=%d,S=%d]", B, H, S), flops, bytes)
+			}
+			beforeDispatch(reads, []memRange{outR})
+			if useCoop && p.flashDiffAttnCoopF16 != nil {
+				ctx.CmdBindDispatch(cb, p.flashDiffAttnCoopF16, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), (S+31)/32, H, B)
+			} else {
+				ctx.CmdBindDispatch(cb, p.flashDiffAttn, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), (S+7)/8, H, B)
 			}
 
 		case "Mod":

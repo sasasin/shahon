@@ -78,6 +78,8 @@ func TestAllKernelsPassSpirvVal(t *testing.T) {
 		{"cast_f32_to_f16_pad_v4", BuildCastF32ToF16PadVec4},
 		{"dw_conv3x3_t24", BuildDepthwiseConv3x3Tile24},
 		{"gemv_v4", BuildGEMVVec4},
+		{"flash_diff_attn", BuildFlashDiffAttn},
+		{"flash_diff_attn_coop_f16", BuildFlashDiffAttnCoopF16},
 		{"fast_copy_v4", BuildFastCopyVec4},
 		{"contig_add_v4", func() []uint32 { return BuildContiguousBinOpVec4("add") }},
 		{"contig_mul_v4", func() []uint32 { return BuildContiguousBinOpVec4("mul") }},

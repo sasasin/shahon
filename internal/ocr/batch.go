@@ -24,9 +24,9 @@ type BatchOptions struct {
 }
 
 func envDetQueues(queueCount, workers int) int {
-	n := 3
-	if queueCount < 4 {
-		n = min(queueCount, 2)
+	n := 2
+	if queueCount < 2 {
+		n = 1
 	}
 	if raw := strings.TrimSpace(os.Getenv("FTCN_OCR_DET_QUEUES")); raw != "" {
 		if v, err := strconv.Atoi(raw); err == nil && v >= 1 {
@@ -120,10 +120,10 @@ func (p *Pipeline) ProcessBatch(imgPaths []string, params config.ParamConfig, ru
 	if cpuWorkers <= 0 {
 		cpuWorkers = min(runtime.NumCPU(), 8)
 	}
-	decWorkers := min(cpuWorkers, 4, total)
+	decWorkers := min(cpuWorkers, 8, total)
 	postWorkers := min(cpuWorkers, 4, total)
 	reconWorkers := min(cpuWorkers, 4, total)
-	maxInFlightPages := min(total, max(numDet*2, 6))
+	maxInFlightPages := min(total, max(numDet*3, 8))
 
 	type pageState struct {
 		idx       int
