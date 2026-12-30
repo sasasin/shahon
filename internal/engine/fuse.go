@@ -7,21 +7,25 @@ import (
 	"github.com/sasasin/ftcn-ocr/internal/spirv"
 )
 
-const attrFusedAct = "ftcn_act"
+const (
+	attrFusedAct = "ftcn_act"
+	attrFusedRes = "ftcn_res"
+)
 
 // FusionStats summarizes how many operator fusions were applied to a graph.
 type FusionStats struct {
-	MatMulBias   int
-	ConvSiLU     int
-	BNSiLU       int
-	MatMulSiLU   int
-	ConvGELU     int
-	BNGELU       int
-	ConvSigmoid  int
-	BNSigmoid    int
+	MatMulBias     int
+	ConvSiLU       int
+	BNSiLU         int
+	MatMulSiLU     int
+	ConvGELU       int
+	BNGELU         int
+	ConvSigmoid    int
+	BNSigmoid      int
 	StandaloneSiLU int
 	StandaloneGELU int
-	RemovedNodes int
+	ConvRes        int
+	RemovedNodes   int
 }
 
 func setNodeAct(n *onnx.Node, act uint32) {
@@ -566,6 +570,90 @@ func FuseGraph(g *onnx.Graph, si *onnx.ShapeInfo) FusionStats {
 				removed[matched[k]] = true
 			}
 			stats.StandaloneGELU++
+		}
+		stats.RemovedNodes += compactNodes(g, removed)
+	}
+
+	// Pass 6: Conv (+ optional fused activation) + Residual Add.
+	// Stores the skip tensor in n.Inputs[3] (padding n.Inputs[2] with "" if unbiased)
+	// and sets attrFusedRes = 1. Only eligible when skip is already available before node i.
+	{
+		uses := buildUseCounts(g)
+		byOut, consumers := buildNodeIndex(g)
+		removed := make([]bool, len(g.Nodes))
+		for i, n := range g.Nodes {
+			if removed[i] || n.OpType != "Conv" || len(n.Inputs) < 2 || len(n.Outputs) != 1 {
+				continue
+			}
+			if n.AttrInt(attrFusedRes, 0) != 0 || n.AttrInt("group", 1) != 1 {
+				continue
+			}
+			wVI, okW := si.Values[n.Inputs[1]]
+			outVI, okO := si.Values[n.Outputs[0]]
+			if !okW || !okO || len(wVI.Shape) != 4 || len(outVI.Shape) != 4 {
+				continue
+			}
+			kH, kW := wVI.Shape[2], wVI.Shape[3]
+			if kH != kW || (kH != 1 && kH != 3) {
+				continue
+			}
+			cout := wVI.Shape[0]
+			oHW := outVI.Shape[2] * outVI.Shape[3]
+			if cout <= 8 || oHW <= 1 {
+				continue
+			}
+			convOut := n.Outputs[0]
+			if uses[convOut] != 1 || len(consumers[convOut]) != 1 {
+				continue
+			}
+			addIdx := consumers[convOut][0]
+			if removed[addIdx] || addIdx <= i {
+				continue
+			}
+			add := g.Nodes[addIdx]
+			if add.OpType != "Add" || len(add.Inputs) != 2 || len(add.Outputs) != 1 {
+				continue
+			}
+			skip, ok := otherInput(add, convOut)
+			if !ok || skip == convOut {
+				continue
+			}
+			if _, isConst := si.Constants[skip]; isConst {
+				continue
+			}
+			if pIdx, hasProd := byOut[skip]; hasProd && pIdx >= i {
+				continue
+			}
+			skipVI, okS := si.Values[skip]
+			addVI, okA := si.Values[add.Outputs[0]]
+			if !okS || !okA || len(skipVI.Shape) != 4 || len(addVI.Shape) != 4 {
+				continue
+			}
+			sameShape := true
+			for k := 0; k < 4; k++ {
+				if outVI.Shape[k] != skipVI.Shape[k] || outVI.Shape[k] != addVI.Shape[k] {
+					sameShape = false
+					break
+				}
+			}
+			if !sameShape {
+				continue
+			}
+			if len(n.Inputs) < 3 {
+				n.Inputs = append(n.Inputs, "")
+			}
+			n.Inputs = append(n.Inputs[:3], skip)
+			if n.Attrs == nil {
+				n.Attrs = make(map[string]*onnx.Attribute, 1)
+			}
+			n.Attrs[attrFusedRes] = &onnx.Attribute{
+				Name: attrFusedRes,
+				Type: onnx.AttrInt,
+				I:    1,
+			}
+			n.Outputs[0] = add.Outputs[0]
+			removed[addIdx] = true
+			stats.ConvRes++
 		}
 		stats.RemovedNodes += compactNodes(g, removed)
 	}

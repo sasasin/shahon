@@ -1,6 +1,6 @@
 package spirv
 
-// ImplicitConv3x3F16PC is the push-constant layout for implicit/direct 3x3 FP16 Conv kernels (80 bytes).
+// ImplicitConv3x3F16PC is the push-constant layout for implicit/direct 3x3 FP16 Conv kernels (88 bytes).
 type ImplicitConv3x3F16PC struct {
 	AddrW    uint64 // [Cout, 9, CinPad] FP16
 	AddrX    uint64 // [Cin, IH, IW] FP32
@@ -18,6 +18,7 @@ type ImplicitConv3x3F16PC struct {
 	HasBias  uint32
 	ActMode  uint32
 	SplitK   uint32
+	AddrRes  uint64 // optional [Cout, OH, OW] FP32 residual (0 = disabled)
 }
 
 // buildImplicitConv3x3F16 builds an implicit 3x3 FP16 CoopMat Conv kernel reading FP32 X directly.
@@ -77,8 +78,9 @@ func buildImplicitConv3x3F16(tileMode int, splitK bool) []uint32 {
 		PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32,
 		PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32,
 		PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32,
+		PCTypeU64,
 	}
-	offsets := []uint32{0, 8, 16, 24, 32, 36, 40, 44, 48, 52, 56, 60, 64, 68, 72, 76}
+	offsets := []uint32{0, 8, 16, 24, 32, 36, 40, 44, 48, 52, 56, 60, 64, 68, 72, 76, 80}
 	kb := NewKernelBuilder(localX, types, offsets, true)
 	kb.M.Capability(CapCooperativeMatrixKHR)
 	kb.M.Capability(CapFloat16)
@@ -138,6 +140,9 @@ func buildImplicitConv3x3F16(tileMode int, splitK bool) []uint32 {
 	hasBias := kb.LoadPC(13, kb.TU32)
 	actMode := kb.LoadPC(14, kb.TU32)
 	pcSplitK := kb.LoadPC(15, kb.TU32)
+	resAddr := kb.LoadPC(16, kb.TU64)
+	hasRes := kb.u64NonZero(resAddr)
+	resBuf := kb.U64ToBuf(kb.PtrBufF32, resAddr)
 
 	lid := kb.LocalIdx()
 	lane := kb.SubLane()
@@ -431,8 +436,13 @@ func buildImplicitConv3x3F16(tileMode int, splitK bool) []uint32 {
 						kb.If(kb.INe(hasBias, kb.C0), func() {
 							kb.StoreLocal(acc, kb.FAdd(kb.LoadLocal(kb.TF32, acc), kb.LoadF32(biasBuf, mGlob)))
 						})
-						outV := kb.applyActivation(kb.LoadLocal(kb.TF32, acc), actMode)
-						kb.StoreF32(yBuf, kb.IAdd(kb.IMul(mGlob, oHW), nGlob), outV)
+						outV := kb.DeclareLocal(kb.TF32)
+						kb.StoreLocal(outV, kb.applyActivation(kb.LoadLocal(kb.TF32, acc), actMode))
+						yIdx := kb.IAdd(kb.IMul(mGlob, oHW), nGlob)
+						kb.If(hasRes, func() {
+							kb.StoreLocal(outV, kb.FAdd(kb.LoadLocal(kb.TF32, outV), kb.LoadF32(resBuf, yIdx)))
+						})
+						kb.StoreF32(yBuf, yIdx, kb.LoadLocal(kb.TF32, outV))
 					}
 				})
 			})
@@ -479,7 +489,7 @@ func BuildImplicitConv3x3F16SplitK_64x128() []uint32 {
 	return buildImplicitConv3x3F16(2, true)
 }
 
-// ReduceSplitKPC is the push-constant layout for BuildReduceSplitK (44 bytes).
+// ReduceSplitKPC is the push-constant layout for BuildReduceSplitK (56 bytes).
 type ReduceSplitKPC struct {
 	AddrPartial uint64 // [SplitK, Cout, OHW] FP32
 	AddrBias    uint64 // [Cout] FP32
@@ -489,6 +499,8 @@ type ReduceSplitKPC struct {
 	SplitK      uint32
 	HasBias     uint32
 	ActMode     uint32
+	Pad0        uint32
+	AddrRes     uint64 // optional [Cout, OHW] FP32 residual (0 = disabled)
 }
 
 // BuildReduceSplitK sums Split-K partial FP32 outputs, applies optional bias and activation.
@@ -496,9 +508,10 @@ type ReduceSplitKPC struct {
 func BuildReduceSplitK() []uint32 {
 	types := []uint32{
 		PCTypeU64, PCTypeU64, PCTypeU64,
-		PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32,
+		PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32,
+		PCTypeU64,
 	}
-	offsets := []uint32{0, 8, 16, 24, 28, 32, 36, 40}
+	offsets := []uint32{0, 8, 16, 24, 28, 32, 36, 40, 44, 48}
 	kb := NewKernelBuilder(256, types, offsets, false)
 	kb.BeginMain(256)
 
@@ -510,6 +523,9 @@ func BuildReduceSplitK() []uint32 {
 	splitK := kb.LoadPC(5, kb.TU32)
 	hasBias := kb.LoadPC(6, kb.TU32)
 	actMode := kb.LoadPC(7, kb.TU32)
+	resAddr := kb.LoadPC(9, kb.TU64)
+	hasRes := kb.u64NonZero(resAddr)
+	resBuf := kb.U64ToBuf(kb.PtrBufF32, resAddr)
 
 	total := kb.IMul(cout, oHW)
 	gid := kb.GIdX()
@@ -523,20 +539,26 @@ func BuildReduceSplitK() []uint32 {
 			m := kb.UDiv(gid, oHW)
 			kb.StoreLocal(acc, kb.FAdd(kb.LoadLocal(kb.TF32, acc), kb.LoadF32(bBuf, m)))
 		})
-		kb.StoreF32(yBuf, gid, kb.applyActivation(kb.LoadLocal(kb.TF32, acc), actMode))
+		outV := kb.DeclareLocal(kb.TF32)
+		kb.StoreLocal(outV, kb.applyActivation(kb.LoadLocal(kb.TF32, acc), actMode))
+		kb.If(hasRes, func() {
+			kb.StoreLocal(outV, kb.FAdd(kb.LoadLocal(kb.TF32, outV), kb.LoadF32(resBuf, gid)))
+		})
+		kb.StoreF32(yBuf, gid, kb.LoadLocal(kb.TF32, outV))
 	})
 	return kb.EndMain()
 }
 
 // BuildReduceSplitKVec4 sums Split-K partial FP32 outputs using 128-bit LoadVec4F32/StoreVec4F32
-// (requires OHW%4==0 and 16B-aligned AddrPartial/AddrY).
+// (requires OHW%4==0 and 16B-aligned AddrPartial/AddrY/AddrRes).
 // Dispatch: gx = (Cout*(OHW/4)+255)/256, gy = 1, gz = 1, local_size_x = 256.
 func BuildReduceSplitKVec4() []uint32 {
 	types := []uint32{
 		PCTypeU64, PCTypeU64, PCTypeU64,
-		PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32,
+		PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32,
+		PCTypeU64,
 	}
-	offsets := []uint32{0, 8, 16, 24, 28, 32, 36, 40}
+	offsets := []uint32{0, 8, 16, 24, 28, 32, 36, 40, 44, 48}
 	kb := NewKernelBuilder(256, types, offsets, false)
 	kb.BeginMain(256)
 
@@ -548,6 +570,9 @@ func BuildReduceSplitKVec4() []uint32 {
 	splitK := kb.LoadPC(5, kb.TU32)
 	hasBias := kb.LoadPC(6, kb.TU32)
 	actMode := kb.LoadPC(7, kb.TU32)
+	resAddr := kb.LoadPC(9, kb.TU64)
+	hasRes := kb.u64NonZero(resAddr)
+	resV4 := kb.U64ToBuf(kb.PtrBufVec4F32, resAddr)
 
 	oHW4 := kb.Shr(oHW, kb.C2)
 	total4 := kb.IMul(cout, oHW4)
@@ -574,10 +599,21 @@ func BuildReduceSplitKVec4() []uint32 {
 		})
 		var out [4]uint32
 		for i := 0; i < 4; i++ {
-			out[i] = kb.applyActivation(kb.LoadLocal(kb.TF32, acc[i]), actMode)
+			out[i] = kb.DeclareLocal(kb.TF32)
+			kb.StoreLocal(out[i], kb.applyActivation(kb.LoadLocal(kb.TF32, acc[i]), actMode))
 		}
+		kb.If(hasRes, func() {
+			rv4 := kb.LoadVec4F32(resV4, gid)
+			for i := 0; i < 4; i++ {
+				kb.StoreLocal(out[i], kb.FAdd(kb.LoadLocal(kb.TF32, out[i]), kb.Extract(kb.TF32, rv4, uint32(i))))
+			}
+		})
 		outV4 := kb.M.NewID()
-		kb.M.Op(OpCompositeConstruct, kb.TVec4F32, outV4, out[0], out[1], out[2], out[3])
+		kb.M.Op(OpCompositeConstruct, kb.TVec4F32, outV4,
+			kb.LoadLocal(kb.TF32, out[0]),
+			kb.LoadLocal(kb.TF32, out[1]),
+			kb.LoadLocal(kb.TF32, out[2]),
+			kb.LoadLocal(kb.TF32, out[3]))
 		kb.StoreVec4F32(yV4, gid, outV4)
 	})
 	return kb.EndMain()
@@ -592,8 +628,9 @@ func BuildDirectConv3x3SmallM() []uint32 {
 		PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32,
 		PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32,
 		PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32,
+		PCTypeU64,
 	}
-	offsets := []uint32{0, 8, 16, 24, 32, 36, 40, 44, 48, 52, 56, 60, 64, 68, 72, 76}
+	offsets := []uint32{0, 8, 16, 24, 32, 36, 40, 44, 48, 52, 56, 60, 64, 68, 72, 76, 80}
 	kb := NewKernelBuilder(256, types, offsets, false)
 	kb.BeginMain(256)
 
@@ -863,8 +900,9 @@ func BuildDirectConv3x3SmallMTile16() []uint32 {
 		PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32,
 		PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32,
 		PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32,
+		PCTypeU64,
 	}
-	offsets := []uint32{0, 8, 16, 24, 32, 36, 40, 44, 48, 52, 56, 60, 64, 68, 72, 76}
+	offsets := []uint32{0, 8, 16, 24, 32, 36, 40, 44, 48, 52, 56, 60, 64, 68, 72, 76, 80}
 	kb := NewKernelBuilder(256, types, offsets, false)
 	smemX0, ptrSX0 := kb.DeclareWorkgroupF32(18 * 18)
 	smemX1, ptrSX1 := kb.DeclareWorkgroupF32(18 * 18)

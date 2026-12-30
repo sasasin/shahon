@@ -37,7 +37,7 @@ type Im2Col3x3F16PC struct {
 	NPad    uint32
 }
 
-// CoopGEMMF16PC is the push-constant layout for BuildCoopGEMMF16xF16_{64x64,128x128} (72 bytes).
+// CoopGEMMF16PC is the push-constant layout for BuildCoopGEMMF16xF16_{64x64,128x128} (80 bytes).
 // A: [B, M, KPad] FP16 (KPad % 32 == 0)
 // B: [B, KPad, NPad] FP16 (NPad % 8 == 0)
 // C: [B, M, N] FP32
@@ -57,6 +57,7 @@ type CoopGEMMF16PC struct {
 	BiasMode uint32
 	ActMode  uint32
 	SplitK   uint32
+	AddrRes  uint64
 }
 
 // RowGEMVF16PC is the push-constant layout for BuildRowGEMVF16 (48 bytes).
@@ -84,6 +85,12 @@ type GEMVPC struct {
 	K        uint32
 	HasBias  uint32
 	ActMode  uint32
+}
+
+func (kb *KernelBuilder) u64NonZero(v uint32) uint32 {
+	hi := kb.U64ToU32(kb.ShrU64(v, kb.M.ConstantU64(kb.TU64, 32)))
+	lo := kb.U64ToU32(v)
+	return kb.INe(kb.BitOr(lo, hi), kb.C0)
 }
 
 func (kb *KernelBuilder) unpackHalf2(u32Bits uint32) (uint32, uint32) {
@@ -348,8 +355,9 @@ func buildCoopGEMMF16xF16(tileMode int, splitK bool, outF16 bool) []uint32 {
 		PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64,
 		PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32,
 		PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32,
+		PCTypeU64,
 	}
-	offsets := []uint32{0, 8, 16, 24, 32, 36, 40, 44, 48, 52, 56, 60, 64, 68}
+	offsets := []uint32{0, 8, 16, 24, 32, 36, 40, 44, 48, 52, 56, 60, 64, 68, 72}
 	kb := NewKernelBuilder(localX, types, offsets, true)
 	kb.M.Capability(CapCooperativeMatrixKHR)
 	kb.M.Capability(CapFloat16)
@@ -404,6 +412,9 @@ func buildCoopGEMMF16xF16(tileMode int, splitK bool, outF16 bool) []uint32 {
 	biasMode := kb.LoadPC(11, kb.TU32)
 	actMode := kb.LoadPC(12, kb.TU32)
 	pcSplitK := kb.LoadPC(13, kb.TU32)
+	resAddr := kb.LoadPC(14, kb.TU64)
+	hasRes := kb.u64NonZero(resAddr)
+	resBuf := kb.U64ToBuf(kb.PtrBufF32, resAddr)
 
 	lid := kb.LocalIdx()
 	lane := kb.SubLane()
@@ -670,8 +681,13 @@ func buildCoopGEMMF16xF16(tileMode int, splitK bool, outF16 bool) []uint32 {
 							kb.If(kb.IEq(biasMode, kb.C2), func() {
 								kb.StoreLocal(acc, kb.FAdd(kb.LoadLocal(kb.TF32, acc), kb.LoadF32(biasBuf, nGlob)))
 							})
-							outV := kb.applyActivation(kb.LoadLocal(kb.TF32, acc), actMode)
-							kb.StoreF32(cBuf, kb.IAdd(baseC, kb.IAdd(kb.IMul(mGlob, N), nGlob)), outV)
+							outV := kb.DeclareLocal(kb.TF32)
+							kb.StoreLocal(outV, kb.applyActivation(kb.LoadLocal(kb.TF32, acc), actMode))
+							cIdx := kb.IAdd(baseC, kb.IAdd(kb.IMul(mGlob, N), nGlob))
+							kb.If(hasRes, func() {
+								kb.StoreLocal(outV, kb.FAdd(kb.LoadLocal(kb.TF32, outV), kb.LoadF32(resBuf, cIdx)))
+							})
+							kb.StoreF32(cBuf, cIdx, kb.LoadLocal(kb.TF32, outV))
 						}
 					})
 				})

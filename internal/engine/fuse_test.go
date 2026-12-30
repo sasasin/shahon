@@ -171,4 +171,129 @@ func TestFuseGraphPatterns(t *testing.T) {
 			t.Fatalf("expected standalone SiLU=1, got %+v", st)
 		}
 	})
+
+	t.Run("ConvResAndSiLU", func(t *testing.T) {
+		g := &onnx.Graph{
+			Nodes: []*onnx.Node{
+				{OpType: "Conv", Inputs: []string{"x", "w0"}, Outputs: []string{"skip"}},
+				{OpType: "Conv", Inputs: []string{"skip", "w1"}, Outputs: []string{"c1"}},
+				{OpType: "Sigmoid", Inputs: []string{"c1"}, Outputs: []string{"sig1"}},
+				{OpType: "Mul", Inputs: []string{"c1", "sig1"}, Outputs: []string{"s1"}},
+				{OpType: "Add", Inputs: []string{"s1", "skip"}, Outputs: []string{"out1"}},
+				// Unbiased Conv + Res
+				{OpType: "Conv", Inputs: []string{"out1", "w2"}, Outputs: []string{"c2"}},
+				{OpType: "Add", Inputs: []string{"out1", "c2"}, Outputs: []string{"out2"}},
+			},
+			Outputs: []onnx.ValueInfo{{Name: "out2"}},
+		}
+		sh4 := []int64{1, 16, 8, 8}
+		wsh := []int64{16, 16, 3, 3}
+		si := makeTestSI(map[string][]int64{
+			"x": sh4, "w0": wsh, "skip": sh4, "w1": wsh, "c1": sh4, "sig1": sh4, "s1": sh4, "out1": sh4,
+			"w2": wsh, "c2": sh4, "out2": sh4,
+		}, map[string]*onnx.Tensor{})
+
+		st := FuseGraph(g, si)
+		if st.ConvSiLU != 1 || st.ConvRes != 2 || len(g.Nodes) != 3 {
+			t.Fatalf("unexpected ConvRes stats: %+v nodes=%d", st, len(g.Nodes))
+		}
+		n1 := g.Nodes[1]
+		if n1.AttrInt(attrFusedAct, 0) != int64(spirv.ActSiLU) || n1.AttrInt(attrFusedRes, 0) != 1 ||
+			len(n1.Inputs) != 4 || n1.Inputs[2] != "" || n1.Inputs[3] != "skip" || n1.Outputs[0] != "out1" {
+			t.Fatalf("unexpected fused Conv+SiLU+Res node: %+v", n1)
+		}
+		n2 := g.Nodes[2]
+		if n2.AttrInt(attrFusedRes, 0) != 1 || len(n2.Inputs) != 4 || n2.Inputs[3] != "out1" || n2.Outputs[0] != "out2" {
+			t.Fatalf("unexpected fused Conv+Res node: %+v", n2)
+		}
+	})
+
+	t.Run("ConvResRejectsLaterSkip", func(t *testing.T) {
+		g := &onnx.Graph{
+			Nodes: []*onnx.Node{
+				{OpType: "Conv", Inputs: []string{"x", "w0"}, Outputs: []string{"c0"}},
+				{OpType: "Relu", Inputs: []string{"x"}, Outputs: []string{"later"}},
+				{OpType: "Add", Inputs: []string{"c0", "later"}, Outputs: []string{"out"}},
+			},
+			Outputs: []onnx.ValueInfo{{Name: "out"}},
+		}
+		sh4 := []int64{1, 16, 8, 8}
+		wsh := []int64{16, 16, 3, 3}
+		si := makeTestSI(map[string][]int64{
+			"x": sh4, "w0": wsh, "c0": sh4, "later": sh4, "out": sh4,
+		}, map[string]*onnx.Tensor{})
+		st := FuseGraph(g, si)
+		if st.ConvRes != 0 || len(g.Nodes) != 3 {
+			t.Fatalf("expected ConvRes=0 when skip is produced after Conv, got %+v nodes=%d", st, len(g.Nodes))
+		}
+	})
+}
+
+func TestPlanConcatZeroCopy(t *testing.T) {
+	sh1 := []int64{1, 16, 4, 4} // 1024 bytes (16B aligned)
+	sh2 := []int64{1, 32, 4, 4} // 2048 bytes
+	shOut := []int64{1, 48, 4, 4}
+	shBad := []int64{1, 1, 1, 3} // 12 bytes (not 16B aligned for next input)
+	shBadOut := []int64{1, 2, 1, 3}
+	ax1 := map[string]*onnx.Attribute{"axis": {Name: "axis", Type: onnx.AttrInt, I: 1}}
+
+	g := &onnx.Graph{
+		Inputs: []onnx.ValueInfo{{Name: "g_in", Shape: sh1, DataType: onnx.DTypeFloat}},
+		Nodes: []*onnx.Node{
+			{OpType: "Conv", Inputs: []string{"g_in", "w"}, Outputs: []string{"a"}},
+			{OpType: "Resize", Inputs: []string{"g_in"}, Outputs: []string{"b"}},
+			{OpType: "Conv", Inputs: []string{"g_in", "w"}, Outputs: []string{"multi"}},
+			{OpType: "Concat", Inputs: []string{"a", "b"}, Outputs: []string{"cat_ok"}, Attrs: ax1},
+			{OpType: "Concat", Inputs: []string{"multi", "g_in"}, Outputs: []string{"cat_skip"}, Attrs: ax1},
+			{OpType: "Relu", Inputs: []string{"multi"}, Outputs: []string{"multi_use2"}},
+			{OpType: "Conv", Inputs: []string{"g_in", "w"}, Outputs: []string{"mis0"}},
+			{OpType: "Conv", Inputs: []string{"g_in", "w"}, Outputs: []string{"mis1"}},
+			{OpType: "Concat", Inputs: []string{"mis0", "mis1"}, Outputs: []string{"cat_mis"}, Attrs: ax1},
+		},
+		Outputs: []onnx.ValueInfo{{Name: "cat_ok"}, {Name: "cat_skip"}, {Name: "multi_use2"}, {Name: "cat_mis"}},
+	}
+	si := makeTestSI(map[string][]int64{
+		"g_in": sh1, "a": sh1, "b": sh2, "cat_ok": shOut,
+		"multi": sh1, "cat_skip": {1, 32, 4, 4}, "multi_use2": sh1,
+		"mis0": shBad, "mis1": shBad, "cat_mis": shBadOut,
+	}, map[string]*onnx.Tensor{})
+	wtLocs := map[string]tensorLoc{}
+	entries := map[string]*allocEntry{
+		"g_in":     {name: "g_in", size: 1024, firstUse: 0, lastUse: 5},
+		"a":        {name: "a", size: 1024, firstUse: 1, lastUse: 4},
+		"b":        {name: "b", size: 2048, firstUse: 2, lastUse: 4},
+		"multi":    {name: "multi", size: 1024, firstUse: 3, lastUse: 6},
+		"cat_ok":   {name: "cat_ok", size: 3072, firstUse: 4, lastUse: 9},
+		"cat_skip": {name: "cat_skip", size: 2048, firstUse: 5, lastUse: 9},
+		"mis0":     {name: "mis0", size: 256, firstUse: 7, lastUse: 9},
+		"mis1":     {name: "mis1", size: 256, firstUse: 8, lastUse: 9},
+		"cat_mis":  {name: "cat_mis", size: 256, firstUse: 9, lastUse: 9},
+	}
+	aliases := map[string]aliasInfo{}
+	planConcatZeroCopy(g, si, wtLocs, entries, aliases)
+
+	if al, ok := aliases["a"]; !ok || al.root != "cat_ok" || al.relOff != 0 {
+		t.Fatalf("expected 'a' aliased to cat_ok+0, got %+v ok=%v", al, ok)
+	}
+	if al, ok := aliases["b"]; !ok || al.root != "cat_ok" || al.relOff != 1024 {
+		t.Fatalf("expected 'b' aliased to cat_ok+1024, got %+v ok=%v", al, ok)
+	}
+	if entries["cat_ok"].firstUse != 1 {
+		t.Fatalf("expected cat_ok.firstUse expanded to 1, got %d", entries["cat_ok"].firstUse)
+	}
+	if _, ok := entries["a"]; ok {
+		t.Fatalf("expected 'a' removed from entries")
+	}
+	if _, ok := aliases["multi"]; ok {
+		t.Fatalf("multi-consumer 'multi' must not alias")
+	}
+	if _, ok := aliases["g_in"]; ok {
+		t.Fatalf("graph input 'g_in' must not alias")
+	}
+	if al, ok := aliases["mis0"]; !ok || al.root != "cat_mis" || al.relOff != 0 {
+		t.Fatalf("expected aligned mis0 (off=0) to alias, got %+v ok=%v", al, ok)
+	}
+	if _, ok := aliases["mis1"]; ok {
+		t.Fatalf("misaligned mis1 (off=12) must not alias")
+	}
 }

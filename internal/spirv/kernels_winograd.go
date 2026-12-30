@@ -16,9 +16,9 @@ type WinogradInF2x2PC struct {
 	TileYStart  uint32
 }
 
-// WinogradOutF2x2PC is the push-constant layout for BuildWinogradOutF2x2 (64 bytes).
+// WinogradOutF2x2PC is the push-constant layout for BuildWinogradOutF2x2 (72 bytes).
 // Transforms [16, Cout, NumTilesPad] FP16 (u32 packed pairs) -> spatial tile-row chunk
-// of [Cout, H, W] FP32 with optional fused bias and activation.
+// of [Cout, H, W] FP32 with optional fused bias, activation, and residual add.
 type WinogradOutF2x2PC struct {
 	AddrM       uint64
 	AddrBias    uint64
@@ -32,6 +32,8 @@ type WinogradOutF2x2PC struct {
 	HasBias     uint32
 	ActMode     uint32
 	TileYStart  uint32
+	Pad0        uint32
+	AddrRes     uint64 // optional [Cout, H, W] FP32 residual (0 = disabled)
 }
 
 // winogradBtdB computes the 16-element Winograd F(2x2, 3x3) input transform V = B^T d B.
@@ -180,9 +182,10 @@ func BuildWinogradOutF2x2() []uint32 {
 		PCTypeU64, PCTypeU64, PCTypeU64,
 		PCTypeU32, PCTypeU32, PCTypeU32,
 		PCTypeU32, PCTypeU32, PCTypeU32,
-		PCTypeU32, PCTypeU32, PCTypeU32,
+		PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32,
+		PCTypeU64,
 	}
-	offsets := []uint32{0, 8, 16, 24, 28, 32, 36, 40, 44, 48, 52, 56}
+	offsets := []uint32{0, 8, 16, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60, 64}
 	kb := NewKernelBuilder(256, types, offsets, false)
 	kb.BeginMain(256)
 
@@ -198,6 +201,9 @@ func BuildWinogradOutF2x2() []uint32 {
 	hasBias := kb.LoadPC(9, kb.TU32)
 	actMode := kb.LoadPC(10, kb.TU32)
 	tileYStart := kb.LoadPC(11, kb.TU32)
+	resAddr := kb.LoadPC(13, kb.TU64)
+	hasRes := kb.u64NonZero(resAddr)
+	resBuf := kb.U64ToBuf(kb.PtrBufF32, resAddr)
 
 	numTiles := kb.IMul(tilesH, tilesW)
 	ntPadHalf := kb.Shr(numTilesPad, kb.C1)
@@ -257,8 +263,13 @@ func BuildWinogradOutF2x2() []uint32 {
 							ow = kb.IAdd(ow0, kb.C1)
 						}
 						kb.If(kb.LogAnd(inH, kb.ULt(ow, w)), func() {
-							outVal := kb.applyActivation(kb.FAdd(yv[r][c], bv), actMode)
-							kb.StoreF32(yBuf, kb.IAdd(rowBase, ow), outVal)
+							outVal := kb.DeclareLocal(kb.TF32)
+							kb.StoreLocal(outVal, kb.applyActivation(kb.FAdd(yv[r][c], bv), actMode))
+							yIdx := kb.IAdd(rowBase, ow)
+							kb.If(hasRes, func() {
+								kb.StoreLocal(outVal, kb.FAdd(kb.LoadLocal(kb.TF32, outVal), kb.LoadF32(resBuf, yIdx)))
+							})
+							kb.StoreF32(yBuf, yIdx, kb.LoadLocal(kb.TF32, outVal))
 						})
 					}
 				}

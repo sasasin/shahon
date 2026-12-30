@@ -267,7 +267,7 @@ func BuildWhereF32() []uint32 {
 	return kb.EndMain()
 }
 
-// BatchedGEMMPC is the push-constant layout for BuildBatchedGEMM (64 bytes).
+// BatchedGEMMPC is the push-constant layout for BuildBatchedGEMM (72 bytes).
 // BiasMode: 0=none, 1=bias[m] (Conv bias), 2=bias[n] (Linear/Add bias).
 type BatchedGEMMPC struct {
 	AddrA    uint64
@@ -282,6 +282,7 @@ type BatchedGEMMPC struct {
 	StrideC  uint32
 	BiasMode uint32
 	ActMode  uint32
+	AddrRes  uint64
 }
 
 // BuildBatchedGEMM generates a 16x16 shared-memory tiled FP32 batched GEMM kernel.
@@ -290,8 +291,9 @@ func BuildBatchedGEMM() []uint32 {
 	types := []uint32{
 		PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64,
 		PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32,
+		PCTypeU64,
 	}
-	offsets := []uint32{0, 8, 16, 24, 32, 36, 40, 44, 48, 52, 56, 60}
+	offsets := []uint32{0, 8, 16, 24, 32, 36, 40, 44, 48, 52, 56, 60, 64}
 	kb := NewKernelBuilder(256, types, offsets, false)
 	smemA, ptrA := kb.DeclareWorkgroupF32(256)
 	smemB, ptrB := kb.DeclareWorkgroupF32(256)
@@ -309,6 +311,9 @@ func BuildBatchedGEMM() []uint32 {
 	strideC := kb.LoadPC(9, kb.TU32)
 	biasMode := kb.LoadPC(10, kb.TU32)
 	actMode := kb.LoadPC(11, kb.TU32)
+	resAddr := kb.LoadPC(12, kb.TU64)
+	hasRes := kb.u64NonZero(resAddr)
+	resBuf := kb.U64ToBuf(kb.PtrBufF32, resAddr)
 
 	lid := kb.LocalIdx()
 	tx := kb.BitAnd(lid, kb.M.ConstantU32(kb.TU32, 15))
@@ -364,7 +369,12 @@ func BuildBatchedGEMM() []uint32 {
 			kb.StoreLocal(outVar, kb.FAdd(kb.LoadLocal(kb.TF32, outVar), kb.LoadF32(biasBuf, col)))
 		})
 		cIdx := kb.IAdd(baseC, kb.IAdd(kb.IMul(row, N), col))
-		kb.StoreF32(cBuf, cIdx, kb.applyActivation(kb.LoadLocal(kb.TF32, outVar), actMode))
+		resV := kb.DeclareLocal(kb.TF32)
+		kb.StoreLocal(resV, kb.applyActivation(kb.LoadLocal(kb.TF32, outVar), actMode))
+		kb.If(hasRes, func() {
+			kb.StoreLocal(resV, kb.FAdd(kb.LoadLocal(kb.TF32, resV), kb.LoadF32(resBuf, cIdx)))
+		})
+		kb.StoreF32(cBuf, cIdx, kb.LoadLocal(kb.TF32, resV))
 	})
 	return kb.EndMain()
 }
