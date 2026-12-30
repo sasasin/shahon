@@ -53,9 +53,7 @@ typedef uint64_t VkDescriptorSetLayout;
 typedef uint64_t VkCommandPool;
 typedef uint64_t VkFence;
 typedef uint64_t VkSemaphore;
-typedef uint64_t VkEvent;
 typedef uint64_t VkQueryPool;
-typedef uint64_t VkImage;
 
 /* Results */
 #define VK_SUCCESS 0
@@ -69,13 +67,8 @@ typedef uint32_t VkStructureType;
 #define VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO 1
 #define VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO 2
 #define VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO 3
-#define VK_STRUCTURE_TYPE_SUBMIT_INFO 4
 #define VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO 5
-#define VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE 6
-#define VK_STRUCTURE_TYPE_BIND_SPARSE_INFO 7
-#define VK_STRUCTURE_TYPE_FENCE_CREATE_INFO 8
 #define VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO 9
-#define VK_STRUCTURE_TYPE_EVENT_CREATE_INFO 10
 #define VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO 11
 #define VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO 12
 #define VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO 16
@@ -85,43 +78,31 @@ typedef uint32_t VkStructureType;
 #define VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO 39
 #define VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO 40
 #define VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO 42
-#define VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER 44
-#define VK_STRUCTURE_TYPE_MEMORY_BARRIER 46
 #define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 1000059000
 #define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 1000059001
-#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2 1000059006
 #define VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO 1000060000
-#define VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO 1000072001
 #define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES 1000082000
 #define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES 1000083000
-#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR 1000141000
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES 1000094000
 #define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES 1000177000
-#define VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT 1000178000
-#define VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT 1000178001
-#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT 1000178002
 #define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES 1000207000
 #define VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO 1000207002
-#define VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO 1000207003
 #define VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO 1000207004
-#define VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO 1000207005
 #define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES 1000211000
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES 1000225000
 #define VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO 1000225001
 #define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES 1000225002
-#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT 1000237000
 #define VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO 1000244001
 #define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES 1000257000
 #define VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 1000314000
-#define VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2 1000314001
 #define VK_STRUCTURE_TYPE_DEPENDENCY_INFO 1000314003
 #define VK_STRUCTURE_TYPE_SUBMIT_INFO_2 1000314004
 #define VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO 1000314005
 #define VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO 1000314006
 #define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES 1000314007
-#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES 1000280000
 #define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_FEATURES_KHR 1000336000
 #define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR 1000506000
 #define VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR 1000506001
-#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_PROPERTIES_KHR 1000506002
 #define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT8_FEATURES_EXT 1000567000
 #define VK_STRUCTURE_TYPE_DEBUG_UTILS_OBJECT_NAME_INFO_EXT 1000128000
 #define VK_STRUCTURE_TYPE_DEBUG_UTILS_LABEL_EXT 1000128002
@@ -147,7 +128,6 @@ typedef uint32_t VkStructureType;
 #define VK_QUEUE_GRAPHICS_BIT       0x00000001U
 #define VK_QUEUE_COMPUTE_BIT        0x00000002U
 #define VK_QUEUE_TRANSFER_BIT       0x00000004U
-#define VK_QUEUE_SPARSE_BINDING_BIT 0x00000008U
 
 /* Memory property flags */
 #define VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT  0x00000001U
@@ -161,18 +141,10 @@ typedef uint32_t VkStructureType;
 /* Memory allocate flags */
 #define VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT 0x00000002U
 
-/* External memory handle types */
-#define VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT 0x00000080U
-
-/* Buffer create flags */
-#define VK_BUFFER_CREATE_SPARSE_BINDING_BIT   0x00000001U
-#define VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT 0x00000002U
-
 /* Buffer usage flags */
 #define VK_BUFFER_USAGE_TRANSFER_SRC_BIT          0x00000001U
 #define VK_BUFFER_USAGE_TRANSFER_DST_BIT          0x00000002U
 #define VK_BUFFER_USAGE_STORAGE_BUFFER_BIT        0x00000020U
-#define VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT       0x00000100U
 #define VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT 0x00020000U
 
 /* Sharing mode */
@@ -181,6 +153,11 @@ typedef uint32_t VkStructureType;
 
 /* Shader stage flags */
 #define VK_SHADER_STAGE_COMPUTE_BIT 0x00000020U
+
+/* Subgroup feature flags */
+#define VK_SUBGROUP_FEATURE_BASIC_BIT      0x00000001U
+#define VK_SUBGROUP_FEATURE_ARITHMETIC_BIT 0x00000004U
+#define VK_SUBGROUP_FEATURE_SHUFFLE_BIT    0x00000010U
 
 /* Pipeline shader stage create flags */
 #define VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT 0x00000002U
@@ -195,7 +172,6 @@ typedef uint32_t VkStructureType;
 #define VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT 0x00000004U
 
 /* Semaphore types */
-#define VK_SEMAPHORE_TYPE_BINARY   0
 #define VK_SEMAPHORE_TYPE_TIMELINE 1
 
 /* Query types & results */
@@ -206,7 +182,6 @@ typedef uint32_t VkStructureType;
 /* Pipeline stage 2 flags */
 #define VK_PIPELINE_STAGE_2_NONE               0ULL
 #define VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT    0x00000001ULL
-#define VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT  0x00000002ULL
 #define VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT 0x00000800ULL
 #define VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT   0x00001000ULL
 #define VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT 0x00002000ULL
@@ -216,7 +191,6 @@ typedef uint32_t VkStructureType;
 
 /* Access 2 flags */
 #define VK_ACCESS_2_NONE                  0ULL
-#define VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT 0x00000001ULL
 #define VK_ACCESS_2_SHADER_READ_BIT       0x00000020ULL
 #define VK_ACCESS_2_SHADER_WRITE_BIT   0x00000040ULL
 #define VK_ACCESS_2_TRANSFER_READ_BIT  0x00000800ULL
@@ -425,11 +399,23 @@ typedef struct VkPhysicalDeviceProperties2 {
     VkPhysicalDeviceProperties properties;
 } VkPhysicalDeviceProperties2;
 
-typedef struct VkPhysicalDeviceExternalMemoryHostPropertiesEXT {
+typedef struct VkPhysicalDeviceSubgroupProperties {
     VkStructureType sType;
     void*           pNext;
-    VkDeviceSize    minImportedHostPointerAlignment;
-} VkPhysicalDeviceExternalMemoryHostPropertiesEXT;
+    uint32_t        subgroupSize;
+    VkFlags         supportedStages;
+    VkFlags         supportedOperations;
+    VkBool32        quadOperationsInAllStages;
+} VkPhysicalDeviceSubgroupProperties;
+
+typedef struct VkPhysicalDeviceSubgroupSizeControlProperties {
+    VkStructureType sType;
+    void*           pNext;
+    uint32_t        minSubgroupSize;
+    uint32_t        maxSubgroupSize;
+    uint32_t        maxComputeWorkgroupSubgroups;
+    VkFlags         requiredSubgroupSizeStages;
+} VkPhysicalDeviceSubgroupSizeControlProperties;
 
 typedef struct VkPhysicalDeviceFeatures {
     VkBool32 robustBufferAccess;
@@ -554,12 +540,6 @@ typedef struct VkPhysicalDeviceSynchronization2Features {
     VkBool32        synchronization2;
 } VkPhysicalDeviceSynchronization2Features;
 
-typedef struct VkPhysicalDeviceShaderIntegerDotProductFeatures {
-    VkStructureType sType;
-    void*           pNext;
-    VkBool32        shaderIntegerDotProduct;
-} VkPhysicalDeviceShaderIntegerDotProductFeatures;
-
 typedef struct VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR {
     VkStructureType sType;
     void*           pNext;
@@ -582,14 +562,6 @@ typedef struct VkPhysicalDeviceShaderFloat8FeaturesEXT {
     VkBool32        shaderFloat8;
     VkBool32        shaderFloat8CooperativeMatrix;
 } VkPhysicalDeviceShaderFloat8FeaturesEXT;
-
-typedef struct VkPhysicalDeviceShaderBfloat16FeaturesKHR {
-    VkStructureType sType;
-    void*           pNext;
-    VkBool32        shaderBFloat16Type;
-    VkBool32        shaderBFloat16DotProduct;
-    VkBool32        shaderBFloat16CooperativeMatrix;
-} VkPhysicalDeviceShaderBfloat16FeaturesKHR;
 
 typedef struct VkCooperativeMatrixPropertiesKHR {
     VkStructureType    sType;
@@ -621,19 +593,6 @@ typedef struct VkPhysicalDeviceMemoryProperties {
     uint32_t     memoryHeapCount;
     VkMemoryHeap memoryHeaps[VK_MAX_MEMORY_HEAPS];
 } VkPhysicalDeviceMemoryProperties;
-
-typedef struct VkPhysicalDeviceMemoryProperties2 {
-    VkStructureType                  sType;
-    void*                            pNext;
-    VkPhysicalDeviceMemoryProperties memoryProperties;
-} VkPhysicalDeviceMemoryProperties2;
-
-typedef struct VkPhysicalDeviceMemoryBudgetPropertiesEXT {
-    VkStructureType sType;
-    void*           pNext;
-    VkDeviceSize    heapBudget[VK_MAX_MEMORY_HEAPS];
-    VkDeviceSize    heapUsage[VK_MAX_MEMORY_HEAPS];
-} VkPhysicalDeviceMemoryBudgetPropertiesEXT;
 
 typedef struct VkDeviceQueueCreateInfo {
     VkStructureType sType;
@@ -668,12 +627,6 @@ typedef struct VkBufferCreateInfo {
     const uint32_t* pQueueFamilyIndices;
 } VkBufferCreateInfo;
 
-typedef struct VkExternalMemoryBufferCreateInfo {
-    VkStructureType sType;
-    const void*     pNext;
-    VkFlags         handleTypes;
-} VkExternalMemoryBufferCreateInfo;
-
 typedef struct VkMemoryRequirements {
     VkDeviceSize size;
     VkDeviceSize alignment;
@@ -694,53 +647,11 @@ typedef struct VkMemoryAllocateFlagsInfo {
     uint32_t        deviceMask;
 } VkMemoryAllocateFlagsInfo;
 
-typedef struct VkImportMemoryHostPointerInfoEXT {
-    VkStructureType sType;
-    const void*     pNext;
-    VkFlags         handleType;
-    void*           pHostPointer;
-} VkImportMemoryHostPointerInfoEXT;
-
-typedef struct VkMemoryHostPointerPropertiesEXT {
-    VkStructureType sType;
-    void*           pNext;
-    uint32_t        memoryTypeBits;
-} VkMemoryHostPointerPropertiesEXT;
-
 typedef struct VkBufferDeviceAddressInfo {
     VkStructureType sType;
     const void*     pNext;
     VkBuffer        buffer;
 } VkBufferDeviceAddressInfo;
-
-typedef struct VkSparseMemoryBind {
-    VkDeviceSize   resourceOffset;
-    VkDeviceSize   size;
-    VkDeviceMemory memory;
-    VkDeviceSize   memoryOffset;
-    VkFlags        flags;
-} VkSparseMemoryBind;
-
-typedef struct VkSparseBufferMemoryBindInfo {
-    VkBuffer                  buffer;
-    uint32_t                  bindCount;
-    const VkSparseMemoryBind* pBinds;
-} VkSparseBufferMemoryBindInfo;
-
-typedef struct VkBindSparseInfo {
-    VkStructureType                     sType;
-    const void*                         pNext;
-    uint32_t                            waitSemaphoreCount;
-    const VkSemaphore*                  pWaitSemaphores;
-    uint32_t                            bufferBindCount;
-    const VkSparseBufferMemoryBindInfo* pBufferBinds;
-    uint32_t                            imageOpaqueBindCount;
-    const void*                         pImageOpaqueBinds;
-    uint32_t                            imageBindCount;
-    const void*                         pImageBinds;
-    uint32_t                            signalSemaphoreCount;
-    const VkSemaphore*                  pSignalSemaphores;
-} VkBindSparseInfo;
 
 typedef struct VkShaderModuleCreateInfo {
     VkStructureType sType;
@@ -841,23 +752,11 @@ typedef struct VkDependencyInfo {
     const void*             pImageMemoryBarriers;
 } VkDependencyInfo;
 
-typedef struct VkFenceCreateInfo {
-    VkStructureType sType;
-    const void*     pNext;
-    VkFlags         flags;
-} VkFenceCreateInfo;
-
 typedef struct VkSemaphoreCreateInfo {
     VkStructureType sType;
     const void*     pNext;
     VkFlags         flags;
 } VkSemaphoreCreateInfo;
-
-typedef struct VkEventCreateInfo {
-    VkStructureType sType;
-    const void*     pNext;
-    VkFlags         flags;
-} VkEventCreateInfo;
 
 typedef struct VkSemaphoreTypeCreateInfo {
     VkStructureType sType;
@@ -874,13 +773,6 @@ typedef struct VkSemaphoreWaitInfo {
     const VkSemaphore* pSemaphores;
     const uint64_t*    pValues;
 } VkSemaphoreWaitInfo;
-
-typedef struct VkSemaphoreSignalInfo {
-    VkStructureType sType;
-    const void*     pNext;
-    VkSemaphore     semaphore;
-    uint64_t        value;
-} VkSemaphoreSignalInfo;
 
 typedef struct VkSemaphoreSubmitInfo {
     VkStructureType sType;
@@ -977,181 +869,6 @@ typedef struct VkPipelineExecutableStatisticKHR {
     uint32_t                              format;
     VkPipelineExecutableStatisticValueKHR value;
 } VkPipelineExecutableStatisticKHR;
-
-/* --- VK_KHR_maintenance5 / Vulkan 1.4 & VK_EXT_device_generated_commands --- */
-typedef uint64_t VkIndirectExecutionSetEXT;
-typedef uint64_t VkIndirectCommandsLayoutEXT;
-
-#define VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2                                     ((VkStructureType)1000146003)
-#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES                    ((VkStructureType)1000470000)
-#define VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO                       ((VkStructureType)1000470005)
-#define VK_STRUCTURE_TYPE_BUFFER_USAGE_FLAGS_2_CREATE_INFO                          ((VkStructureType)1000470006)
-#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEVICE_GENERATED_COMMANDS_FEATURES_EXT    ((VkStructureType)1000572000)
-#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEVICE_GENERATED_COMMANDS_PROPERTIES_EXT  ((VkStructureType)1000572001)
-#define VK_STRUCTURE_TYPE_GENERATED_COMMANDS_MEMORY_REQUIREMENTS_INFO_EXT           ((VkStructureType)1000572002)
-#define VK_STRUCTURE_TYPE_INDIRECT_EXECUTION_SET_CREATE_INFO_EXT                    ((VkStructureType)1000572003)
-#define VK_STRUCTURE_TYPE_GENERATED_COMMANDS_INFO_EXT                               ((VkStructureType)1000572004)
-#define VK_STRUCTURE_TYPE_INDIRECT_COMMANDS_LAYOUT_CREATE_INFO_EXT                  ((VkStructureType)1000572006)
-#define VK_STRUCTURE_TYPE_INDIRECT_COMMANDS_LAYOUT_TOKEN_EXT                        ((VkStructureType)1000572007)
-#define VK_STRUCTURE_TYPE_WRITE_INDIRECT_EXECUTION_SET_PIPELINE_EXT                 ((VkStructureType)1000572008)
-#define VK_STRUCTURE_TYPE_INDIRECT_EXECUTION_SET_PIPELINE_INFO_EXT                  ((VkStructureType)1000572010)
-#define VK_STRUCTURE_TYPE_GENERATED_COMMANDS_PIPELINE_INFO_EXT                      ((VkStructureType)1000572013)
-
-#define VK_PIPELINE_STAGE_2_COMMAND_PREPROCESS_BIT_EXT   ((VkFlags64)0x00020000ULL)
-#define VK_ACCESS_2_COMMAND_PREPROCESS_READ_BIT_EXT      ((VkFlags64)0x00020000ULL)
-#define VK_ACCESS_2_COMMAND_PREPROCESS_WRITE_BIT_EXT     ((VkFlags64)0x00040000ULL)
-#define VK_BUFFER_USAGE_2_PREPROCESS_BUFFER_BIT_EXT      ((VkFlags64)0x80000000ULL)
-#define VK_PIPELINE_CREATE_2_INDIRECT_BINDABLE_BIT_EXT   ((VkFlags64)0x4000000000ULL)
-
-#define VK_INDIRECT_EXECUTION_SET_INFO_TYPE_PIPELINES_EXT         0U
-#define VK_INDIRECT_EXECUTION_SET_INFO_TYPE_SHADER_OBJECTS_EXT    1U
-
-#define VK_INDIRECT_COMMANDS_TOKEN_TYPE_EXECUTION_SET_EXT         0U
-#define VK_INDIRECT_COMMANDS_TOKEN_TYPE_PUSH_CONSTANT_EXT         1U
-#define VK_INDIRECT_COMMANDS_TOKEN_TYPE_SEQUENCE_INDEX_EXT        2U
-#define VK_INDIRECT_COMMANDS_TOKEN_TYPE_DISPATCH_EXT              9U
-
-#define VK_INDIRECT_COMMANDS_LAYOUT_USAGE_EXPLICIT_PREPROCESS_BIT_EXT  0x00000001U
-#define VK_INDIRECT_COMMANDS_LAYOUT_USAGE_UNORDERED_SEQUENCES_BIT_EXT  0x00000002U
-
-typedef struct VkMemoryRequirements2 {
-    VkStructureType      sType;
-    void*                pNext;
-    VkMemoryRequirements memoryRequirements;
-} VkMemoryRequirements2;
-
-typedef struct VkPhysicalDeviceMaintenance5Features {
-    VkStructureType sType;
-    void*           pNext;
-    VkBool32        maintenance5;
-} VkPhysicalDeviceMaintenance5Features;
-
-typedef struct VkPipelineCreateFlags2CreateInfo {
-    VkStructureType sType;
-    const void*     pNext;
-    VkFlags64       flags;
-} VkPipelineCreateFlags2CreateInfo;
-
-typedef struct VkBufferUsageFlags2CreateInfo {
-    VkStructureType sType;
-    const void*     pNext;
-    VkFlags64       usage;
-} VkBufferUsageFlags2CreateInfo;
-
-typedef struct VkPhysicalDeviceDeviceGeneratedCommandsFeaturesEXT {
-    VkStructureType sType;
-    void*           pNext;
-    VkBool32        deviceGeneratedCommands;
-    VkBool32        dynamicGeneratedPipelineLayout;
-} VkPhysicalDeviceDeviceGeneratedCommandsFeaturesEXT;
-
-typedef struct VkPhysicalDeviceDeviceGeneratedCommandsPropertiesEXT {
-    VkStructureType sType;
-    void*           pNext;
-    uint32_t        maxIndirectPipelineCount;
-    uint32_t        maxIndirectShaderObjectCount;
-    uint32_t        maxIndirectSequenceCount;
-    uint32_t        maxIndirectCommandsTokenCount;
-    uint32_t        maxIndirectCommandsTokenOffset;
-    uint32_t        maxIndirectCommandsIndirectStride;
-    VkFlags         supportedIndirectCommandsInputModes;
-    VkFlags         supportedIndirectCommandsShaderStages;
-    VkFlags         supportedIndirectCommandsShaderStagesPipelineBinding;
-    VkFlags         supportedIndirectCommandsShaderStagesShaderBinding;
-    VkBool32        deviceGeneratedCommandsTransformFeedback;
-    VkBool32        deviceGeneratedCommandsMultiDrawIndirectCount;
-} VkPhysicalDeviceDeviceGeneratedCommandsPropertiesEXT;
-
-typedef struct VkGeneratedCommandsMemoryRequirementsInfoEXT {
-    VkStructureType             sType;
-    const void*                 pNext;
-    VkIndirectExecutionSetEXT   indirectExecutionSet;
-    VkIndirectCommandsLayoutEXT indirectCommandsLayout;
-    uint32_t                    maxSequenceCount;
-    uint32_t                    maxDrawCount;
-} VkGeneratedCommandsMemoryRequirementsInfoEXT;
-
-typedef struct VkIndirectExecutionSetPipelineInfoEXT {
-    VkStructureType sType;
-    const void*     pNext;
-    VkPipeline      initialPipeline;
-    uint32_t        maxPipelineCount;
-} VkIndirectExecutionSetPipelineInfoEXT;
-
-typedef union VkIndirectExecutionSetInfoEXT {
-    const VkIndirectExecutionSetPipelineInfoEXT* pPipelineInfo;
-    const void*                                  pShaderInfo;
-} VkIndirectExecutionSetInfoEXT;
-
-typedef struct VkIndirectExecutionSetCreateInfoEXT {
-    VkStructureType               sType;
-    const void*                   pNext;
-    uint32_t                      type;
-    VkIndirectExecutionSetInfoEXT info;
-} VkIndirectExecutionSetCreateInfoEXT;
-
-typedef struct VkWriteIndirectExecutionSetPipelineEXT {
-    VkStructureType sType;
-    const void*     pNext;
-    uint32_t        index;
-    VkPipeline      pipeline;
-} VkWriteIndirectExecutionSetPipelineEXT;
-
-typedef struct VkIndirectCommandsPushConstantTokenEXT {
-    VkPushConstantRange updateRange;
-} VkIndirectCommandsPushConstantTokenEXT;
-
-typedef struct VkIndirectCommandsExecutionSetTokenEXT {
-    uint32_t type;
-    VkFlags  shaderStages;
-} VkIndirectCommandsExecutionSetTokenEXT;
-
-typedef union VkIndirectCommandsTokenDataEXT {
-    const VkIndirectCommandsPushConstantTokenEXT* pPushConstant;
-    const void*                                   pVertexBuffer;
-    const void*                                   pIndexBuffer;
-    const VkIndirectCommandsExecutionSetTokenEXT* pExecutionSet;
-} VkIndirectCommandsTokenDataEXT;
-
-typedef struct VkIndirectCommandsLayoutTokenEXT {
-    VkStructureType                sType;
-    const void*                    pNext;
-    uint32_t                       type;
-    VkIndirectCommandsTokenDataEXT data;
-    uint32_t                       offset;
-} VkIndirectCommandsLayoutTokenEXT;
-
-typedef struct VkIndirectCommandsLayoutCreateInfoEXT {
-    VkStructureType                         sType;
-    const void*                             pNext;
-    VkFlags                                 flags;
-    VkFlags                                 shaderStages;
-    uint32_t                                indirectStride;
-    VkPipelineLayout                        pipelineLayout;
-    uint32_t                                tokenCount;
-    const VkIndirectCommandsLayoutTokenEXT* pTokens;
-} VkIndirectCommandsLayoutCreateInfoEXT;
-
-typedef struct VkGeneratedCommandsPipelineInfoEXT {
-    VkStructureType sType;
-    void*           pNext;
-    VkPipeline      pipeline;
-} VkGeneratedCommandsPipelineInfoEXT;
-
-typedef struct VkGeneratedCommandsInfoEXT {
-    VkStructureType             sType;
-    const void*                 pNext;
-    VkFlags                     shaderStages;
-    VkIndirectExecutionSetEXT   indirectExecutionSet;
-    VkIndirectCommandsLayoutEXT indirectCommandsLayout;
-    VkDeviceAddress             indirectAddress;
-    VkDeviceSize                indirectAddressSize;
-    VkDeviceAddress             preprocessAddress;
-    VkDeviceSize                preprocessSize;
-    uint32_t                    maxSequenceCount;
-    VkDeviceAddress             sequenceCountAddress;
-    uint32_t                    maxDrawCount;
-} VkGeneratedCommandsInfoEXT;
 
 #ifdef __cplusplus
 }

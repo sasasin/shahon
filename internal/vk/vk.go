@@ -9,6 +9,9 @@ import "C"
 
 import (
 	"fmt"
+	"os"
+	"strconv"
+	"strings"
 	"sync"
 	"unsafe"
 )
@@ -23,20 +26,7 @@ const (
 	BufUsageTransferSrc uint32 = C.VK_BUFFER_USAGE_TRANSFER_SRC_BIT
 	BufUsageTransferDst uint32 = C.VK_BUFFER_USAGE_TRANSFER_DST_BIT
 	BufUsageStorage     uint32 = C.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
-	BufUsageIndirect    uint32 = C.VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT
 	BufUsageBDA         uint32 = C.VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT
-	BufUsagePreprocess  uint32 = 0x80000000 // VK_BUFFER_USAGE_2_PREPROCESS_BUFFER_BIT_EXT
-
-	DGCUsageExplicitPreprocess uint32 = C.VK_INDIRECT_COMMANDS_LAYOUT_USAGE_EXPLICIT_PREPROCESS_BIT_EXT
-	DGCUsageUnorderedSequences uint32 = C.VK_INDIRECT_COMMANDS_LAYOUT_USAGE_UNORDERED_SEQUENCES_BIT_EXT
-
-	DGCTokenExecutionSet  uint32 = C.VK_INDIRECT_COMMANDS_TOKEN_TYPE_EXECUTION_SET_EXT
-	DGCTokenPushConstant  uint32 = C.VK_INDIRECT_COMMANDS_TOKEN_TYPE_PUSH_CONSTANT_EXT
-	DGCTokenSequenceIndex uint32 = C.VK_INDIRECT_COMMANDS_TOKEN_TYPE_SEQUENCE_INDEX_EXT
-	DGCTokenDispatch      uint32 = C.VK_INDIRECT_COMMANDS_TOKEN_TYPE_DISPATCH_EXT
-
-	BufCreateSparseBinding   uint32 = C.VK_BUFFER_CREATE_SPARSE_BINDING_BIT
-	BufCreateSparseResidency uint32 = C.VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT
 
 	CmdUsageOneTime      uint32 = C.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT
 	CmdUsageSimultaneous uint32 = C.VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT
@@ -123,57 +113,70 @@ func ScopeName(s uint32) string {
 
 // DeviceInfo summarizes physical device capabilities and limits.
 type DeviceInfo struct {
-	Name                         string
-	APIVersion                   uint32
-	DriverVersion                uint32
-	VendorID                     uint32
-	DeviceID                     uint32
-	QueueFamily                  uint32
-	QueueCount                   uint32
-	TimestampPeriodNS            float32
-	MaxPushConstantsSize         uint32
-	MaxComputeSharedMemorySize   uint32
-	MaxComputeWorkGroupInvocs    uint32
-	MinImportedHostPointerAlign  uint64
-	HasCoopMatrix                bool
-	HasFloat8                    bool
-	HasFloat8CoopMatrix          bool
-	HasBFloat16                  bool
-	HasBFloat16CoopMatrix        bool
-	HasMemoryBudget              bool
-	HasExtMemHost                bool
-	HasSparseResidency           bool
-	HasSubgroupSizeControl       bool
-	HasDebugUtils                  bool
-	HasPipelineExecProps           bool
-	HasDeviceGeneratedCommands     bool
-	HasDynamicGeneratedPipeLayout  bool
-	DGCMaxIndirectPipelines        uint32
-	DGCMaxIndirectSequences        uint32
-	DGCMaxIndirectTokens           uint32
-	DGCMaxIndirectStride           uint32
-	DGCPipelineBindCompute         bool
-	MemoryTypes                    []MemoryTypeInfo
-	MemoryHeaps                  []MemoryHeapInfo
+	DeviceIndex                int
+	Name                       string
+	APIVersion                 uint32
+	VendorID                   uint32
+	DeviceID                   uint32
+	DeviceType                 uint32
+	QueueFamily                uint32
+	QueueCount                 uint32
+	TimestampPeriodNS          float32
+	MaxPushConstantsSize       uint32
+	MaxComputeSharedMemorySize uint32
+	SubgroupSize               uint32
+	MinSubgroupSize            uint32
+	MaxSubgroupSize            uint32
+	HasShaderFloat16           bool
+	HasCoopMatrix              bool
+	HasFloat8                  bool
+	HasFloat8CoopMatrix        bool
+	HasSubgroupSizeControl     bool
+	HasDebugUtils              bool
+	HasPipelineExecProps       bool
 }
 
-type MemoryTypeInfo struct {
-	Index         uint32
-	HeapIndex     uint32
-	PropertyFlags uint32
+// PhysicalDeviceSummary describes a Vulkan physical device discovered by ListDevices.
+type PhysicalDeviceSummary struct {
+	Index                  int
+	Name                   string
+	APIVersion             uint32
+	VendorID               uint32
+	DeviceID               uint32
+	DeviceType             uint32
+	SubgroupSize           uint32
+	MinSubgroupSize        uint32
+	MaxSubgroupSize        uint32
+	HasSubgroupSizeControl bool
+	HasCoopF16             bool
+	Supported              bool
+	Reason                 string
 }
 
-type MemoryHeapInfo struct {
-	Index uint32
-	Size  uint64
-	Flags uint32
+// DeviceTypeName returns a human-readable label for VkPhysicalDeviceType.
+func DeviceTypeName(t uint32) string {
+	switch t {
+	case 1:
+		return "integrated"
+	case 2:
+		return "discrete"
+	case 3:
+		return "virtual"
+	case 4:
+		return "cpu"
+	default:
+		return "other"
+	}
 }
 
-type HeapBudget struct {
-	HeapIndex uint32
-	Size      uint64
-	Budget    uint64
-	Usage     uint64
+// FormatAPIVersion formats a packed Vulkan API version (e.g. 1.4.354).
+func FormatAPIVersion(v uint32) string {
+	return fmt.Sprintf("%d.%d.%d", (v>>22)&0x7f, (v>>12)&0x3ff, v&0xfff)
+}
+
+type memoryTypeInfo struct {
+	index         uint32
+	propertyFlags uint32
 }
 
 type CoopMatrixProps struct {
@@ -197,26 +200,105 @@ type DispatchHook interface {
 }
 
 type Context struct {
-	c                 *C.sinf_vk_ctx
-	Info              DeviceInfo
-	Hook              DispatchHook
-	queueMu           []sync.Mutex
-	indirectGateBuf   *Buffer
-	indirectGateAlloc func(gx, gy, gz uint32) uint64
+	c        *C.sinf_vk_ctx
+	Info     DeviceInfo
+	Hook     DispatchHook
+	memTypes []memoryTypeInfo
+	queueMu  []sync.Mutex
 }
 
-// SetIndirectGate temporarily redirects CmdBindDispatch calls during command-buffer recording
-// to CmdBindDispatchIndirect using buf and the byte offset returned by alloc(gx, gy, gz).
-// Pass nil to restore direct dispatching.
-func (ctx *Context) SetIndirectGate(buf *Buffer, alloc func(gx, gy, gz uint32) uint64) {
-	ctx.indirectGateBuf = buf
-	ctx.indirectGateAlloc = alloc
+// ListDevices enumerates all Vulkan physical devices and probes ftcn-ocr compatibility.
+func ListDevices() ([]PhysicalDeviceSummary, error) {
+	const maxDevices = 32
+	var raw [maxDevices]C.sinf_vk_device_info
+	var count C.uint32_t
+	var errbuf [512]C.char
+	r := C.sinf_vk_list_devices(&raw[0], maxDevices, &count, &errbuf[0], C.size_t(len(errbuf)))
+	if r != C.VK_SUCCESS {
+		return nil, fmt.Errorf("vk list devices failed (VkResult=%d): %s", int32(r), C.GoString(&errbuf[0]))
+	}
+	out := make([]PhysicalDeviceSummary, int(count))
+	for i := 0; i < int(count); i++ {
+		out[i] = PhysicalDeviceSummary{
+			Index:                  int(raw[i].index),
+			Name:                   C.GoString(&raw[i].name[0]),
+			APIVersion:             uint32(raw[i].api_version),
+			VendorID:               uint32(raw[i].vendor_id),
+			DeviceID:               uint32(raw[i].device_id),
+			DeviceType:             uint32(raw[i].device_type),
+			SubgroupSize:           uint32(raw[i].subgroup_size),
+			MinSubgroupSize:        uint32(raw[i].min_subgroup_size),
+			MaxSubgroupSize:        uint32(raw[i].max_subgroup_size),
+			HasSubgroupSizeControl: raw[i].has_subgroup_size_control != 0,
+			HasCoopF16:             raw[i].has_coop_f16 != 0,
+			Supported:              raw[i].supported != 0,
+			Reason:                 C.GoString(&raw[i].reason[0]),
+		}
+	}
+	return out, nil
+}
+
+func formatDeviceList(devices []PhysicalDeviceSummary) string {
+	if len(devices) == 0 {
+		return "none"
+	}
+	parts := make([]string, len(devices))
+	for i, d := range devices {
+		parts[i] = fmt.Sprintf("[%d] %s", d.Index, d.Name)
+	}
+	return strings.Join(parts, ", ")
+}
+
+// ResolveDeviceIndex resolves a GPU selector (empty=auto, numeric index, or case-insensitive name substring).
+func ResolveDeviceIndex(devices []PhysicalDeviceSummary, spec string) (int, error) {
+	spec = strings.TrimSpace(spec)
+	if spec == "" {
+		return -1, nil
+	}
+	if idx, err := strconv.Atoi(spec); err == nil {
+		if idx < 0 || idx >= len(devices) {
+			return -1, fmt.Errorf("GPU index %d out of range (available: %s)", idx, formatDeviceList(devices))
+		}
+		return idx, nil
+	}
+	needle := strings.ToLower(spec)
+	var matches []PhysicalDeviceSummary
+	for _, d := range devices {
+		if strings.Contains(strings.ToLower(d.Name), needle) {
+			matches = append(matches, d)
+		}
+	}
+	switch len(matches) {
+	case 0:
+		return -1, fmt.Errorf("no Vulkan device matching %q (available: %s)", spec, formatDeviceList(devices))
+	case 1:
+		return matches[0].Index, nil
+	default:
+		return -1, fmt.Errorf("ambiguous Vulkan device %q matches multiple devices (%s); specify an index with --gpu <N>", spec, formatDeviceList(matches))
+	}
 }
 
 func NewContext() (*Context, error) {
+	return NewContextWithGPU(os.Getenv("FTCN_OCR_GPU"))
+}
+
+// NewContextWithGPU initializes Vulkan on the device selected by spec (empty=auto, index, or name substring).
+func NewContextWithGPU(spec string) (*Context, error) {
+	idx := -1
+	if strings.TrimSpace(spec) != "" {
+		devs, err := ListDevices()
+		if err != nil {
+			return nil, err
+		}
+		idx, err = ResolveDeviceIndex(devs, spec)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	c := (*C.sinf_vk_ctx)(C.calloc(1, C.sizeof_sinf_vk_ctx))
 	var errbuf [512]C.char
-	r := C.sinf_vk_init(c, &errbuf[0], C.size_t(len(errbuf)))
+	r := C.sinf_vk_init_device(c, C.int32_t(idx), &errbuf[0], C.size_t(len(errbuf)))
 	if r != C.VK_SUCCESS {
 		C.sinf_vk_destroy(c)
 		C.free(unsafe.Pointer(c))
@@ -224,58 +306,41 @@ func NewContext() (*Context, error) {
 	}
 
 	info := DeviceInfo{
-		Name:                        C.GoString(&c.props.deviceName[0]),
-		APIVersion:                  uint32(c.props.apiVersion),
-		DriverVersion:               uint32(c.props.driverVersion),
-		VendorID:                    uint32(c.props.vendorID),
-		DeviceID:                    uint32(c.props.deviceID),
-		QueueFamily:                 uint32(c.queue_family),
-		QueueCount:                  uint32(c.queue_count),
-		TimestampPeriodNS:           float32(c.props.limits.timestampPeriod),
-		MaxPushConstantsSize:        uint32(c.props.limits.maxPushConstantsSize),
-		MaxComputeSharedMemorySize:  uint32(c.props.limits.maxComputeSharedMemorySize),
-		MaxComputeWorkGroupInvocs:   uint32(c.props.limits.maxComputeWorkGroupInvocations),
-		MinImportedHostPointerAlign: uint64(c.min_host_ptr_align),
-		HasCoopMatrix:               c.has_coop_matrix != 0,
-		HasFloat8:                   c.has_float8 != 0,
-		HasFloat8CoopMatrix:         c.has_float8_coop_matrix != 0,
-		HasBFloat16:                 c.has_bfloat16 != 0,
-		HasBFloat16CoopMatrix:       c.has_bfloat16_coop_matrix != 0,
-		HasMemoryBudget:             c.has_memory_budget != 0,
-		HasExtMemHost:               c.has_ext_mem_host != 0,
-		HasSparseResidency:          c.has_sparse_residency != 0,
-		HasSubgroupSizeControl:      c.has_subgroup_size_control != 0,
-		HasDebugUtils:                 c.has_debug_utils != 0,
-		HasPipelineExecProps:          c.has_pipeline_exec_props != 0,
-		HasDeviceGeneratedCommands:    c.has_dgc != 0,
-		HasDynamicGeneratedPipeLayout: c.has_dgc_dynamic_layout != 0,
-		DGCMaxIndirectPipelines:       uint32(c.dgc_max_indirect_pipelines),
-		DGCMaxIndirectSequences:       uint32(c.dgc_max_indirect_sequences),
-		DGCMaxIndirectTokens:          uint32(c.dgc_max_indirect_tokens),
-		DGCMaxIndirectStride:          uint32(c.dgc_max_indirect_stride),
-		DGCPipelineBindCompute:        c.dgc_pipeline_bind_compute != 0,
+		DeviceIndex:                int(c.device_index),
+		Name:                       C.GoString(&c.props.deviceName[0]),
+		APIVersion:                 uint32(c.props.apiVersion),
+		VendorID:                   uint32(c.props.vendorID),
+		DeviceID:                   uint32(c.props.deviceID),
+		DeviceType:                 uint32(c.props.deviceType),
+		QueueFamily:                uint32(c.queue_family),
+		QueueCount:                 uint32(c.queue_count),
+		TimestampPeriodNS:          float32(c.props.limits.timestampPeriod),
+		MaxPushConstantsSize:       uint32(c.props.limits.maxPushConstantsSize),
+		MaxComputeSharedMemorySize: uint32(c.props.limits.maxComputeSharedMemorySize),
+		SubgroupSize:               uint32(c.subgroup_size),
+		MinSubgroupSize:            uint32(c.min_subgroup_size),
+		MaxSubgroupSize:            uint32(c.max_subgroup_size),
+		HasShaderFloat16:           c.has_shader_float16 != 0,
+		HasCoopMatrix:              c.has_coop_matrix != 0,
+		HasFloat8:                  c.has_float8 != 0,
+		HasFloat8CoopMatrix:        c.has_float8_coop_matrix != 0,
+		HasSubgroupSizeControl:     c.has_subgroup_size_control != 0,
+		HasDebugUtils:              c.has_debug_utils != 0,
+		HasPipelineExecProps:       c.has_pipeline_exec_props != 0,
 	}
+	memTypes := make([]memoryTypeInfo, int(c.mem_props.memoryTypeCount))
 	for i := uint32(0); i < uint32(c.mem_props.memoryTypeCount); i++ {
 		mt := c.mem_props.memoryTypes[i]
-		info.MemoryTypes = append(info.MemoryTypes, MemoryTypeInfo{
-			Index:         i,
-			HeapIndex:     uint32(mt.heapIndex),
-			PropertyFlags: uint32(mt.propertyFlags),
-		})
-	}
-	for i := uint32(0); i < uint32(c.mem_props.memoryHeapCount); i++ {
-		mh := c.mem_props.memoryHeaps[i]
-		info.MemoryHeaps = append(info.MemoryHeaps, MemoryHeapInfo{
-			Index: i,
-			Size:  uint64(mh.size),
-			Flags: uint32(mh.flags),
-		})
+		memTypes[i] = memoryTypeInfo{
+			index:         i,
+			propertyFlags: uint32(mt.propertyFlags),
+		}
 	}
 	nq := int(info.QueueCount)
 	if nq < 1 {
 		nq = 1
 	}
-	return &Context{c: c, Info: info, queueMu: make([]sync.Mutex, nq)}, nil
+	return &Context{c: c, Info: info, memTypes: memTypes, queueMu: make([]sync.Mutex, nq)}, nil
 }
 
 func (ctx *Context) Close() {
@@ -287,36 +352,16 @@ func (ctx *Context) Close() {
 	ctx.c = nil
 }
 
-func (ctx *Context) FindMemoryType(typeBits uint32, required uint32, forbidden uint32) (uint32, error) {
-	for _, mt := range ctx.Info.MemoryTypes {
-		if (typeBits & (1 << mt.Index)) == 0 {
+func (ctx *Context) findMemoryType(typeBits uint32, required uint32, forbidden uint32) (uint32, error) {
+	for _, mt := range ctx.memTypes {
+		if (typeBits & (1 << mt.index)) == 0 {
 			continue
 		}
-		if (mt.PropertyFlags&required) == required && (mt.PropertyFlags&forbidden) == 0 {
-			return mt.Index, nil
+		if (mt.propertyFlags&required) == required && (mt.propertyFlags&forbidden) == 0 {
+			return mt.index, nil
 		}
 	}
 	return 0, fmt.Errorf("no matching memory type (bits=0x%x req=0x%x forbid=0x%x)", typeBits, required, forbidden)
-}
-
-func (ctx *Context) QueryMemoryBudget() ([]HeapBudget, error) {
-	var budgets [C.VK_MAX_MEMORY_HEAPS]C.VkDeviceSize
-	var usages [C.VK_MAX_MEMORY_HEAPS]C.VkDeviceSize
-	var count C.uint32_t
-	r := C.sinf_vk_query_memory_budget(ctx.c, &budgets[0], &usages[0], &count)
-	if r != C.VK_SUCCESS {
-		return nil, fmt.Errorf("query memory budget failed: %d", int32(r))
-	}
-	out := make([]HeapBudget, int(count))
-	for i := 0; i < int(count); i++ {
-		out[i] = HeapBudget{
-			HeapIndex: uint32(i),
-			Size:      ctx.Info.MemoryHeaps[i].Size,
-			Budget:    uint64(budgets[i]),
-			Usage:     uint64(usages[i]),
-		}
-	}
-	return out, nil
 }
 
 func (ctx *Context) QueryCoopMatrixProps() ([]CoopMatrixProps, error) {
@@ -359,18 +404,16 @@ type Buffer struct {
 	MemTypeBit uint32
 	MemTypeIdx uint32
 	Mapped     unsafe.Pointer
-	Sparse     bool
-	External   bool
 }
 
 func (ctx *Context) CreateBuffer(size uint64, usage uint32, memRequired uint32, memForbidden uint32) (*Buffer, error) {
 	var buf C.VkBuffer
 	var req C.VkMemoryRequirements
-	r := C.sinf_vk_create_buffer(ctx.c, C.VkDeviceSize(size), C.VkFlags(usage), 0, 0, &buf, &req)
+	r := C.sinf_vk_create_buffer(ctx.c, C.VkDeviceSize(size), C.VkFlags(usage), &buf, &req)
 	if r != C.VK_SUCCESS {
 		return nil, fmt.Errorf("vkCreateBuffer(%d) failed: %d", size, int32(r))
 	}
-	mt, err := ctx.FindMemoryType(uint32(req.memoryTypeBits), memRequired, memForbidden)
+	mt, err := ctx.findMemoryType(uint32(req.memoryTypeBits), memRequired, memForbidden)
 	if err != nil {
 		C.sinf_vk_destroy_buffer(ctx.c, buf)
 		return nil, err
@@ -406,106 +449,6 @@ func (ctx *Context) CreateBuffer(size uint64, usage uint32, memRequired uint32, 
 	}, nil
 }
 
-// CreateHostImportedBuffer wraps a page-aligned host allocation (e.g. mmap) via VK_EXT_external_memory_host.
-func (ctx *Context) CreateHostImportedBuffer(hostPtr unsafe.Pointer, size uint64, usage uint32) (*Buffer, error) {
-	var buf C.VkBuffer
-	var req C.VkMemoryRequirements
-	r := C.sinf_vk_create_buffer(ctx.c, C.VkDeviceSize(size), C.VkFlags(usage), 0, 1, &buf, &req)
-	if r != C.VK_SUCCESS {
-		return nil, fmt.Errorf("vkCreateBuffer(ext_host, %d) failed: %d", size, int32(r))
-	}
-	bdaFlag := uint32(0)
-	if (usage & BufUsageBDA) != 0 {
-		bdaFlag = 1
-	}
-	var mem C.VkDeviceMemory
-	var mt C.uint32_t
-	r = C.sinf_vk_import_host_memory(ctx.c, hostPtr, C.VkDeviceSize(size), req.memoryTypeBits, C.uint32_t(bdaFlag), &mem, &mt)
-	if r != C.VK_SUCCESS {
-		C.sinf_vk_destroy_buffer(ctx.c, buf)
-		return nil, fmt.Errorf("import host memory(%d) failed: %d", size, int32(r))
-	}
-	r = C.sinf_vk_bind_buffer_memory(ctx.c, buf, mem, 0)
-	if r != C.VK_SUCCESS {
-		C.sinf_vk_free_memory(ctx.c, mem)
-		C.sinf_vk_destroy_buffer(ctx.c, buf)
-		return nil, fmt.Errorf("bind host imported buffer failed: %d", int32(r))
-	}
-	var bda uint64
-	if bdaFlag != 0 {
-		bda = uint64(C.sinf_vk_buffer_bda(ctx.c, buf))
-	}
-	return &Buffer{
-		Handle:     uint64(buf),
-		Memory:     uint64(mem),
-		Size:       size,
-		BDA:        bda,
-		Alignment:  uint64(req.alignment),
-		MemTypeBit: uint32(req.memoryTypeBits),
-		MemTypeIdx: uint32(mt),
-		Mapped:     hostPtr,
-		External:   true,
-	}, nil
-}
-
-// CreateSparseBuffer reserves GPU virtual address space without backing physical VRAM.
-func (ctx *Context) CreateSparseBuffer(size uint64, usage uint32, residency bool) (*Buffer, error) {
-	var buf C.VkBuffer
-	var req C.VkMemoryRequirements
-	flags := BufCreateSparseBinding
-	if residency {
-		flags |= BufCreateSparseResidency
-	}
-	r := C.sinf_vk_create_buffer(ctx.c, C.VkDeviceSize(size), C.VkFlags(usage), C.VkFlags(flags), 0, &buf, &req)
-	if r != C.VK_SUCCESS {
-		return nil, fmt.Errorf("vkCreateBuffer(sparse, %d) failed: %d", size, int32(r))
-	}
-	var bda uint64
-	if (usage & BufUsageBDA) != 0 {
-		bda = uint64(C.sinf_vk_buffer_bda(ctx.c, buf))
-	}
-	return &Buffer{
-		Handle:     uint64(buf),
-		Size:       size,
-		BDA:        bda,
-		Alignment:  uint64(req.alignment),
-		MemTypeBit: uint32(req.memoryTypeBits),
-		Sparse:     true,
-	}, nil
-}
-
-func (ctx *Context) AllocDeviceMemory(size uint64, typeBits uint32, required uint32, forbidden uint32, bda bool) (uint64, uint32, error) {
-	mt, err := ctx.FindMemoryType(typeBits, required, forbidden)
-	if err != nil {
-		return 0, 0, err
-	}
-	var mem C.VkDeviceMemory
-	bdaFlag := C.uint32_t(0)
-	if bda {
-		bdaFlag = 1
-	}
-	r := C.sinf_vk_alloc_memory(ctx.c, C.VkDeviceSize(size), C.uint32_t(mt), bdaFlag, &mem)
-	if r != C.VK_SUCCESS {
-		return 0, 0, fmt.Errorf("vkAllocateMemory(%d, type=%d) failed: %d", size, mt, int32(r))
-	}
-	return uint64(mem), mt, nil
-}
-
-func (ctx *Context) FreeDeviceMemory(mem uint64) {
-	if mem != 0 {
-		C.sinf_vk_free_memory(ctx.c, C.VkDeviceMemory(mem))
-	}
-}
-
-func (ctx *Context) BindSparse(queueIdx uint32, buf *Buffer, resOffset uint64, size uint64, mem uint64, memOffset uint64) error {
-	r := C.sinf_vk_bind_sparse_buffer(ctx.c, C.uint32_t(queueIdx), C.VkBuffer(buf.Handle),
-		C.VkDeviceSize(resOffset), C.VkDeviceSize(size), C.VkDeviceMemory(mem), C.VkDeviceSize(memOffset))
-	if r != C.VK_SUCCESS {
-		return fmt.Errorf("vkQueueBindSparse failed: %d", int32(r))
-	}
-	return nil
-}
-
 func (ctx *Context) MapBuffer(b *Buffer) (unsafe.Pointer, error) {
 	if b.Mapped != nil {
 		return b.Mapped, nil
@@ -523,7 +466,7 @@ func (ctx *Context) DestroyBuffer(b *Buffer) {
 	if b == nil {
 		return
 	}
-	if b.Mapped != nil && !b.External && b.Memory != 0 {
+	if b.Mapped != nil && b.Memory != 0 {
 		C.sinf_vk_unmap_memory(ctx.c, C.VkDeviceMemory(b.Memory))
 		b.Mapped = nil
 	}
@@ -709,11 +652,6 @@ func (ctx *Context) EndCmd(cb *CommandBuffer) error {
 }
 
 func (ctx *Context) CmdBindDispatch(cb *CommandBuffer, pipe *ComputePipeline, pushData unsafe.Pointer, pushSize uint32, gx, gy, gz uint32) {
-	if ctx.indirectGateBuf != nil {
-		off := ctx.indirectGateAlloc(gx, gy, gz)
-		ctx.CmdBindDispatchIndirect(cb, pipe, pushData, pushSize, ctx.indirectGateBuf, off, gx, gy, gz)
-		return
-	}
 	if ctx.Hook != nil {
 		ctx.Hook.BeforeDispatch(cb, pipe, gx, gy, gz)
 	}
@@ -721,17 +659,6 @@ func (ctx *Context) CmdBindDispatch(cb *CommandBuffer, pipe *ComputePipeline, pu
 		pushData, C.uint32_t(pushSize), C.uint32_t(gx), C.uint32_t(gy), C.uint32_t(gz))
 	if ctx.Hook != nil {
 		ctx.Hook.AfterDispatch(cb, pipe, gx, gy, gz)
-	}
-}
-
-func (ctx *Context) CmdBindDispatchIndirect(cb *CommandBuffer, pipe *ComputePipeline, pushData unsafe.Pointer, pushSize uint32, indirectBuf *Buffer, offset uint64, approxGX, approxGY, approxGZ uint32) {
-	if ctx.Hook != nil {
-		ctx.Hook.BeforeDispatch(cb, pipe, approxGX, approxGY, approxGZ)
-	}
-	C.sinf_vk_cmd_bind_dispatch_indirect(ctx.c, cb.Handle, C.VkPipeline(pipe.Handle), C.VkPipelineLayout(pipe.Layout),
-		pushData, C.uint32_t(pushSize), C.VkBuffer(indirectBuf.Handle), C.VkDeviceSize(offset))
-	if ctx.Hook != nil {
-		ctx.Hook.AfterDispatch(cb, pipe, approxGX, approxGY, approxGZ)
 	}
 }
 
@@ -748,64 +675,6 @@ func (ctx *Context) CmdBarrierAll(cb *CommandBuffer) {
 	if ctx.Hook != nil {
 		ctx.Hook.OnBarrier(cb)
 	}
-}
-
-func (ctx *Context) CmdBarrierComputeIndirect(cb *CommandBuffer) {
-	C.sinf_vk_cmd_barrier_compute_indirect(ctx.c, cb.Handle)
-	if ctx.Hook != nil {
-		ctx.Hook.OnBarrier(cb)
-	}
-}
-
-func (ctx *Context) CmdBarrierHostToCompute(cb *CommandBuffer) {
-	C.sinf_vk_cmd_barrier_host_to_compute(ctx.c, cb.Handle)
-	if ctx.Hook != nil {
-		ctx.Hook.OnBarrier(cb)
-	}
-}
-
-type Event struct {
-	Handle uint64
-}
-
-func (ctx *Context) CreateEvent() (*Event, error) {
-	var ev C.VkEvent
-	r := C.sinf_vk_create_event(ctx.c, &ev)
-	if r != C.VK_SUCCESS {
-		return nil, fmt.Errorf("vkCreateEvent failed: %d", int32(r))
-	}
-	return &Event{Handle: uint64(ev)}, nil
-}
-
-func (ctx *Context) DestroyEvent(ev *Event) {
-	if ev != nil && ev.Handle != 0 {
-		C.sinf_vk_destroy_event(ctx.c, C.VkEvent(ev.Handle))
-		ev.Handle = 0
-	}
-}
-
-func (ctx *Context) SetEvent(ev *Event) error {
-	r := C.sinf_vk_set_event(ctx.c, C.VkEvent(ev.Handle))
-	if r != C.VK_SUCCESS {
-		return fmt.Errorf("vkSetEvent failed: %d", int32(r))
-	}
-	return nil
-}
-
-func (ctx *Context) ResetEvent(ev *Event) error {
-	r := C.sinf_vk_reset_event(ctx.c, C.VkEvent(ev.Handle))
-	if r != C.VK_SUCCESS {
-		return fmt.Errorf("vkResetEvent failed: %d", int32(r))
-	}
-	return nil
-}
-
-func (ctx *Context) CmdWaitEventHost(cb *CommandBuffer, ev *Event) {
-	C.sinf_vk_cmd_wait_event_host(ctx.c, cb.Handle, C.VkEvent(ev.Handle))
-}
-
-func (ctx *Context) CmdWaitEventHostNoFlush(cb *CommandBuffer, ev *Event) {
-	C.sinf_vk_cmd_wait_event_host_noflush(ctx.c, cb.Handle, C.VkEvent(ev.Handle))
 }
 
 func (ctx *Context) CmdCopyBuffer(cb *CommandBuffer, src *Buffer, srcOff uint64, dst *Buffer, dstOff uint64, size uint64) {
@@ -854,34 +723,6 @@ func (ctx *Context) GetTimestamps(qp *QueryPool, first, count uint32) ([]uint64,
 	return out, nil
 }
 
-type TimelineSemaphore struct {
-	Handle uint64
-}
-
-func (ctx *Context) CreateTimelineSemaphore(initial uint64) (*TimelineSemaphore, error) {
-	var sem C.VkSemaphore
-	r := C.sinf_vk_create_timeline_semaphore(ctx.c, C.uint64_t(initial), &sem)
-	if r != C.VK_SUCCESS {
-		return nil, fmt.Errorf("vkCreateSemaphore(timeline) failed: %d", int32(r))
-	}
-	return &TimelineSemaphore{Handle: uint64(sem)}, nil
-}
-
-func (ctx *Context) DestroySemaphore(s *TimelineSemaphore) {
-	if s != nil && s.Handle != 0 {
-		C.sinf_vk_destroy_semaphore(ctx.c, C.VkSemaphore(s.Handle))
-		s.Handle = 0
-	}
-}
-
-func (ctx *Context) WaitTimeline(s *TimelineSemaphore, value uint64, timeoutNS uint64) error {
-	r := C.sinf_vk_wait_timeline_semaphore(ctx.c, C.VkSemaphore(s.Handle), C.uint64_t(value), C.uint64_t(timeoutNS))
-	if r != C.VK_SUCCESS {
-		return fmt.Errorf("vkWaitSemaphores(val=%d) failed: %d", value, int32(r))
-	}
-	return nil
-}
-
 func (ctx *Context) queueLock(queueIdx uint32) *sync.Mutex {
 	q := int(queueIdx) % len(ctx.queueMu)
 	mu := &ctx.queueMu[q]
@@ -895,37 +736,6 @@ func (ctx *Context) SubmitAndWait(queueIdx uint32, cb *CommandBuffer) error {
 	r := C.sinf_vk_submit_and_wait(ctx.c, C.uint32_t(queueIdx), cb.Handle)
 	if r != C.VK_SUCCESS {
 		return fmt.Errorf("vkQueueSubmit2 failed: %d", int32(r))
-	}
-	return nil
-}
-
-func (ctx *Context) SubmitPairAndWait(queueIdx uint32, cb1, cb2 *CommandBuffer) error {
-	mu := ctx.queueLock(queueIdx)
-	defer mu.Unlock()
-	r := C.sinf_vk_submit_pair_and_wait(ctx.c, C.uint32_t(queueIdx), cb1.Handle, cb2.Handle)
-	if r != C.VK_SUCCESS {
-		return fmt.Errorf("vkQueueSubmit2(pair) failed: %d", int32(r))
-	}
-	return nil
-}
-
-func (ctx *Context) SubmitTimeline(queueIdx uint32, cb *CommandBuffer,
-	waitSem *TimelineSemaphore, waitVal uint64, waitStage uint64,
-	sigSem *TimelineSemaphore, sigVal uint64, sigStage uint64) error {
-	var ws, ss C.VkSemaphore
-	if waitSem != nil {
-		ws = C.VkSemaphore(waitSem.Handle)
-	}
-	if sigSem != nil {
-		ss = C.VkSemaphore(sigSem.Handle)
-	}
-	mu := ctx.queueLock(queueIdx)
-	defer mu.Unlock()
-	r := C.sinf_vk_submit_timeline(ctx.c, C.uint32_t(queueIdx), cb.Handle,
-		ws, C.uint64_t(waitVal), C.VkFlags64(waitStage),
-		ss, C.uint64_t(sigVal), C.VkFlags64(sigStage))
-	if r != C.VK_SUCCESS {
-		return fmt.Errorf("vkQueueSubmit2(timeline) failed: %d", int32(r))
 	}
 	return nil
 }
@@ -946,176 +756,4 @@ func (ctx *Context) DeviceWaitIdle() error {
 		return fmt.Errorf("vkDeviceWaitIdle failed: %d", int32(r))
 	}
 	return nil
-}
-
-// CreateComputePipelineIndirectBindable creates a compute pipeline marked with
-// VK_PIPELINE_CREATE_2_INDIRECT_BINDABLE_BIT_EXT so it can be bound via VK_EXT_device_generated_commands.
-func (ctx *Context) CreateComputePipelineIndirectBindable(spirv []uint32, pushConstSize uint32, reqSubgroupSize uint32) (*ComputePipeline, error) {
-	if len(spirv) == 0 {
-		return nil, fmt.Errorf("empty SPIR-V module")
-	}
-	var mod C.VkShaderModule
-	var layout C.VkPipelineLayout
-	var pipe C.VkPipeline
-	r := C.sinf_vk_create_compute_pipeline_ex(ctx.c, (*C.uint32_t)(unsafe.Pointer(&spirv[0])), C.size_t(len(spirv)*4),
-		C.uint32_t(pushConstSize), C.uint32_t(reqSubgroupSize), 1, &mod, &layout, &pipe)
-	if r != C.VK_SUCCESS {
-		return nil, fmt.Errorf("CreateComputePipelineIndirectBindable failed: %d", int32(r))
-	}
-	return &ComputePipeline{
-		Module: uint64(mod),
-		Layout: uint64(layout),
-		Handle: uint64(pipe),
-	}, nil
-}
-
-type IndirectExecutionSet struct {
-	Handle uint64
-}
-
-type IndirectCommandsLayout struct {
-	Handle uint64
-	Stride uint32
-}
-
-type IndirectCommandsToken struct {
-	Type     uint32 // DGCTokenExecutionSet, DGCTokenPushConstant, DGCTokenSequenceIndex, DGCTokenDispatch
-	Offset   uint32 // Byte offset inside each sequence stride
-	PCOffset uint32 // Push constant byte offset (for PushConstant/SequenceIndex)
-	PCSize   uint32 // Push constant byte size (for PushConstant/SequenceIndex)
-}
-
-type GeneratedCommandsInfo struct {
-	ExecSet            *IndirectExecutionSet // nil if using FixedPipe
-	FixedPipe          *ComputePipeline      // used when ExecSet == nil
-	Layout             *IndirectCommandsLayout
-	IndirectAddr       uint64
-	IndirectSize       uint64
-	PreprocessAddr     uint64
-	PreprocessSize     uint64
-	MaxSequenceCount   uint32
-	SequenceCountAddr  uint64 // 0 for fixed MaxSequenceCount
-}
-
-func (ctx *Context) CreateIndirectExecutionSet(initialPipe *ComputePipeline, maxPipelines uint32) (*IndirectExecutionSet, error) {
-	if !ctx.Info.HasDeviceGeneratedCommands {
-		return nil, fmt.Errorf("VK_EXT_device_generated_commands not supported")
-	}
-	var set C.VkIndirectExecutionSetEXT
-	r := C.sinf_vk_create_indirect_execution_set(ctx.c, C.VkPipeline(initialPipe.Handle), C.uint32_t(maxPipelines), &set)
-	if r != C.VK_SUCCESS {
-		return nil, fmt.Errorf("vkCreateIndirectExecutionSetEXT failed: %d", int32(r))
-	}
-	return &IndirectExecutionSet{Handle: uint64(set)}, nil
-}
-
-func (ctx *Context) UpdateIndirectExecutionSetPipelines(set *IndirectExecutionSet, indices []uint32, pipes []*ComputePipeline) {
-	if set == nil || len(indices) == 0 || len(indices) != len(pipes) {
-		return
-	}
-	cIdx := make([]C.uint32_t, len(indices))
-	cPipes := make([]C.VkPipeline, len(pipes))
-	for i := range indices {
-		cIdx[i] = C.uint32_t(indices[i])
-		cPipes[i] = C.VkPipeline(pipes[i].Handle)
-	}
-	C.sinf_vk_update_indirect_execution_set_pipelines(ctx.c, C.VkIndirectExecutionSetEXT(set.Handle), C.uint32_t(len(indices)), &cIdx[0], &cPipes[0])
-}
-
-func (ctx *Context) DestroyIndirectExecutionSet(set *IndirectExecutionSet) {
-	if set != nil && set.Handle != 0 {
-		C.sinf_vk_destroy_indirect_execution_set(ctx.c, C.VkIndirectExecutionSetEXT(set.Handle))
-		set.Handle = 0
-	}
-}
-
-func (ctx *Context) CreateIndirectCommandsLayout(usageFlags uint32, stride uint32, pipeLayout *ComputePipeline, tokens []IndirectCommandsToken) (*IndirectCommandsLayout, error) {
-	if !ctx.Info.HasDeviceGeneratedCommands {
-		return nil, fmt.Errorf("VK_EXT_device_generated_commands not supported")
-	}
-	if len(tokens) == 0 || len(tokens) > 16 {
-		return nil, fmt.Errorf("invalid DGC token count: %d", len(tokens))
-	}
-	cToks := make([]C.sinf_dgc_token_desc, len(tokens))
-	for i, tk := range tokens {
-		cToks[i] = C.sinf_dgc_token_desc{
-			_type:     C.uint32_t(tk.Type),
-			offset:    C.uint32_t(tk.Offset),
-			pc_offset: C.uint32_t(tk.PCOffset),
-			pc_size:   C.uint32_t(tk.PCSize),
-		}
-	}
-	var pl C.VkPipelineLayout
-	if pipeLayout != nil {
-		pl = C.VkPipelineLayout(pipeLayout.Layout)
-	}
-	var out C.VkIndirectCommandsLayoutEXT
-	r := C.sinf_vk_create_indirect_commands_layout(ctx.c, C.VkFlags(usageFlags), C.uint32_t(stride), pl, C.uint32_t(len(tokens)), &cToks[0], &out)
-	if r != C.VK_SUCCESS {
-		return nil, fmt.Errorf("vkCreateIndirectCommandsLayoutEXT failed: %d", int32(r))
-	}
-	return &IndirectCommandsLayout{Handle: uint64(out), Stride: stride}, nil
-}
-
-func (ctx *Context) DestroyIndirectCommandsLayout(layout *IndirectCommandsLayout) {
-	if layout != nil && layout.Handle != 0 {
-		C.sinf_vk_destroy_indirect_commands_layout(ctx.c, C.VkIndirectCommandsLayoutEXT(layout.Handle))
-		layout.Handle = 0
-	}
-}
-
-func (ctx *Context) GetGeneratedCommandsMemoryRequirements(execSet *IndirectExecutionSet, fixedPipe *ComputePipeline, layout *IndirectCommandsLayout, maxSeqCount uint32) (size uint64, alignment uint64) {
-	var es C.VkIndirectExecutionSetEXT
-	var fp C.VkPipeline
-	if execSet != nil {
-		es = C.VkIndirectExecutionSetEXT(execSet.Handle)
-	}
-	if fixedPipe != nil {
-		fp = C.VkPipeline(fixedPipe.Handle)
-	}
-	var req C.VkMemoryRequirements
-	C.sinf_vk_get_generated_commands_mem_req(ctx.c, es, fp, C.VkIndirectCommandsLayoutEXT(layout.Handle), C.uint32_t(maxSeqCount), &req)
-	return uint64(req.size), uint64(req.alignment)
-}
-
-func (ctx *Context) CmdPreprocessGeneratedCommands(cb *CommandBuffer, stateCB *CommandBuffer, info GeneratedCommandsInfo) {
-	var es C.VkIndirectExecutionSetEXT
-	var fp C.VkPipeline
-	if info.ExecSet != nil {
-		es = C.VkIndirectExecutionSetEXT(info.ExecSet.Handle)
-	}
-	if info.FixedPipe != nil {
-		fp = C.VkPipeline(info.FixedPipe.Handle)
-	}
-	C.sinf_vk_cmd_preprocess_generated_commands(ctx.c, cb.Handle, stateCB.Handle, es, fp, C.VkIndirectCommandsLayoutEXT(info.Layout.Handle),
-		C.VkDeviceAddress(info.IndirectAddr), C.VkDeviceSize(info.IndirectSize),
-		C.VkDeviceAddress(info.PreprocessAddr), C.VkDeviceSize(info.PreprocessSize),
-		C.uint32_t(info.MaxSequenceCount), C.VkDeviceAddress(info.SequenceCountAddr))
-}
-
-func (ctx *Context) CmdExecuteGeneratedCommands(cb *CommandBuffer, isPreprocessed bool, info GeneratedCommandsInfo) {
-	var es C.VkIndirectExecutionSetEXT
-	var fp C.VkPipeline
-	if info.ExecSet != nil {
-		es = C.VkIndirectExecutionSetEXT(info.ExecSet.Handle)
-	}
-	if info.FixedPipe != nil {
-		fp = C.VkPipeline(info.FixedPipe.Handle)
-	}
-	var pre C.uint32_t
-	if isPreprocessed {
-		pre = 1
-	}
-	C.sinf_vk_cmd_execute_generated_commands(ctx.c, cb.Handle, pre, es, fp, C.VkIndirectCommandsLayoutEXT(info.Layout.Handle),
-		C.VkDeviceAddress(info.IndirectAddr), C.VkDeviceSize(info.IndirectSize),
-		C.VkDeviceAddress(info.PreprocessAddr), C.VkDeviceSize(info.PreprocessSize),
-		C.uint32_t(info.MaxSequenceCount), C.VkDeviceAddress(info.SequenceCountAddr))
-}
-
-func (ctx *Context) CmdBarrierComputeToDGC(cb *CommandBuffer) {
-	C.sinf_vk_cmd_barrier_compute_to_dgc(ctx.c, cb.Handle)
-}
-
-func (ctx *Context) CmdBarrierDGCPreprocessToExecute(cb *CommandBuffer) {
-	C.sinf_vk_cmd_barrier_dgc_preprocess_to_execute(ctx.c, cb.Handle)
 }

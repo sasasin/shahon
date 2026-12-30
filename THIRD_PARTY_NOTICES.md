@@ -63,7 +63,7 @@ SOFTWARE.
 
 ### ABI Structures, Constants & Opcodes
 The following files (salvaged from `github.com/sasasin/sinference` at `27ca231~1`) define minimal C ABI struct layouts, enum values, bitflags, or opcode numbers conforming to the public Khronos Group specifications:
-- `internal/vk/vk_abi.h`: minimal Vulkan 1.4 compute/transfer/extension ABI definitions (`VK_KHR_cooperative_matrix`, `VK_EXT_device_generated_commands`, `VK_EXT_external_memory_host`, `VK_EXT_memory_budget`, etc.).
+- `internal/vk/vk_abi.h`: minimal Vulkan 1.4 compute/transfer/extension ABI definitions (`VK_KHR_cooperative_matrix`, `VK_EXT_shader_float8`, `VK_KHR_workgroup_memory_explicit_layout`, `VK_KHR_pipeline_executable_properties`, `VK_EXT_debug_utils`, etc.).
 - `internal/spirv/builder.go`, `internal/spirv/ir.go`: SPIR-V 1.6 and `GLSL.std.450` opcodes, capabilities, decorations, and binary encoding constants.
 
 ### MIT License Text (The Khronos Group Inc.)
