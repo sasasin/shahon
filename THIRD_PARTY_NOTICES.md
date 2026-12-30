@@ -14,10 +14,11 @@ It incorporates code, ABI definitions, and format-compatible implementations der
 - **Copyright**: `Copyright (c) lithium0003`
 
 ### Incorporated Source Code & Modifications
-- `internal/textline/` contains C++20 text-line grouping, ruby association, and block segmentation sources copied from `bunkoOCR-windows/textline_detect/` (excluding `main.cpp`, `Makefile.mak`, and Visual Studio project files).
-  - Local modifications for Linux / GCC C++20 compilation:
-    - `internal/textline/search_loop.cpp`: changed `if(!isfinite(a))` to `if(!std::isfinite(a))` (2 occurrences).
-  - Added CGo bridge (`internal/textline/bridge.h`, `internal/textline/bridge.cpp`, `internal/textline/textline.go`).
+- `internal/textline/` contains a pure-Go, lock-free port of the text-line grouping, ruby association, and block segmentation algorithms derived from `bunkoOCR-windows/textline_detect/` (excluding `main.cpp`, `Makefile.mak`, and Visual Studio project files).
+  - Local modifications in the Go port:
+    - Replaced global mutable state with per-call state for goroutine safety.
+    - Added deterministic secondary tie-breakers on equal-coordinate sorts (`sortChain`, `renumberID`, `numberUnbind`, `makeBlock`).
+    - Replaced full-map line sorting and `O(N^2)` membership scans with thresholded candidate sorting and generation-marked scratch buffers.
 - The CLI configuration keys, output JSON/text schema, ruby annotation format (`U+FFF9`–`U+FFFB`), and inference pipeline are compatible with `bunkoOCR-windows` / `findtextCenterNet`.
 
 ### MIT License Text (lithium0003)

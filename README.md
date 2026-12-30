@@ -7,7 +7,7 @@
 ## 動作要件
 
 - Linux（x86-64）および動作する Vulkan 1.3 以上対応ドライバ（`libvulkan.so.1`）
-- ビルド時：Go 1.27.5 以上、`g++`（C++20 対応、CGo 静的リンク用）
+- ビルド時：Go 1.27.5 以上、C コンパイラ（`gcc` 等、`libvulkan.so.1` 動的ロード用の CGo に使用）
 - モデル取得時：`uv`（`uvx hf download` を使用する場合）
 
 対応する入力画像形式は JPEG / PNG / GIF（JPEG の EXIF Orientation に対応）です。

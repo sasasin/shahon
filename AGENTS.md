@@ -17,7 +17,7 @@
 - `cmd/ftcn-ocr`: 単一バイナリ CLI エントリポイント（`--doctor`、設定読み込み・上書き、画像バッチ処理）
 - `internal/vk`: `libvulkan.so.1` 動的ローダ（`sinference` `27ca231~1` 由来）
 - `internal/spirv`: 純 Go SPIR-V 1.6 ビルダー・IR・ONNX コンピュートカーネル群（`sinference` `27ca231~1` 由来）
-- `internal/textline`: `bunkoOCR-windows/textline_detect` の C++20 ソースを CGo 静的リンク（`std::mutex` 排他）。将来純 Go へ置換可能な独立境界として維持
+- `internal/textline`: `bunkoOCR-windows/textline_detect` 由来の純 Go・ロックフリーな行グループ化・ルビ対応付け・ブロック分割実装
 - `internal/onnx`: 純 Go Protobuf / ONNX パーサ・静的シェイプ推論・BN 折り込み・定数折り込み（28 オペレータ対応）
 - `internal/engine`: Vulkan 静的メモリアリーナ・重みパッキング・事前記録コマンドバッファによる ONNX グラフ実行器、精度モード解決 (`precision.go`)、10 ns `GPUProfiler` と RADV 静的統計 (`gpu_profiler.go`)
 - `internal/imgutil`: Go 標準ライブラリによる JPEG / PNG / GIF デコードと自前 EXIF Orientation 回転、リサイズ
