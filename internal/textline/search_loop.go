@@ -115,30 +115,37 @@ func (c *combineCtx) checkHoriCandidate(s candCheckSpec) bool {
 		dlIdx = och[len(och)-1]
 	}
 	if math.Abs(c.boxes[och[len(och)-1]].direction) < math.Pi/4 && c.boxes[dlIdx].doubleLine == s.refDL {
-		_, h1 := chainMaxWH(c.boxes, och)
-		if s.isLeading {
-			// Preserve C++ quirk: uses end_cy0 on RHS (search_loop.cpp:676).
-			endCY1 := float64(c.boxes[och[0]].cy)
-			for i := range och {
-				endCY1 = 0.25*s.endOrStartRef + 0.75*float64(c.boxes[och[i]].cy)
-			}
-			if math.Abs(s.startOrEnd-endCY1) < max(s.limitDim, h1) {
-				c.other1 = append(c.other1, s.otherCID)
-				c.d.oth1Mark[s.otherCID] = c.oth1Gen
-				return false // Preserve C++ quirk: skip done_chain (search_loop.cpp:682).
-			}
-		} else {
-			startCY1 := float64(c.boxes[och[0]].cy)
-			for _, o := range slices.Backward(och) {
-				startCY1 = 0.25*startCY1 + 0.75*float64(c.boxes[o].cy)
-			}
-			if math.Abs(s.startOrEnd-startCY1) < max(s.limitDim, h1) {
-				c.other2 = append(c.other2, s.otherCID)
-				c.d.oth2Mark[s.otherCID] = c.oth2Gen
-			}
+		if !c.matchHoriCandidate(s, och) {
+			return false
 		}
 	}
 	c.d.doneMark[s.otherCID] = c.doneGen
+	return true
+}
+
+func (c *combineCtx) matchHoriCandidate(s candCheckSpec, och []int) bool {
+	_, h1 := chainMaxWH(c.boxes, och)
+	if s.isLeading {
+		// Preserve C++ quirk: uses end_cy0 on RHS (search_loop.cpp:676).
+		endCY1 := float64(c.boxes[och[0]].cy)
+		for i := range och {
+			endCY1 = 0.25*s.endOrStartRef + 0.75*float64(c.boxes[och[i]].cy)
+		}
+		if math.Abs(s.startOrEnd-endCY1) < max(s.limitDim, h1) {
+			c.other1 = append(c.other1, s.otherCID)
+			c.d.oth1Mark[s.otherCID] = c.oth1Gen
+			return false // Preserve C++ quirk: skip done_chain (search_loop.cpp:682).
+		}
+		return true
+	}
+	startCY1 := float64(c.boxes[och[0]].cy)
+	for _, o := range slices.Backward(och) {
+		startCY1 = 0.25*startCY1 + 0.75*float64(c.boxes[o].cy)
+	}
+	if math.Abs(s.startOrEnd-startCY1) < max(s.limitDim, h1) {
+		c.other2 = append(c.other2, s.otherCID)
+		c.d.oth2Mark[s.otherCID] = c.oth2Gen
+	}
 	return true
 }
 
@@ -155,30 +162,34 @@ func (c *combineCtx) checkVertCandidate(s candCheckSpec) bool {
 		dlIdx = och[len(och)-1]
 	}
 	if math.Abs(c.boxes[och[len(och)-1]].direction) > math.Pi/4 && c.boxes[dlIdx].doubleLine == s.refDL {
-		w1, _ := chainMaxWH(c.boxes, och)
-		if s.isLeading {
-			// Preserve C++ quirk: uses end_cx0 on RHS (search_loop.cpp:785).
-			endCX1 := float64(c.boxes[och[0]].cx)
-			for i := range och {
-				endCX1 = 0.25*s.endOrStartRef + 0.75*float64(c.boxes[och[i]].cx)
-			}
-			if math.Abs(s.startOrEnd-endCX1) < max(s.limitDim, w1) {
-				c.other1 = append(c.other1, s.otherCID)
-				c.d.oth1Mark[s.otherCID] = c.oth1Gen
-			}
-		} else {
-			startCX1 := float64(c.boxes[och[0]].cx)
-			for _, o := range slices.Backward(och) {
-				startCX1 = 0.25*startCX1 + 0.75*float64(c.boxes[o].cx)
-			}
-			if math.Abs(s.startOrEnd-startCX1) < max(s.limitDim, w1) {
-				c.other2 = append(c.other2, s.otherCID)
-				c.d.oth2Mark[s.otherCID] = c.oth2Gen
-			}
-		}
+		c.matchVertCandidate(s, och)
 	}
 	c.d.doneMark[s.otherCID] = c.doneGen
 	return true
+}
+
+func (c *combineCtx) matchVertCandidate(s candCheckSpec, och []int) {
+	w1, _ := chainMaxWH(c.boxes, och)
+	if s.isLeading {
+		// Preserve C++ quirk: uses end_cx0 on RHS (search_loop.cpp:785).
+		endCX1 := float64(c.boxes[och[0]].cx)
+		for i := range och {
+			endCX1 = 0.25*s.endOrStartRef + 0.75*float64(c.boxes[och[i]].cx)
+		}
+		if math.Abs(s.startOrEnd-endCX1) < max(s.limitDim, w1) {
+			c.other1 = append(c.other1, s.otherCID)
+			c.d.oth1Mark[s.otherCID] = c.oth1Gen
+		}
+		return
+	}
+	startCX1 := float64(c.boxes[och[0]].cx)
+	for _, o := range slices.Backward(och) {
+		startCX1 = 0.25*startCX1 + 0.75*float64(c.boxes[o].cx)
+	}
+	if math.Abs(s.startOrEnd-startCX1) < max(s.limitDim, w1) {
+		c.other2 = append(c.other2, s.otherCID)
+		c.d.oth2Mark[s.otherCID] = c.oth2Gen
+	}
 }
 
 func (c *combineCtx) chainEndpointsY(ch []int) (startCY0, endCY0 float64) {

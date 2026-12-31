@@ -364,22 +364,37 @@ func (d *detector) makeTrackLine(boxes []charbox, lineBoxChain [][]int, lineBloc
 	lineSelectID, gen, dir, cw, ch, _, _, _, _ := d.findLineCenterID(boxes, lineBoxChain, chainid)
 	direction, w, h = dir, cw, ch
 	if len(lineSelectID) > 0 {
-		if math.Abs(float64(direction)) < math.Pi/4 {
-			span := -1.0
-			if extraLen > 0 {
-				span = float64(extraLen) * w * 2
-			}
-			tc.buildHoriTrack(d, boxes, lineBoxChain[chainid], lineSelectID, gen, span)
-		} else {
-			span := -1.0
-			if extraLen > 0 {
-				span = float64(extraLen) * h * 2
-			}
-			tc.buildVertTrack(d, boxes, lineBoxChain[chainid], lineSelectID, gen, span)
-		}
+		tc.buildTrackByDir(d, boxes, trackDirSpec{
+			chain: lineBoxChain[chainid], lineSelectID: lineSelectID, gen: gen,
+			direction: direction, w: w, h: h, extraLen: extraLen,
+		})
 	}
 	d.trackX, d.trackY, d.trackXi, d.trackYi = tc.x, tc.y, tc.xi, tc.yi
 	return tc.x, tc.y, direction, w, h
+}
+
+type trackDirSpec struct {
+	chain        []int
+	lineSelectID []int
+	gen          uint32
+	direction    float32
+	w, h         float64
+	extraLen     int
+}
+
+func (t *trackExtCtx) buildTrackByDir(d *detector, boxes []charbox, sp trackDirSpec) {
+	span := -1.0
+	if math.Abs(float64(sp.direction)) < math.Pi/4 {
+		if sp.extraLen > 0 {
+			span = float64(sp.extraLen) * sp.w * 2
+		}
+		t.buildHoriTrack(d, boxes, sp.chain, sp.lineSelectID, sp.gen, span)
+		return
+	}
+	if sp.extraLen > 0 {
+		span = float64(sp.extraLen) * sp.h * 2
+	}
+	t.buildVertTrack(d, boxes, sp.chain, sp.lineSelectID, sp.gen, span)
 }
 
 type trackStripCtx struct {

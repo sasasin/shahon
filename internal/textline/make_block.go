@@ -395,23 +395,31 @@ func cmpPageParams(pageparams []blockParam, a, b int) int {
 		hori = pa.d > 0
 	}
 	if hori {
-		if pa.xMax < pb.xMin {
-			return -1
-		}
-		if pb.xMax < pa.xMin {
-			return 1
-		}
-		if pa.yMax < pb.yMin {
-			return -1
-		}
-		if pb.yMax < pa.yMin {
-			return 1
-		}
-		if c := cmpF32(pa.yMin, pb.yMin); c != 0 {
-			return c
-		}
-		return a - b
+		return cmpParamHori(pa, pb, a, b)
 	}
+	return cmpParamVert(pa, pb, a, b)
+}
+
+func cmpParamHori(pa, pb *blockParam, a, b int) int {
+	if pa.xMax < pb.xMin {
+		return -1
+	}
+	if pb.xMax < pa.xMin {
+		return 1
+	}
+	if pa.yMax < pb.yMin {
+		return -1
+	}
+	if pb.yMax < pa.yMin {
+		return 1
+	}
+	if c := cmpF32(pa.yMin, pb.yMin); c != 0 {
+		return c
+	}
+	return a - b
+}
+
+func cmpParamVert(pa, pb *blockParam, a, b int) int {
 	if pa.xMin > pb.xMax {
 		return -1
 	}

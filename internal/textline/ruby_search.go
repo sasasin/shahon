@@ -152,22 +152,7 @@ func resolveUnmappedRubySlot(boxes []charbox, rubyID, rubyToBase []int, i int, l
 		return -1
 	}
 	if c1 && c2 {
-		if rubyToBase[i-1] >= 0 && rubyToBase[i+1] >= 0 {
-			if rubyToBase[i-1] != rubyToBase[i+1] && d1 >= d2 {
-				return rubyToBase[i+1]
-			}
-			return rubyToBase[i-1]
-		}
-		if rubyToBase[i-1] >= 0 {
-			return rubyToBase[i-1]
-		}
-		if rubyToBase[i+1] >= 0 {
-			return rubyToBase[i+1]
-		}
-		if v := searchNeighborBaseBack(boxes, rubyID, rubyToBase, i, lim, hori); v >= 0 {
-			return v
-		}
-		return searchNeighborBaseFwd(boxes, rubyID, rubyToBase, i, lim, hori)
+		return resolveBothRubyNeighbors(boxes, rubyID, rubyToBase, rubyNeighborSpec{i: i, d1: d1, d2: d2, lim: lim, hori: hori})
 	}
 	if c1 {
 		if rubyToBase[i-1] >= 0 {
@@ -179,6 +164,32 @@ func resolveUnmappedRubySlot(boxes []charbox, rubyID, rubyToBase []int, i int, l
 		return rubyToBase[i+1]
 	}
 	return searchNeighborBaseFwd(boxes, rubyID, rubyToBase, i, lim, hori)
+}
+
+type rubyNeighborSpec struct {
+	i      int
+	d1, d2 float32
+	lim    float64
+	hori   bool
+}
+
+func resolveBothRubyNeighbors(boxes []charbox, rubyID, rubyToBase []int, nb rubyNeighborSpec) int {
+	if rubyToBase[nb.i-1] >= 0 && rubyToBase[nb.i+1] >= 0 {
+		if rubyToBase[nb.i-1] != rubyToBase[nb.i+1] && nb.d1 >= nb.d2 {
+			return rubyToBase[nb.i+1]
+		}
+		return rubyToBase[nb.i-1]
+	}
+	if rubyToBase[nb.i-1] >= 0 {
+		return rubyToBase[nb.i-1]
+	}
+	if rubyToBase[nb.i+1] >= 0 {
+		return rubyToBase[nb.i+1]
+	}
+	if v := searchNeighborBaseBack(boxes, rubyID, rubyToBase, nb.i, nb.lim, nb.hori); v >= 0 {
+		return v
+	}
+	return searchNeighborBaseFwd(boxes, rubyID, rubyToBase, nb.i, nb.lim, nb.hori)
 }
 
 func mapRubyToBase(boxes []charbox, baseID, rubyID []int, rubybaseBlock [][]int, hori bool) []int {

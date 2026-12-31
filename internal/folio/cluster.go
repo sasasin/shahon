@@ -6,29 +6,30 @@ import (
 	"slices"
 )
 
+func seqExpectedDiff(ai, aj *candidate, isSpread bool) (diff int, ok bool, stop bool) {
+	if ai.meta.pageIdx == aj.meta.pageIdx {
+		if !isSpread || ai.sub.subIdx == aj.sub.subIdx {
+			return 0, false, false
+		}
+		return aj.sub.subIdx - ai.sub.subIdx, true, false
+	}
+	dp := aj.meta.pageIdx - ai.meta.pageIdx
+	if dp > 10 {
+		return 0, false, true
+	}
+	if isSpread {
+		return dp*2 + (aj.sub.subIdx - ai.sub.subIdx), true, false
+	}
+	return dp, true, false
+}
+
 func seqPairMatches(ai, aj *candidate, isSpread bool) (matched bool, stop bool) {
 	if aj.parsed.kind != KindFolio && aj.parsed.kind != KindFolioAndHead {
 		return false, false
 	}
-	var expectedDiff int
-	if ai.meta.pageIdx == aj.meta.pageIdx {
-		if !isSpread || ai.sub.subIdx == aj.sub.subIdx {
-			return false, false
-		}
-		expectedDiff = aj.sub.subIdx - ai.sub.subIdx
-	} else {
-		dp := aj.meta.pageIdx - ai.meta.pageIdx
-		if dp > 10 {
-			return false, true
-		}
-		if isSpread {
-			expectedDiff = dp*2 + (aj.sub.subIdx - ai.sub.subIdx)
-		} else {
-			expectedDiff = dp
-		}
-	}
-	if expectedDiff <= 0 {
-		return false, false
+	expectedDiff, ok, stop := seqExpectedDiff(ai, aj, isSpread)
+	if !ok || expectedDiff <= 0 {
+		return false, stop
 	}
 	switch {
 	case ai.parsed.folioExact && aj.parsed.folioExact:

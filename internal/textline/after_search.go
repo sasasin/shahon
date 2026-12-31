@@ -91,20 +91,10 @@ func cmpF32(a, b float32) int {
 func updateRenumberLineParam(lp *renumberLineParam, b *charbox) {
 	if (b.subtype & 1) == 0 {
 		lp.d = 0
-		if lp.count == 0 || b.cx < lp.cx1 {
-			lp.cx1, lp.cy1 = b.cx, b.cy
-		}
-		if lp.count == 0 || b.cx > lp.cx2 {
-			lp.cx2, lp.cy2 = b.cx, b.cy
-		}
+		updateRenumberEndpoints(lp, b, b.cx, b.cx)
 	} else {
 		lp.d = 1
-		if lp.count == 0 || b.cy < lp.cy1 {
-			lp.cx1, lp.cy1 = b.cx, b.cy
-		}
-		if lp.count == 0 || b.cy > lp.cy2 {
-			lp.cx2, lp.cy2 = b.cx, b.cy
-		}
+		updateRenumberEndpoints(lp, b, b.cy, b.cy)
 	}
 	switch b.doubleLine {
 	case 1:
@@ -116,6 +106,19 @@ func updateRenumberLineParam(lp *renumberLineParam, b *charbox) {
 		lp.size = sz
 	}
 	lp.count++
+}
+
+func updateRenumberEndpoints(lp *renumberLineParam, b *charbox, coordLo, coordHi float32) {
+	refLo, refHi := lp.cx1, lp.cx2
+	if lp.d != 0 {
+		refLo, refHi = lp.cy1, lp.cy2
+	}
+	if lp.count == 0 || coordLo < refLo {
+		lp.cx1, lp.cy1 = b.cx, b.cy
+	}
+	if lp.count == 0 || coordHi > refHi {
+		lp.cx2, lp.cy2 = b.cx, b.cy
+	}
 }
 
 func collectRenumberParams(idMax int, boxes []charbox) ([]renumberLineParam, []int) {

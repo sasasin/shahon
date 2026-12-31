@@ -575,26 +575,7 @@ func (rc runContext) runImageMode() int {
 	if batchPost {
 		pr.batchResults = make([]*ocr.Result, total)
 	}
-	if rc.params.SleepWait > 0 || rc.opts.workers == 1 || total == 1 {
-		for i, imgPath := range rc.validInputs {
-			res, tm, err := pipe.ProcessImage(imgPath, rc.params, rc.rubyCfg, rc.opts.verbose)
-			pr.handleDone(i, imgPath, res, tm, err)
-			if rc.params.SleepWait > 0 && i < total-1 {
-				time.Sleep(time.Duration(rc.params.SleepWait * float64(time.Second)))
-			}
-		}
-	} else {
-		if rc.opts.verbose {
-			mode := "auto"
-			if rc.opts.workers > 1 {
-				mode = fmt.Sprintf("workers=%d", rc.opts.workers)
-			}
-			fmt.Fprintf(os.Stderr, "[engine] ストリーミング並列実行: %s (hardware queues=%d)\n", mode, pipe.QueueCount())
-		}
-		pipe.ProcessBatch(rc.validInputs, rc.params, rc.rubyCfg, ocr.BatchOptions{
-			Workers: rc.opts.workers, Verbose: rc.opts.verbose, OnPageDone: pr.handleDone,
-		})
-	}
+	rc.runPages(pipe, pr)
 	if batchPost {
 		pages := make([]folio.PageInput, total)
 		for i, imgPath := range rc.validInputs {
@@ -618,6 +599,30 @@ func (rc runContext) runImageMode() int {
 		return 1
 	}
 	return 0
+}
+
+func (rc runContext) runPages(pipe *ocr.Pipeline, pr *pageRunner) {
+	total := len(rc.validInputs)
+	if rc.params.SleepWait > 0 || rc.opts.workers == 1 || total == 1 {
+		for i, imgPath := range rc.validInputs {
+			res, tm, err := pipe.ProcessImage(imgPath, rc.params, rc.rubyCfg, rc.opts.verbose)
+			pr.handleDone(i, imgPath, res, tm, err)
+			if rc.params.SleepWait > 0 && i < total-1 {
+				time.Sleep(time.Duration(rc.params.SleepWait * float64(time.Second)))
+			}
+		}
+		return
+	}
+	if rc.opts.verbose {
+		mode := "auto"
+		if rc.opts.workers > 1 {
+			mode = fmt.Sprintf("workers=%d", rc.opts.workers)
+		}
+		fmt.Fprintf(os.Stderr, "[engine] ストリーミング並列実行: %s (hardware queues=%d)\n", mode, pipe.QueueCount())
+	}
+	pipe.ProcessBatch(rc.validInputs, rc.params, rc.rubyCfg, ocr.BatchOptions{
+		Workers: rc.opts.workers, Verbose: rc.opts.verbose, OnPageDone: pr.handleDone,
+	})
 }
 
 func run(args []string) int {

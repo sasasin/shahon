@@ -252,24 +252,10 @@ func finishRGBALoad(rgba *image.RGBA, resize float64, deskew bool, deskewOpts De
 	w, h := rgba.Bounds().Dx(), rgba.Bounds().Dy()
 	newW, newH, needResize := resizedDims(w, h, resize)
 	if deskew {
-		tEst := time.Now()
-		dr = EstimateSkew(rgba, deskewOpts)
-		if recordTimes {
-			dr.EstimateMS = float64(time.Since(tEst).Nanoseconds()) / 1e6
-		}
-		if dr.Applied {
-			tRot := time.Now()
-			if !needResize {
-				bgr := rotateRGBAToBGR(rgba, dr.Angle)
-				if recordTimes {
-					dr.RotateMS = float64(time.Since(tRot).Nanoseconds()) / 1e6
-				}
-				return bgr, w, h, dr
-			}
-			rgba = RotateRGBA(rgba, dr.Angle)
-			if recordTimes {
-				dr.RotateMS = float64(time.Since(tRot).Nanoseconds()) / 1e6
-			}
+		var bgr []byte
+		rgba, bgr, dr = applyDeskewLoad(rgba, needResize, deskewOpts, recordTimes)
+		if bgr != nil {
+			return bgr, w, h, dr
 		}
 	}
 	if needResize {
@@ -277,6 +263,30 @@ func finishRGBALoad(rgba *image.RGBA, resize float64, deskew bool, deskewOpts De
 		return rgbaToBGR(rgba), newW, newH, dr
 	}
 	return rgbaToBGR(rgba), w, h, dr
+}
+
+func applyDeskewLoad(rgba *image.RGBA, needResize bool, deskewOpts DeskewOptions, recordTimes bool) (*image.RGBA, []byte, DeskewResult) {
+	tEst := time.Now()
+	dr := EstimateSkew(rgba, deskewOpts)
+	if recordTimes {
+		dr.EstimateMS = float64(time.Since(tEst).Nanoseconds()) / 1e6
+	}
+	if !dr.Applied {
+		return rgba, nil, dr
+	}
+	tRot := time.Now()
+	if !needResize {
+		bgr := rotateRGBAToBGR(rgba, dr.Angle)
+		if recordTimes {
+			dr.RotateMS = float64(time.Since(tRot).Nanoseconds()) / 1e6
+		}
+		return rgba, bgr, dr
+	}
+	rgba = RotateRGBA(rgba, dr.Angle)
+	if recordTimes {
+		dr.RotateMS = float64(time.Since(tRot).Nanoseconds()) / 1e6
+	}
+	return rgba, nil, dr
 }
 
 // ReadImageSize reads the oriented image dimensions without full pixel decoding.
