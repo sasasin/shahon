@@ -70,16 +70,56 @@ func renumberChain(boxes []charbox) int {
 	return len(chainRemap)
 }
 
-func (d *detector) renumberID(idMax int, boxes []charbox) int {
-	type lineparam struct {
-		d                  int
-		cx1, cy1, cx2, cy2 float32
-		count              int
-		size               float32
-		dl1, dl2, dl       int
+type renumberLineParam struct {
+	d                  int
+	cx1, cy1, cx2, cy2 float32
+	count              int
+	size               float32
+	dl1, dl2, dl       int
+}
+
+func cmpF32(a, b float32) int {
+	if a < b {
+		return -1
 	}
-	d.logf("renumber id\n")
-	lineparams := make([]lineparam, idMax)
+	if a > b {
+		return 1
+	}
+	return 0
+}
+
+func updateRenumberLineParam(lp *renumberLineParam, b *charbox) {
+	if (b.subtype & 1) == 0 {
+		lp.d = 0
+		if lp.count == 0 || b.cx < lp.cx1 {
+			lp.cx1, lp.cy1 = b.cx, b.cy
+		}
+		if lp.count == 0 || b.cx > lp.cx2 {
+			lp.cx2, lp.cy2 = b.cx, b.cy
+		}
+	} else {
+		lp.d = 1
+		if lp.count == 0 || b.cy < lp.cy1 {
+			lp.cx1, lp.cy1 = b.cx, b.cy
+		}
+		if lp.count == 0 || b.cy > lp.cy2 {
+			lp.cx2, lp.cy2 = b.cx, b.cy
+		}
+	}
+	switch b.doubleLine {
+	case 1:
+		lp.dl1++
+	case 2:
+		lp.dl2++
+	}
+	if sz := max(b.w, b.h); sz > lp.size {
+		lp.size = sz
+	}
+	lp.count++
+}
+
+func collectRenumberParams(idMax int, boxes []charbox) ([]renumberLineParam, []int) {
+	lineparams := make([]renumberLineParam, idMax)
 	seen := make([]bool, idMax)
 	var chainRemap []int
 	for i := range boxes {
@@ -92,45 +132,10 @@ func (d *detector) renumberID(idMax int, boxes []charbox) int {
 			seen[idx] = true
 			chainRemap = append(chainRemap, idx)
 		}
-		if (b.subtype & (2 + 4)) == (2 + 4) {
+		if (b.subtype&(2+4)) == (2+4) || (b.subtype&32) == 32 {
 			continue
 		}
-		if (b.subtype & 32) == 32 {
-			continue
-		}
-		lp := &lineparams[idx]
-		if (b.subtype & 1) == 0 {
-			lp.d = 0
-			if lp.count == 0 || b.cx < lp.cx1 {
-				lp.cx1 = b.cx
-				lp.cy1 = b.cy
-			}
-			if lp.count == 0 || b.cx > lp.cx2 {
-				lp.cx2 = b.cx
-				lp.cy2 = b.cy
-			}
-		} else {
-			lp.d = 1
-			if lp.count == 0 || b.cy < lp.cy1 {
-				lp.cx1 = b.cx
-				lp.cy1 = b.cy
-			}
-			if lp.count == 0 || b.cy > lp.cy2 {
-				lp.cx2 = b.cx
-				lp.cy2 = b.cy
-			}
-		}
-		switch b.doubleLine {
-		case 1:
-			lp.dl1++
-		case 2:
-			lp.dl2++
-		}
-		sz := max(b.w, b.h)
-		if sz > lp.size {
-			lp.size = sz
-		}
-		lp.count++
+		updateRenumberLineParam(&lineparams[idx], b)
 	}
 	for i := range lineparams {
 		lp := &lineparams[i]
@@ -142,121 +147,103 @@ func (d *detector) renumberID(idMax int, boxes []charbox) int {
 			lp.dl = 2
 		}
 	}
+	return lineparams, chainRemap
+}
 
+func sortRenumberGroupHori(group []int, lineparams []renumberLineParam) {
+	slices.SortFunc(group, func(a, b int) int {
+		if c := cmpF32(lineparams[a].cy1, lineparams[b].cy1); c != 0 {
+			return c
+		}
+		if c := cmpF32(lineparams[a].cx1, lineparams[b].cx1); c != 0 {
+			return c
+		}
+		return a - b
+	})
+	for it3 := 0; it3 < len(group); {
+		it4 := it3 + 1
+		cy1, cy2 := lineparams[group[it3]].cy1, lineparams[group[it3]].cy2
+		// Preserve C++ quirk: unconditional break checks at most one neighbor (after_search.cpp:192).
+		if it4 < len(group) {
+			lp4 := &lineparams[group[it4]]
+			if min(cy2, lp4.cy2)-max(cy1, lp4.cy1) > 0 {
+				it4++
+			}
+		}
+		if it4-it3 > 1 {
+			slices.SortFunc(group[it3:it4], func(a, b int) int {
+				if c := cmpF32(lineparams[a].cx1, lineparams[b].cx1); c != 0 {
+					return c
+				}
+				if c := cmpF32(lineparams[a].cy1, lineparams[b].cy1); c != 0 {
+					return c
+				}
+				return a - b
+			})
+		}
+		it3 = it4
+	}
+}
+
+func sortRenumberGroupVert(group []int, lineparams []renumberLineParam) {
+	slices.SortFunc(group, func(a, b int) int {
+		if c := cmpF32(lineparams[b].cx1, lineparams[a].cx1); c != 0 {
+			return c
+		}
+		if c := cmpF32(lineparams[a].cy1, lineparams[b].cy1); c != 0 {
+			return c
+		}
+		return a - b
+	})
+	for it3 := 0; it3 < len(group); {
+		it4 := it3 + 1
+		cx1, cx2 := lineparams[group[it3]].cx1, lineparams[group[it3]].cx2
+		// Preserve C++ quirk: unconditional break checks at most one neighbor (after_search.cpp:220).
+		if it4 < len(group) {
+			lp4 := &lineparams[group[it4]]
+			if min(cx2, lp4.cx2)-max(cx1, lp4.cx1) > 0 {
+				it4++
+			}
+		}
+		if it4-it3 > 1 {
+			slices.SortFunc(group[it3:it4], func(a, b int) int {
+				if c := cmpF32(lineparams[a].cy1, lineparams[b].cy1); c != 0 {
+					return c
+				}
+				if c := cmpF32(lineparams[b].cx1, lineparams[a].cx1); c != 0 {
+					return c
+				}
+				return a - b
+			})
+		}
+		it3 = it4
+	}
+}
+
+func (d *detector) renumberID(idMax int, boxes []charbox) int {
+	d.logf("renumber id\n")
+	lineparams, chainRemap := collectRenumberParams(idMax, boxes)
 	slices.SortFunc(chainRemap, func(a, b int) int {
 		if lineparams[a].d != lineparams[b].d {
 			return lineparams[a].d - lineparams[b].d
 		}
 		return a - b
 	})
-
-	it := 0
-	for it < len(chainRemap) {
-		it2 := it + 1
+	for it := 0; it < len(chainRemap); {
 		dir := lineparams[chainRemap[it]].d
+		it2 := it + 1
 		for it2 < len(chainRemap) && lineparams[chainRemap[it2]].d == dir {
 			it2++
 		}
 		if it2-it > 1 {
 			if dir == 0 {
-				slices.SortFunc(chainRemap[it:it2], func(a, b int) int {
-					if lineparams[a].cy1 < lineparams[b].cy1 {
-						return -1
-					}
-					if lineparams[a].cy1 > lineparams[b].cy1 {
-						return 1
-					}
-					if lineparams[a].cx1 < lineparams[b].cx1 {
-						return -1
-					}
-					if lineparams[a].cx1 > lineparams[b].cx1 {
-						return 1
-					}
-					return a - b
-				})
-				it3 := it
-				for it3 < it2 {
-					it4 := it3 + 1
-					cy1 := lineparams[chainRemap[it3]].cy1
-					cy2 := lineparams[chainRemap[it3]].cy2
-					// Preserve C++ quirk: unconditional break checks at most one neighbor (after_search.cpp:192).
-					if it4 < it2 {
-						lp4 := &lineparams[chainRemap[it4]]
-						if min(cy2, lp4.cy2)-max(cy1, lp4.cy1) > 0 {
-							it4++
-						}
-					}
-					if it4-it3 > 1 {
-						slices.SortFunc(chainRemap[it3:it4], func(a, b int) int {
-							if lineparams[a].cx1 < lineparams[b].cx1 {
-								return -1
-							}
-							if lineparams[a].cx1 > lineparams[b].cx1 {
-								return 1
-							}
-							if lineparams[a].cy1 < lineparams[b].cy1 {
-								return -1
-							}
-							if lineparams[a].cy1 > lineparams[b].cy1 {
-								return 1
-							}
-							return a - b
-						})
-					}
-					it3 = it4
-				}
+				sortRenumberGroupHori(chainRemap[it:it2], lineparams)
 			} else {
-				slices.SortFunc(chainRemap[it:it2], func(a, b int) int {
-					if lineparams[a].cx1 > lineparams[b].cx1 {
-						return -1
-					}
-					if lineparams[a].cx1 < lineparams[b].cx1 {
-						return 1
-					}
-					if lineparams[a].cy1 < lineparams[b].cy1 {
-						return -1
-					}
-					if lineparams[a].cy1 > lineparams[b].cy1 {
-						return 1
-					}
-					return a - b
-				})
-				it3 := it
-				for it3 < it2 {
-					it4 := it3 + 1
-					cx1 := lineparams[chainRemap[it3]].cx1
-					cx2 := lineparams[chainRemap[it3]].cx2
-					// Preserve C++ quirk: unconditional break checks at most one neighbor (after_search.cpp:220).
-					if it4 < it2 {
-						lp4 := &lineparams[chainRemap[it4]]
-						if min(cx2, lp4.cx2)-max(cx1, lp4.cx1) > 0 {
-							it4++
-						}
-					}
-					if it4-it3 > 1 {
-						slices.SortFunc(chainRemap[it3:it4], func(a, b int) int {
-							if lineparams[a].cy1 < lineparams[b].cy1 {
-								return -1
-							}
-							if lineparams[a].cy1 > lineparams[b].cy1 {
-								return 1
-							}
-							if lineparams[a].cx1 > lineparams[b].cx1 {
-								return -1
-							}
-							if lineparams[a].cx1 < lineparams[b].cx1 {
-								return 1
-							}
-							return a - b
-						})
-					}
-					it3 = it4
-				}
+				sortRenumberGroupVert(chainRemap[it:it2], lineparams)
 			}
 		}
 		it = it2
 	}
-
 	inv := make([]int32, idMax)
 	for newID, oldID := range chainRemap {
 		inv[oldID] = int32(newID)
