@@ -30,8 +30,11 @@
 ## 3. 検証コマンド
 
 ```bash
-# 高速チェック（モデル・GPU 不要）
+# 高速チェック（モデル・GPU 不要：衛生・short ガード・3 層デッドコード・ABI 契約含む）
 go run ./tools/verify gate --fast
+
+# 環境更新後スモーク（Go / spirv-val / libvulkan 指紋 + --doctor + 二段オラクル）
+go run ./tools/verify gate --env-check
 
 # フル品質ゲート（GPU + 実モデル + CPU オラクル差分 + testdata）
 go run ./tools/verify gate
@@ -52,12 +55,16 @@ uv run tools/oracle/oracle.py --help
 
 モデルディレクトリは `SHAHON_MODEL_DIR`（既定 `./models`）で指定可能です。`tools/verify` は起動時にリポジトリ直下の `.env`（`.gitignore` 対象）が存在すれば自動読み込みするため、ローカルのモデル・データセットパス（`SHAHON_MODEL_DIR`, `SHAHON_TESTDATA_DIR`, `SHAHON_BENCH_DIR`, `SHAHON_REAL_PAGES_DIR`, `SHAHON_GOLDEN_DIR`）は `.env` に配置します。
 
+検証モード・環境変数仕様・テスト契約分類表・検証境界・引き算手順の詳細は [docs/verification-guide.md](docs/verification-guide.md) を参照してください。
+
 ## 4. GPU・テスト・品質ルール
 
 - **GPU テストは直列実行し、必ず `-count=1` を付ける。**
 - `power1_cap`（基準計測 `275 W`）を明示指示なく変更しない。
 - 性能比較は同一 `power1_cap`・クリーン条件（`SHAHON_GPUPROF=0`）同士で行い、`GPUProfiler` で `Overflow=true` が出た計測は比較に使わない。
-- GPU または実モデルを必要とするテストの冒頭には `if testing.Short() { t.Skip(...) }` を入れる。
+- GPU または実モデルを必要とするテストの冒頭には `if testing.Short() { t.Skip(...) }` を入れる（`tools/verify/short_guard_test.go` で自動検査）。
+- 衛生・3 層デッドコード・境界契約ルール（ローカル絶対パス禁止、旧名禁止、CLI フラグ↔`README.md` 同期、本番 `os.Getenv` 登録制、未使用 `Build*` / `spirv_val_test` 収録漏れ / 未ディスパッチ `Pipelines` 検知、SPIR-V PushConstant ↔ Go `*PC` レイアウト一致、`vk_abi.h` 契約検査）は `go run ./tools/verify gate --fast` で常時強制する。
+- 最適化サイクルの区切りでは [docs/verification-guide.md](docs/verification-guide.md) セクション 5 の引き算・衛生チェックを実施する。
 - 数値精度・品質ゲート（`go run ./tools/verify gate` 全 9 ステップ）:
   - 二段オラクル: 純 FP32 経路（`TestRealModelsMatchCPUOracleFP32`、`max_abs_diff < 1e-3`, `rmse < 1e-4`, `cos >= 0.999999`, `-inf` 位置完全一致）と既定精度経路（`TestRealModelsMatchCPUOracleDefault`）
   - 公式 `testdata` 3 件の `.txt` 完全一致・`.json` 構造/フラグ一致・座標差 `<= 3.0 px`
