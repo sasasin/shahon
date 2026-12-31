@@ -16,6 +16,28 @@ import (
 	"github.com/sasasin/shahon/internal/vk"
 )
 
+func formatVCSRev(settings []debug.BuildSetting) string {
+	var rev, modified string
+	for _, s := range settings {
+		switch s.Key {
+		case "vcs.revision":
+			rev = s.Value
+		case "vcs.modified":
+			modified = s.Value
+		}
+	}
+	if rev == "" {
+		return ""
+	}
+	if len(rev) > 7 {
+		rev = rev[:7]
+	}
+	if modified == "true" {
+		rev += "+dirty"
+	}
+	return rev
+}
+
 func formatVersion(explicit string, bi *debug.BuildInfo, goos, goarch string) string {
 	goVer := runtime.Version()
 	if bi != nil && bi.GoVersion != "" {
@@ -28,22 +50,7 @@ func formatVersion(explicit string, bi *debug.BuildInfo, goos, goarch string) st
 		return fmt.Sprintf("shahon %s (%s %s/%s)", bi.Main.Version, goVer, goos, goarch)
 	}
 	if bi != nil {
-		var rev, modified string
-		for _, s := range bi.Settings {
-			switch s.Key {
-			case "vcs.revision":
-				rev = s.Value
-			case "vcs.modified":
-				modified = s.Value
-			}
-		}
-		if rev != "" {
-			if len(rev) > 7 {
-				rev = rev[:7]
-			}
-			if modified == "true" {
-				rev += "+dirty"
-			}
+		if rev := formatVCSRev(bi.Settings); rev != "" {
 			return fmt.Sprintf("shahon dev (%s, %s %s/%s)", rev, goVer, goos, goarch)
 		}
 	}
@@ -169,23 +176,23 @@ func writeReport(reportPath string, text string, showOnStderr bool) error {
 		return err
 	}
 	if reportPath != "" {
-		if dir := filepath.Dir(reportPath); dir != "" && dir != "." {
-			if err := os.MkdirAll(dir, 0o755); err != nil {
-				return err
-			}
-		}
-		if err := os.WriteFile(reportPath, []byte(text), 0o644); err != nil {
+		if err := writeReportFile(reportPath, text); err != nil {
 			return err
 		}
-		if showOnStderr {
-			fmt.Fprint(os.Stderr, text)
-		}
-		return nil
 	}
 	if showOnStderr {
 		fmt.Fprint(os.Stderr, text)
 	}
 	return nil
+}
+
+func writeReportFile(reportPath, text string) error {
+	if dir := filepath.Dir(reportPath); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return err
+		}
+	}
+	return os.WriteFile(reportPath, []byte(text), 0o644)
 }
 
 type batchOutputReq struct {

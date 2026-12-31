@@ -599,39 +599,29 @@ func resolveReshape(in, target []int64, allowZero bool) ([]int64, error) {
 	return out, nil
 }
 
+func sliceLenPos(dim, start, end, step int64) int64 {
+	start = min(max(start, 0), dim)
+	end = min(max(end, 0), dim)
+	if end <= start {
+		return 0
+	}
+	return (end - start + step - 1) / step
+}
+
 func sliceLen(dim, start, end, step int64) int64 {
 	if step == 0 {
 		return 0
 	}
-	if step > 0 {
-		if start < 0 {
-			start += dim
-		}
-		if end < 0 {
-			end += dim
-		}
-		if start < 0 {
-			start = 0
-		} else if start > dim {
-			start = dim
-		}
-		if end < 0 {
-			end = 0
-		} else if end > dim {
-			end = dim
-		}
-		if end <= start {
-			return 0
-		}
-		return (end - start + step - 1) / step
-	}
-	// negative step
 	if start < 0 {
 		start += dim
 	}
 	if end < 0 {
 		end += dim
 	}
+	if step > 0 {
+		return sliceLenPos(dim, start, end, step)
+	}
+	// negative step
 	if start < -1 {
 		start = -1
 	} else if start >= dim {

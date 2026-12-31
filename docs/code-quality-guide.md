@@ -19,14 +19,13 @@
 
 - `gofmt -s` 差分ゼロ（[`tools/verify/hygiene_test.go`](../tools/verify/hygiene_test.go) の `TestHygieneGofmt`）
 - `go vet ./...`（Go 標準アナライザ）
-- 純 Go 構造品質検査（[`tools/verify/quality_test.go`](../tools/verify/quality_test.go)）: `//nolint` ゼロ、`internal/` 本番の `fmt.Print*` ゼロ、ファイル長・関数 5 指標の上限検査
+- 純 Go 構造品質検査（[`tools/verify/quality_test.go`](../tools/verify/quality_test.go)）: `//nolint` ゼロ、`internal/` 本番の `fmt.Print*` ゼロ、ファイル長・関数 5 指標の上限検査、`.golangci.yml` ハードロック設定検証（`TestQualityGolangciConfig`）
 
 ### 単体 CLI リンタ（`golangci-lint` v2）
 
 | 区分 | 対象 | 目的 |
 | --- | --- | --- |
-| **有効化** | `gofmt`（simplify）, `goimports`, `govet`, `staticcheck`（`SA*`/`S1*`/`QF*`）, `errcheck`, `ineffassign`, `unused`, `errorlint`, `bodyclose`, `noctx`, `nilerr`, `unconvert`, `misspell`, `gocritic`, `revive`（バグ・保守性系） | 正確性・バグ予防・イディオム統一を本番除外ルールゼロで強制 |
-| **構造 4 リンタ（移行完了後に有効化）** | `funlen`, `gocyclo`, `gocognit`, `nestif`（本番コード対象、`_test.go` のみ除外） | 構造複雑度上限をハードロックで強制 |
+| **有効化（17 リンタ）** | `gofmt`（simplify）, `goimports`, `govet`, `staticcheck`（`SA*`/`S1*`/`QF*`）, `errcheck`, `ineffassign`, `unused`, `errorlint`, `bodyclose`, `noctx`, `nilerr`, `unconvert`, `misspell`, `gocritic`, `revive`（バグ・保守性系）, `funlen`, `gocyclo`, `gocognit`, `nestif`（構造 4 リンタは `_test.go` のみ除外） | 正確性・バグ予防・イディオム統一・構造複雑度上限を本番除外ルールゼロで強制 |
 
 ### 意図的に採用しない検査と理由
 
@@ -86,6 +85,7 @@ gofmt -s -l .
 go vet ./...
 go test -short -count=1 ./...
 
-# 単体 CLI リンタ（導入環境）
+# 単体 CLI リンタ（設定検証＋全 17 リンタ実行、導入環境）
+golangci-lint config verify
 golangci-lint run ./...
 ```

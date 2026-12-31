@@ -82,7 +82,7 @@
 | `internal/ocr` | `ocr_test.go` | `gate`（GPU＋実モデル） | `TestTileStartsCoverage`（`-short`）、公式 `testdata` 3 件 E2E 完全一致 |
 | `internal/ocr` | `bench_test.go` | `gate` / `bench` | `TestRealPagesExactMatch`（`gate`）、`TestBenchBookDataset`（`bench`）、並列/反復決定論 |
 | `internal/ocr` | `batch_test.go` | 個別回帰 | `ProcessBatch` 決定論検証 |
-| `tools/verify` | `dotenv_test.go`, `report_test.go`, `hygiene_test.go`, `short_guard_test.go`, `deadcode_test.go` | `-short` 単体（ゲート） | `.env` 読込・メトリクス/クラッシュ検知・衛生・`short` ガード・3 層デッドコード検知 |
+| `tools/verify` | `dotenv_test.go`, `report_test.go`, `hygiene_test.go`, `short_guard_test.go`, `deadcode_test.go`, `quality_test.go` | `-short` 単体（ゲート） | `.env` 読込・メトリクス/クラッシュ検知・衛生・`short` ガード・3 層デッドコード・構造上限/`.golangci.yml` ハードロック検査 |
 
 ---
 
@@ -102,6 +102,7 @@
    - `TestHygiene*`（ローカルパス・旧名・CLI↔`README.md` 同期・本番 `os.Getenv` 登録制）
    - `TestShortGuardCoverage`（GPU / モデル読込 / `oracle.py` の `testing.Short()` 漏れゼロ）
    - `TestDeadcode*`（未参照 `Build*` / `spirv_val_test.go` 収録漏れ / 未ディスパッチ `Pipelines` / 未参照 `allowedProdEnvVars`）
+   - `TestQuality*`（`//nolint` ゼロ、`internal/` 本番 `fmt.Print*` ゼロ、構造上限ゼロ例外、`.golangci.yml` ハードロック設定一致）
 2. `go test -short -count=1 ./internal/vk/... ./internal/spirv/... ./internal/engine/...`
    - Vulkan C ABI 契約・全 112 バリアントの PushConstant レイアウト一致・パイプライン登録網羅を確認。
 3. ドライバ・Go・`spirv-val` 更新後は `go run ./tools/verify gate --env-check` を実行し、環境指紋と二段オラクル結果を記録。

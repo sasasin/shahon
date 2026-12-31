@@ -44,7 +44,7 @@ func TestQualityScannersSynthetic(t *testing.T) {
 		t.Fatalf("findInternalFmtPrintViolations = %v, want single hit at internal/pkg/a.go:3", prtHits)
 	}
 
-	// 3. Structural ratchet catches new violations and regressions.
+	// 3. Structural limits (hard-locked, no baseline exemptions)
 	structDir := t.TempDir()
 	deepSrc := `package p
 func deep(a, b, c, d, e, f, g int) int {
@@ -61,16 +61,69 @@ func deep(a, b, c, d, e, f, g int) int {
 	}
 	return 0
 }
+func small() int { return 1 }
 `
 	if err := os.WriteFile(filepath.Join(structDir, "s.go"), []byte(deepSrc), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	v, err := checkStructuralRatchet(structDir, nil, nil)
+	v, err := checkStructuralLimits(structDir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(v) != 1 || !strings.Contains(v[0], "s.go::deep") {
 		t.Fatalf("deep func = %v, want 1 hit", v)
+	}
+	cleanDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(cleanDir, "c.go"), []byte("package p\nfunc ok() int { return 1 }\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	v, err = checkStructuralLimits(cleanDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(v) != 0 {
+		t.Fatalf("clean dir = %v, want 0 violations", v)
+	}
+
+	// 4. .golangci.yml hard-lock checker (valid, missing structural linter, prod exclusion)
+	cfgDir := t.TempDir()
+	validCfg := `version: "2"
+linters:
+  enable:
+    - funlen
+    - gocyclo
+    - gocognit
+    - nestif
+  exclusions:
+    rules:
+      - path: _test\.go
+        linters:
+          - funlen
+          - gocyclo
+          - gocognit
+          - nestif
+`
+	if err := os.WriteFile(filepath.Join(cfgDir, ".golangci.yml"), []byte(validCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if v, err = checkGolangciConfig(cfgDir); err != nil || len(v) != 0 {
+		t.Fatalf("valid .golangci.yml = (%v, %v), want 0 violations", v, err)
+	}
+	badCfg := `version: "2"
+linters:
+  enable:
+    - funlen
+  exclusions:
+    rules:
+      - path: internal/engine/
+        linters:
+          - errcheck
+`
+	if err := os.WriteFile(filepath.Join(cfgDir, ".golangci.yml"), []byte(badCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if v, err = checkGolangciConfig(cfgDir); err != nil || len(v) != 5 {
+		t.Fatalf("bad .golangci.yml = (%v, %v), want 5 violations (3 missing + bad path + bad linter)", v, err)
 	}
 }
 
@@ -96,18 +149,18 @@ func TestQualityNoInternalFmtPrint(t *testing.T) {
 
 func TestQualityStructuralLimits(t *testing.T) {
 	root := filepath.Join("..", "..")
-	if os.Getenv("SHAHON_UPDATE_QUALITY_BASELINE") == "1" {
-		snap, err := collectQualitySnapshot(root)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile("quality_baseline.go", []byte(formatBaselineGo(snap)), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		t.Log("updated quality_baseline.go")
-		return
+	violations, err := checkStructuralLimits(root)
+	if err != nil {
+		t.Fatal(err)
 	}
-	violations, err := checkStructuralRatchet(root, qualityBaselineFiles, qualityBaselineFuncs)
+	for _, v := range violations {
+		t.Errorf("%s", v)
+	}
+}
+
+func TestQualityGolangciConfig(t *testing.T) {
+	root := filepath.Join("..", "..")
+	violations, err := checkGolangciConfig(root)
 	if err != nil {
 		t.Fatal(err)
 	}
