@@ -735,7 +735,10 @@ func (s *Session) initExecutionResources(queueIdx uint32) error {
 	}
 	ctx.CmdBarrierAll(s.cb)
 	s.recordBody = func(cb *vk.CommandBuffer, prof *GPUProfiler) error {
-		return s.recordNodes(cb, prof, g, si, locOf, pl.wtF16Locs, pl.bnScaleLoc, pl.bnBiasLoc)
+		return s.recordNodes(recordSpec{
+			cb: cb, prof: prof, g: g, si: si, locOf: locOf,
+			wtF16Locs: pl.wtF16Locs, bnScaleLoc: pl.bnScaleLoc, bnBiasLoc: pl.bnBiasLoc,
+		})
 	}
 	if err := s.recordBody(s.cb, nil); err != nil {
 		return err
