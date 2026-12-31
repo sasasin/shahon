@@ -82,10 +82,69 @@ func (kb *KernelBuilder) f32ToF16U16(v uint32) uint32 {
 	return v16
 }
 
+func emitWinoF4x4InActive(kb *KernelBuilder, inF16 bool, args [11]uint32) {
+	xBuf, xBufU16, vBufU16 := args[0], args[1], args[2]
+	ic, h, w, tIdx, tilesW, tileYStart, freqStride, dstCol := args[3], args[4], args[5], args[6], args[7], args[8], args[9], args[10]
+	hw := kb.IMul(h, w)
+	chanBase := kb.IMul(ic, hw)
+	hS := kb.S32ToS32(h)
+	wS := kb.S32ToS32(w)
+	c0s := kb.M.ConstantS32(kb.TS32, 0)
+	c1s := kb.M.ConstantS32(kb.TS32, 1)
+	ty := kb.IAdd(tileYStart, kb.UDiv(tIdx, tilesW))
+	tx := kb.UMod(tIdx, tilesW)
+	oy0 := kb.SSub(kb.S32ToS32(kb.Shl(ty, kb.C2)), c1s)
+	ox0 := kb.SSub(kb.S32ToS32(kb.Shl(tx, kb.C2)), c1s)
+
+	var yValid, yBase, xValid, xSafe [6]uint32
+	for r := range 6 {
+		iy := oy0
+		if r > 0 {
+			iy = kb.SAdd(oy0, kb.M.ConstantS32(kb.TS32, int32(r)))
+		}
+		yValid[r] = kb.LogAnd(kb.SGe(iy, c0s), kb.SLt(iy, hS))
+		yBase[r] = kb.IAdd(chanBase, kb.IMul(kb.UMin(kb.S32ToU32(iy), kb.ISub(h, kb.C1)), w))
+	}
+	for c := range 6 {
+		ix := ox0
+		if c > 0 {
+			ix = kb.SAdd(ox0, kb.M.ConstantS32(kb.TS32, int32(c)))
+		}
+		xValid[c] = kb.LogAnd(kb.SGe(ix, c0s), kb.SLt(ix, wS))
+		xSafe[c] = kb.UMin(kb.S32ToU32(ix), kb.ISub(w, kb.C1))
+	}
+
+	var t [6][6]uint32
+	for c := range 6 {
+		var col [6]uint32
+		for r := range 6 {
+			ok := kb.LogAnd(yValid[r], xValid[c])
+			val := loadWinoF4x4Input(kb, inF16, xBuf, xBufU16, kb.IAdd(yBase[r], xSafe[c]))
+			col[r] = kb.Select(kb.TF32, ok, val, kb.CF0)
+		}
+		tc := kb.winogradF4x4BT1D(col)
+		for r := range 6 {
+			t[r][c] = tc[r]
+		}
+	}
+	for r := range 6 {
+		vr := kb.winogradF4x4BT1D(t[r])
+		for c := range 6 {
+			p := uint32(r*6 + c)
+			dstIdx := kb.IAdd(kb.IMul(kb.M.ConstantU32(kb.TU32, p), freqStride), dstCol)
+			kb.StoreU16(vBufU16, dstIdx, kb.f32ToF16U16(vr[c]))
+		}
+	}
+}
+
+func loadWinoF4x4Input(kb *KernelBuilder, inF16 bool, xBuf, xBufU16, idx uint32) uint32 {
+	if inF16 {
+		return kb.UnpackFP16Low(kb.LoadU16AsU32(xBufU16, idx))
+	}
+	return kb.LoadF32(xBuf, idx)
+}
+
 // buildWinogradInF4x4 transforms [Cin, H, W] chunk -> [36, CinPad, ColStride] FP16.
-// Reuses WinogradInF2x2PC where ColStrideU32 / BaseColU32 are interpreted in FP16 elements
-// (default ColStride = NumTilesPad, BaseCol = 0). One thread handles one 6x6 input tile
-// and writes coalesced u16 elements across the 36 frequencies.
 // Dispatch: gx = (CinPad*NumTilesPad + 255) / 256, gy = 1, gz = 1, local_size_x = 256.
 func buildWinogradInF4x4(inF16 bool) []uint32 {
 	types := []uint32{
@@ -99,19 +158,13 @@ func buildWinogradInF4x4(inF16 bool) []uint32 {
 	kb.BeginMain(256)
 
 	xAddr := kb.LoadPC(0, kb.TU64)
-	xBuf := kb.U64ToBuf(kb.PtrBufF32, xAddr)
-	xBufU16 := kb.U64ToBuf(kb.PtrBufU16, xAddr)
+	xBuf, xBufU16 := kb.U64ToBuf(kb.PtrBufF32, xAddr), kb.U64ToBuf(kb.PtrBufU16, xAddr)
 	vBufU16 := kb.U64ToBuf(kb.PtrBufU16, kb.LoadPC(1, kb.TU64))
-	cin := kb.LoadPC(2, kb.TU32)
-	cinPad := kb.LoadPC(3, kb.TU32)
-	h := kb.LoadPC(4, kb.TU32)
-	w := kb.LoadPC(5, kb.TU32)
-	tilesH := kb.LoadPC(6, kb.TU32)
-	tilesW := kb.LoadPC(7, kb.TU32)
-	numTilesPad := kb.LoadPC(8, kb.TU32)
-	tileYStart := kb.LoadPC(9, kb.TU32)
-	colStridePC := kb.LoadPC(10, kb.TU32)
-	baseCol := kb.LoadPC(11, kb.TU32)
+	cin, cinPad := kb.LoadPC(2, kb.TU32), kb.LoadPC(3, kb.TU32)
+	h, w := kb.LoadPC(4, kb.TU32), kb.LoadPC(5, kb.TU32)
+	tilesH, tilesW := kb.LoadPC(6, kb.TU32), kb.LoadPC(7, kb.TU32)
+	numTilesPad, tileYStart := kb.LoadPC(8, kb.TU32), kb.LoadPC(9, kb.TU32)
+	colStridePC, baseCol := kb.LoadPC(10, kb.TU32), kb.LoadPC(11, kb.TU32)
 
 	numTiles := kb.IMul(tilesH, tilesW)
 	colStride := kb.Select(kb.TU32, kb.INe(colStridePC, kb.C0), colStridePC, numTilesPad)
@@ -126,68 +179,9 @@ func buildWinogradInF4x4(inF16 bool) []uint32 {
 		active := kb.LogAnd(kb.ULt(ic, cin), kb.ULt(tIdx, numTiles))
 
 		kb.If(active, func() {
-			hw := kb.IMul(h, w)
-			chanBase := kb.IMul(ic, hw)
-			hS := kb.S32ToS32(h)
-			wS := kb.S32ToS32(w)
-			c0s := kb.M.ConstantS32(kb.TS32, 0)
-			c1s := kb.M.ConstantS32(kb.TS32, 1)
-
-			ty := kb.IAdd(tileYStart, kb.UDiv(tIdx, tilesW))
-			tx := kb.UMod(tIdx, tilesW)
-			oy0 := kb.SSub(kb.S32ToS32(kb.Shl(ty, kb.C2)), c1s)
-			ox0 := kb.SSub(kb.S32ToS32(kb.Shl(tx, kb.C2)), c1s)
-
-			var yValid [6]uint32
-			var yBase [6]uint32
-			for r := range 6 {
-				iy := oy0
-				if r > 0 {
-					iy = kb.SAdd(oy0, kb.M.ConstantS32(kb.TS32, int32(r)))
-				}
-				yValid[r] = kb.LogAnd(kb.SGe(iy, c0s), kb.SLt(iy, hS))
-				yBase[r] = kb.IAdd(chanBase, kb.IMul(kb.UMin(kb.S32ToU32(iy), kb.ISub(h, kb.C1)), w))
-			}
-			var xValid [6]uint32
-			var xSafe [6]uint32
-			for c := range 6 {
-				ix := ox0
-				if c > 0 {
-					ix = kb.SAdd(ox0, kb.M.ConstantS32(kb.TS32, int32(c)))
-				}
-				xValid[c] = kb.LogAnd(kb.SGe(ix, c0s), kb.SLt(ix, wS))
-				xSafe[c] = kb.UMin(kb.S32ToU32(ix), kb.ISub(w, kb.C1))
-			}
-
-			// Compute t = B^T d column-by-column to minimize live registers.
-			var t [6][6]uint32
-			for c := range 6 {
-				var col [6]uint32
-				for r := range 6 {
-					ok := kb.LogAnd(yValid[r], xValid[c])
-					var val uint32
-					if inF16 {
-						val = kb.UnpackFP16Low(kb.LoadU16AsU32(xBufU16, kb.IAdd(yBase[r], xSafe[c])))
-					} else {
-						val = kb.LoadF32(xBuf, kb.IAdd(yBase[r], xSafe[c]))
-					}
-					col[r] = kb.Select(kb.TF32, ok, val, kb.CF0)
-				}
-				tc := kb.winogradF4x4BT1D(col)
-				for r := range 6 {
-					t[r][c] = tc[r]
-				}
-			}
-
-			// Compute V = t * B row-by-row and emit FP16 immediately.
-			for r := range 6 {
-				vr := kb.winogradF4x4BT1D(t[r])
-				for c := range 6 {
-					p := uint32(r*6 + c)
-					dstIdx := kb.IAdd(kb.IMul(kb.M.ConstantU32(kb.TU32, p), freqStride), dstCol)
-					kb.StoreU16(vBufU16, dstIdx, kb.f32ToF16U16(vr[c]))
-				}
-			}
+			emitWinoF4x4InActive(kb, inF16, [11]uint32{
+				xBuf, xBufU16, vBufU16, ic, h, w, tIdx, tilesW, tileYStart, freqStride, dstCol,
+			})
 		})
 		kb.If(kb.LogNot(active), func() {
 			zero16 := kb.M.NewID()
@@ -211,9 +205,79 @@ func BuildWinogradInF4x4InF16() []uint32 {
 	return buildWinogradInF4x4(true)
 }
 
+type winoOutF4x4State struct {
+	kb        *KernelBuilder
+	yBuf      uint32
+	yBufU32   uint32
+	resBuf    uint32
+	resBufU32 uint32
+	hasRes    uint32
+	actMode   uint32
+	oc, h, w  uint32
+	oh0, ow0  uint32
+	bv        uint32
+}
+
+func (st *winoOutF4x4State) emitF16(t [4][6]uint32) {
+	kb := st.kb
+	wHalf := kb.Shr(st.w, kb.C1)
+	chanBaseHalf := kb.IMul(st.oc, kb.IMul(st.h, wHalf))
+	owHalf0 := kb.Shr(st.ow0, kb.C1)
+	for r := range uint32(4) {
+		yr := kb.winogradF4x4AT1D(t[r])
+		oh := addConstU32(kb, st.oh0, r)
+		inH := kb.ULt(oh, st.h)
+		rowBaseHalf := kb.IAdd(chanBaseHalf, kb.IMul(oh, wHalf))
+		for pair := range uint32(2) {
+			owH := addBitU32(kb, owHalf0, pair)
+			kb.If(kb.LogAnd(inH, kb.ULt(owH, wHalf)), func() {
+				o0, o1 := kb.DeclareLocal(kb.TF32), kb.DeclareLocal(kb.TF32)
+				kb.StoreLocal(o0, kb.applyActivation(kb.FAdd(yr[pair*2], st.bv), st.actMode))
+				kb.StoreLocal(o1, kb.applyActivation(kb.FAdd(yr[pair*2+1], st.bv), st.actMode))
+				yIdx := kb.IAdd(rowBaseHalf, owH)
+				kb.If(st.hasRes, func() {
+					r0, r1 := kb.unpackHalf2(kb.LoadU32(st.resBufU32, yIdx))
+					kb.StoreLocal(o0, kb.FAdd(kb.LoadLocal(kb.TF32, o0), r0))
+					kb.StoreLocal(o1, kb.FAdd(kb.LoadLocal(kb.TF32, o1), r1))
+				})
+				kb.StoreU32(st.yBufU32, yIdx, kb.PackHalf2x16(kb.LoadLocal(kb.TF32, o0), kb.LoadLocal(kb.TF32, o1)))
+			})
+		}
+	}
+}
+
+func (st *winoOutF4x4State) emitF32(t [4][6]uint32) {
+	kb := st.kb
+	chanBase := kb.IMul(st.oc, kb.IMul(st.h, st.w))
+	for r := range uint32(4) {
+		yr := kb.winogradF4x4AT1D(t[r])
+		oh := addConstU32(kb, st.oh0, r)
+		inH := kb.ULt(oh, st.h)
+		rowBase := kb.IAdd(chanBase, kb.IMul(oh, st.w))
+		for c := range uint32(4) {
+			ow := addConstU32(kb, st.ow0, c)
+			kb.If(kb.LogAnd(inH, kb.ULt(ow, st.w)), func() {
+				outVal := kb.DeclareLocal(kb.TF32)
+				kb.StoreLocal(outVal, kb.applyActivation(kb.FAdd(yr[c], st.bv), st.actMode))
+				yIdx := kb.IAdd(rowBase, ow)
+				kb.If(st.hasRes, func() {
+					kb.StoreLocal(outVal, kb.FAdd(kb.LoadLocal(kb.TF32, outVal), kb.LoadF32(st.resBuf, yIdx)))
+				})
+				kb.StoreF32(st.yBuf, yIdx, kb.LoadLocal(kb.TF32, outVal))
+			})
+		}
+	}
+}
+
+func addConstU32(kb *KernelBuilder, base, off uint32) uint32 {
+	if off == 0 {
+		return base
+	}
+	return kb.IAdd(base, kb.M.ConstantU32(kb.TU32, off))
+}
+
 // buildWinogradOutF4x4 transforms [36, Cout, ColStride] FP16 -> chunk of [Cout, H, W]
 // FP32 or packed FP16 with fused bias, activation, and optional residual add.
-// Reuses WinogradOutF2x2PC where ColStrideU32 / BaseColU32 are interpreted in FP16 elements.
 // Dispatch: gx = (Cout*NumTilesPad + 255) / 256, gy = 1, gz = 1, local_size_x = 256.
 func buildWinogradOutF4x4(outF16 bool) []uint32 {
 	types := []uint32{
@@ -231,23 +295,14 @@ func buildWinogradOutF4x4(outF16 bool) []uint32 {
 	mBufU16 := kb.U64ToBuf(kb.PtrBufU16, kb.LoadPC(0, kb.TU64))
 	biasBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(1, kb.TU64))
 	yAddr := kb.LoadPC(2, kb.TU64)
-	yBuf := kb.U64ToBuf(kb.PtrBufF32, yAddr)
-	yBufU32 := kb.U64ToBuf(kb.PtrBufU32, yAddr)
-	cout := kb.LoadPC(3, kb.TU32)
-	h := kb.LoadPC(4, kb.TU32)
-	w := kb.LoadPC(5, kb.TU32)
-	tilesH := kb.LoadPC(6, kb.TU32)
-	tilesW := kb.LoadPC(7, kb.TU32)
-	numTilesPad := kb.LoadPC(8, kb.TU32)
-	hasBias := kb.LoadPC(9, kb.TU32)
-	actMode := kb.LoadPC(10, kb.TU32)
-	tileYStart := kb.LoadPC(11, kb.TU32)
+	yBuf, yBufU32 := kb.U64ToBuf(kb.PtrBufF32, yAddr), kb.U64ToBuf(kb.PtrBufU32, yAddr)
+	cout, h, w := kb.LoadPC(3, kb.TU32), kb.LoadPC(4, kb.TU32), kb.LoadPC(5, kb.TU32)
+	tilesH, tilesW, numTilesPad := kb.LoadPC(6, kb.TU32), kb.LoadPC(7, kb.TU32), kb.LoadPC(8, kb.TU32)
+	hasBias, actMode, tileYStart := kb.LoadPC(9, kb.TU32), kb.LoadPC(10, kb.TU32), kb.LoadPC(11, kb.TU32)
 	resAddr := kb.LoadPC(13, kb.TU64)
 	hasRes := kb.u64NonZero(resAddr)
-	resBuf := kb.U64ToBuf(kb.PtrBufF32, resAddr)
-	resBufU32 := kb.U64ToBuf(kb.PtrBufU32, resAddr)
-	colStridePC := kb.LoadPC(14, kb.TU32)
-	baseCol := kb.LoadPC(15, kb.TU32)
+	resBuf, resBufU32 := kb.U64ToBuf(kb.PtrBufF32, resAddr), kb.U64ToBuf(kb.PtrBufU32, resAddr)
+	colStridePC, baseCol := kb.LoadPC(14, kb.TU32), kb.LoadPC(15, kb.TU32)
 
 	numTiles := kb.IMul(tilesH, tilesW)
 	colStride := kb.Select(kb.TU32, kb.INe(colStridePC, kb.C0), colStridePC, numTilesPad)
@@ -260,8 +315,6 @@ func buildWinogradOutF4x4(outF16 bool) []uint32 {
 		tIdx := kb.UMod(gid, numTilesPad)
 		kb.If(kb.ULt(tIdx, numTiles), func() {
 			srcCol := kb.IAdd(kb.IMul(oc, colStride), kb.IAdd(baseCol, tIdx))
-
-			// Compute t = A^T M column-by-column (6 columns -> [4][6]).
 			var t [4][6]uint32
 			for c := range 6 {
 				var col [6]uint32
@@ -275,7 +328,6 @@ func buildWinogradOutF4x4(outF16 bool) []uint32 {
 					t[r][c] = tc[r]
 				}
 			}
-
 			bVar := kb.DeclareLocal(kb.TF32)
 			kb.StoreLocal(bVar, kb.CF0)
 			kb.If(kb.INe(hasBias, kb.C0), func() {
@@ -287,65 +339,15 @@ func buildWinogradOutF4x4(outF16 bool) []uint32 {
 			tx := kb.UMod(tIdx, tilesW)
 			oh0 := kb.Shl(ty, kb.C2)
 			ow0 := kb.Shl(tx, kb.C2)
-
+			st := &winoOutF4x4State{
+				kb: kb, yBuf: yBuf, yBufU32: yBufU32,
+				resBuf: resBuf, resBufU32: resBufU32, hasRes: hasRes, actMode: actMode,
+				oc: oc, h: h, w: w, oh0: oh0, ow0: ow0, bv: bv,
+			}
 			if outF16 {
-				wHalf := kb.Shr(w, kb.C1)
-				chanBaseHalf := kb.IMul(oc, kb.IMul(h, wHalf))
-				owHalf0 := kb.Shr(ow0, kb.C1)
-				for r := range uint32(4) {
-					yr := kb.winogradF4x4AT1D(t[r])
-					oh := oh0
-					if r > 0 {
-						oh = kb.IAdd(oh0, kb.M.ConstantU32(kb.TU32, r))
-					}
-					inH := kb.ULt(oh, h)
-					rowBaseHalf := kb.IAdd(chanBaseHalf, kb.IMul(oh, wHalf))
-					for pair := range uint32(2) {
-						owH := owHalf0
-						if pair == 1 {
-							owH = kb.IAdd(owHalf0, kb.C1)
-						}
-						kb.If(kb.LogAnd(inH, kb.ULt(owH, wHalf)), func() {
-							o0 := kb.DeclareLocal(kb.TF32)
-							o1 := kb.DeclareLocal(kb.TF32)
-							kb.StoreLocal(o0, kb.applyActivation(kb.FAdd(yr[pair*2], bv), actMode))
-							kb.StoreLocal(o1, kb.applyActivation(kb.FAdd(yr[pair*2+1], bv), actMode))
-							yIdx := kb.IAdd(rowBaseHalf, owH)
-							kb.If(hasRes, func() {
-								r0, r1 := kb.unpackHalf2(kb.LoadU32(resBufU32, yIdx))
-								kb.StoreLocal(o0, kb.FAdd(kb.LoadLocal(kb.TF32, o0), r0))
-								kb.StoreLocal(o1, kb.FAdd(kb.LoadLocal(kb.TF32, o1), r1))
-							})
-							kb.StoreU32(yBufU32, yIdx, kb.PackHalf2x16(kb.LoadLocal(kb.TF32, o0), kb.LoadLocal(kb.TF32, o1)))
-						})
-					}
-				}
+				st.emitF16(t)
 			} else {
-				chanBase := kb.IMul(oc, kb.IMul(h, w))
-				for r := range uint32(4) {
-					yr := kb.winogradF4x4AT1D(t[r])
-					oh := oh0
-					if r > 0 {
-						oh = kb.IAdd(oh0, kb.M.ConstantU32(kb.TU32, r))
-					}
-					inH := kb.ULt(oh, h)
-					rowBase := kb.IAdd(chanBase, kb.IMul(oh, w))
-					for c := range uint32(4) {
-						ow := ow0
-						if c > 0 {
-							ow = kb.IAdd(ow0, kb.M.ConstantU32(kb.TU32, c))
-						}
-						kb.If(kb.LogAnd(inH, kb.ULt(ow, w)), func() {
-							outVal := kb.DeclareLocal(kb.TF32)
-							kb.StoreLocal(outVal, kb.applyActivation(kb.FAdd(yr[c], bv), actMode))
-							yIdx := kb.IAdd(rowBase, ow)
-							kb.If(hasRes, func() {
-								kb.StoreLocal(outVal, kb.FAdd(kb.LoadLocal(kb.TF32, outVal), kb.LoadF32(resBuf, yIdx)))
-							})
-							kb.StoreF32(yBuf, yIdx, kb.LoadLocal(kb.TF32, outVal))
-						})
-					}
-				}
+				st.emitF32(t)
 			}
 		})
 	})
