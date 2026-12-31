@@ -70,3 +70,28 @@ func TestParseMetricsAndSummary(t *testing.T) {
 		t.Errorf("unexpected diff output:\n%s", diff)
 	}
 }
+
+func TestExtractFatalSignals(t *testing.T) {
+	logText := strings.Join([]string{
+		"unexpected fault address 0x0",
+		"fatal error: fault",
+		"[signal SIGSEGV: segmentation violation code=0x1 addr=0x0 pc=0x1234]",
+		"",
+		"goroutine 1 [running]:",
+		"runtime.throw({0x1, 0x2})",
+		"runtime.sigpanic()",
+		"runtime.(*spanSet).pop(0x10)",
+		"/usr/local/go/src/runtime/mspanset.go:120 +0x40",
+	}, "\n")
+	hits := extractFatalSignals("engine_oracle_fp32", logText)
+	if len(hits) != 1 {
+		t.Fatalf("got %d hits, want 1: %+v", len(hits), hits)
+	}
+	h := hits[0]
+	if h.StepName != "engine_oracle_fp32" || h.Reason != "fault" || !strings.Contains(h.Signal, "SIGSEGV") || h.Frame != "runtime.(*spanSet).pop" {
+		t.Fatalf("unexpected hit: %+v", h)
+	}
+	if !strings.Contains(h.Summary, "runtime.(*spanSet).pop") {
+		t.Fatalf("summary missing frame: %q", h.Summary)
+	}
+}
