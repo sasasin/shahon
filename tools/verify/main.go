@@ -12,11 +12,14 @@ const defaultBookGoldenDir = "verifylogs/golden/book"
 
 func cmdGate(args []string) int {
 	fast := false
+	envCheck := false
 	precision := ""
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
 		case "--fast":
 			fast = true
+		case "--env-check":
+			envCheck = true
 		case "--precision":
 			if i+1 < len(args) {
 				precision = args[i+1]
@@ -35,6 +38,19 @@ func cmdGate(args []string) int {
 		{name: "vet", args: []string{"go", "vet", "./..."}},
 		{name: "short", args: []string{"go", "test", "-short", "-count=1", "./..."}},
 	}
+	if envCheck {
+		steps = append([]stepSpec{
+			{name: "env_fingerprint", args: []string{"sh", "-c", "go version && (command -v spirv-val >/dev/null 2>&1 && spirv-val --version | head -n 1 || echo spirv-val=missing) && (ldconfig -p 2>/dev/null | grep -m1 libvulkan.so.1 || echo libvulkan=unknown)"}},
+			{name: "env_doctor", args: buildDoctorArgs()},
+		}, steps...)
+		steps = append(steps,
+			stepSpec{name: "vk", args: []string{"go", "test", "-v", "-count=1", "./internal/vk/..."}},
+			stepSpec{name: "spirv", args: []string{"go", "test", "-v", "-count=1", "./internal/spirv/..."}},
+			stepSpec{name: "engine_oracle_fp32", args: []string{"go", "test", "-v", "-count=1", "-run", "TestRealModelsMatchCPUOracleFP32", "./internal/engine/..."}},
+			stepSpec{name: "engine_oracle_default", args: []string{"go", "test", "-v", "-count=1", "-run", "TestRealModelsMatchCPUOracleDefault", "./internal/engine/..."}, env: env},
+		)
+		return runSteps("gate-env-check", false, precision, steps)
+	}
 	if !fast {
 		steps = append(steps,
 			stepSpec{name: "vk", args: []string{"go", "test", "-v", "-count=1", "./internal/vk/..."}},
@@ -51,6 +67,14 @@ func cmdGate(args []string) int {
 		mode = "gate-fast"
 	}
 	return runSteps(mode, false, precision, steps)
+}
+
+func buildDoctorArgs() []string {
+	args := []string{"go", "run", "./cmd/shahon", "--doctor"}
+	if d := strings.TrimSpace(os.Getenv("SHAHON_MODEL_DIR")); d != "" {
+		args = append(args, "--model-dir", d)
+	}
+	return args
 }
 
 type benchOptions struct {
@@ -217,7 +241,7 @@ func cmdReport(args []string) int {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: go run ./tools/verify <gate [--fast] [--precision MODE] | bench [--prof] [--deskew] [--strip-folio] [--pages N] [--golden DIR] [--no-golden] [--max-cer F] [--precision MODE] [--trace FILE] | report [--diff BASE CUR]>")
+	fmt.Fprintln(os.Stderr, "usage: go run ./tools/verify <gate [--fast | --env-check] [--precision MODE] | bench [--prof] [--deskew] [--strip-folio] [--pages N] [--golden DIR] [--no-golden] [--max-cer F] [--precision MODE] [--trace FILE] | report [--diff BASE CUR]>")
 }
 
 func main() {
