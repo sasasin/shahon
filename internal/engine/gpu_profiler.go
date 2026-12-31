@@ -532,6 +532,64 @@ func (p *GPUProfiler) OnCopyBuffer(cb *vk.CommandBuffer, size uint64) {
 	p.curBytes = 0
 }
 
+func (p *GPUProfiler) recordPendingDispatch(d pendingDispatch, ts []uint64, usPerTick float64) {
+	if int(d.endQ) >= len(ts) || int(d.startQ) >= len(ts) {
+		return
+	}
+	var dt float64
+	if ts[d.endQ] >= ts[d.startQ] {
+		dt = float64(ts[d.endQ]-ts[d.startQ]) * usPerTick
+	}
+	p.totalGPUUS += dt
+	p.totalFLOPs += d.flops
+	p.totalBytes += d.bytes
+	wgs := int64(d.gx) * int64(d.gy) * int64(d.gz)
+
+	ko := p.byKernel[d.name]
+	if ko == nil {
+		ko = &KernelAgg{Name: d.name, MinUS: math.MaxFloat64}
+		p.byKernel[d.name] = ko
+	}
+	ko.Calls++
+	ko.TotalUS += dt
+	ko.MinUS, ko.MaxUS = min(ko.MinUS, dt), max(ko.MaxUS, dt)
+	ko.TotalWGs, ko.TotalFLOPs, ko.TotalBytes = ko.TotalWGs+wgs, ko.TotalFLOPs+d.flops, ko.TotalBytes+d.bytes
+
+	det := d.detail
+	if det == "" {
+		det = "-"
+	}
+	dk := d.scope + "|" + d.name + "|" + det
+	da := p.byDetail[dk]
+	if da == nil {
+		da = &DetailAgg{Scope: d.scope, Kernel: d.name, Detail: det, MinUS: math.MaxFloat64}
+		p.byDetail[dk] = da
+	}
+	da.Calls++
+	da.TotalUS += dt
+	da.MinUS, da.MaxUS = min(da.MinUS, dt), max(da.MaxUS, dt)
+	da.TotalWGs, da.TotalFLOPs, da.TotalBytes = da.TotalWGs+wgs, da.TotalFLOPs+d.flops, da.TotalBytes+d.bytes
+
+	sa := p.byScope[d.scope]
+	if sa == nil {
+		sa = &ScopeAgg{Scope: d.scope}
+		p.byScope[d.scope] = sa
+	}
+	sa.Dispatches++
+	sa.TotalUS += dt
+	sa.TotalFLOPs += d.flops
+	sa.TotalBytes += d.bytes
+
+	if p.traceEnabled && len(p.traceEvents) < 200000 {
+		p.traceEvents = append(p.traceEvents, chromeTraceEvent{
+			Name: d.name, Cat: d.scope, Ph: "X",
+			Ts:  float64(ts[d.startQ]-p.baseGPUTick) * usPerTick,
+			Dur: dt, Pid: 1, Tid: 1,
+			Args: map[string]any{"shape": det, "grid": fmt.Sprintf("%dx%dx%d", d.gx, d.gy, d.gz), "flops": d.flops, "bytes": d.bytes},
+		})
+	}
+}
+
 // Flush reads back completed timestamps and resets the query pool slot cursor.
 // Caller MUST ensure all command buffers recorded since last Flush have finished on GPU.
 func (p *GPUProfiler) Flush() error {
@@ -541,119 +599,30 @@ func (p *GPUProfiler) Flush() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.nextQ == 0 {
-		p.pending = p.pending[:0]
-		p.cbSpans = p.cbSpans[:0]
+		p.pending, p.cbSpans = p.pending[:0], p.cbSpans[:0]
 		return nil
 	}
 	ts, err := p.ctx.GetTimestamps(p.qp, 0, p.nextQ)
 	if err != nil {
-		p.pending = p.pending[:0]
-		p.cbSpans = p.cbSpans[:0]
-		p.nextQ = 0
-		p.needsReset = true
+		p.pending, p.cbSpans, p.nextQ, p.needsReset = p.pending[:0], p.cbSpans[:0], 0, true
 		return err
 	}
 	if !p.hasBaseTick && len(ts) > 0 {
-		p.baseGPUTick = ts[0]
-		p.hasBaseTick = true
+		p.baseGPUTick, p.hasBaseTick = ts[0], true
 	}
 	usPerTick := p.periodNS / 1000.0
 	for _, d := range p.pending {
-		if int(d.endQ) >= len(ts) || int(d.startQ) >= len(ts) {
-			continue
-		}
-		var dt float64
-		if ts[d.endQ] >= ts[d.startQ] {
-			dt = float64(ts[d.endQ]-ts[d.startQ]) * usPerTick
-		}
-		p.totalGPUUS += dt
-		p.totalFLOPs += d.flops
-		p.totalBytes += d.bytes
-
-		wgs := int64(d.gx) * int64(d.gy) * int64(d.gz)
-
-		ko := p.byKernel[d.name]
-		if ko == nil {
-			ko = &KernelAgg{Name: d.name, MinUS: math.MaxFloat64}
-			p.byKernel[d.name] = ko
-		}
-		ko.Calls++
-		ko.TotalUS += dt
-		if dt < ko.MinUS {
-			ko.MinUS = dt
-		}
-		if dt > ko.MaxUS {
-			ko.MaxUS = dt
-		}
-		ko.TotalWGs += wgs
-		ko.TotalFLOPs += d.flops
-		ko.TotalBytes += d.bytes
-
-		det := d.detail
-		if det == "" {
-			det = "-"
-		}
-		dk := d.scope + "|" + d.name + "|" + det
-		da := p.byDetail[dk]
-		if da == nil {
-			da = &DetailAgg{Scope: d.scope, Kernel: d.name, Detail: det, MinUS: math.MaxFloat64}
-			p.byDetail[dk] = da
-		}
-		da.Calls++
-		da.TotalUS += dt
-		if dt < da.MinUS {
-			da.MinUS = dt
-		}
-		if dt > da.MaxUS {
-			da.MaxUS = dt
-		}
-		da.TotalWGs += wgs
-		da.TotalFLOPs += d.flops
-		da.TotalBytes += d.bytes
-
-		sa := p.byScope[d.scope]
-		if sa == nil {
-			sa = &ScopeAgg{Scope: d.scope}
-			p.byScope[d.scope] = sa
-		}
-		sa.Dispatches++
-		sa.TotalUS += dt
-		sa.TotalFLOPs += d.flops
-		sa.TotalBytes += d.bytes
-
-		if p.traceEnabled && len(p.traceEvents) < 200000 {
-			tsRel := float64(ts[d.startQ]-p.baseGPUTick) * usPerTick
-			p.traceEvents = append(p.traceEvents, chromeTraceEvent{
-				Name: d.name,
-				Cat:  d.scope,
-				Ph:   "X",
-				Ts:   tsRel,
-				Dur:  dt,
-				Pid:  1,
-				Tid:  1,
-				Args: map[string]any{
-					"shape": det,
-					"grid":  fmt.Sprintf("%dx%dx%d", d.gx, d.gy, d.gz),
-					"flops": d.flops,
-					"bytes": d.bytes,
-				},
-			})
-		}
+		p.recordPendingDispatch(d, ts, usPerTick)
 	}
 	for _, sp := range p.cbSpans {
 		if int(sp.lastQ) < len(ts) && int(sp.firstQ) < len(ts) && ts[sp.lastQ] >= ts[sp.firstQ] {
 			p.totalCBWallUS += float64(ts[sp.lastQ]-ts[sp.firstQ]) * usPerTick
 			if !p.hasLastTick || ts[sp.lastQ] > p.lastGPUTick {
-				p.lastGPUTick = ts[sp.lastQ]
-				p.hasLastTick = true
+				p.lastGPUTick, p.hasLastTick = ts[sp.lastQ], true
 			}
 		}
 	}
-
-	p.pending = p.pending[:0]
-	p.cbSpans = p.cbSpans[:0]
-	p.nextQ = 0
-	p.needsReset = true
+	p.pending, p.cbSpans, p.nextQ, p.needsReset = p.pending[:0], p.cbSpans[:0], 0, true
 	p.flushCount++
 	return nil
 }
@@ -734,25 +703,57 @@ func (p *GPUProfiler) CPUStats() []CPUAgg {
 	return out
 }
 
+func writeKernelSummary(b *strings.Builder, kernels []KernelAgg, totGPU float64, topN int) {
+	fmt.Fprintf(b, "\n[Top %d Kernels (Aggregated)]\n", topN)
+	fmt.Fprintf(b, "%-16s %6s %9s %6s %8s %8s %8s %7s %8s %8s\n",
+		"Kernel", "Calls", "GPU_ms", "Share", "Avg_us", "Min_us", "Max_us", "AvgWGs", "TFLOPS", "GB/s")
+	for i, k := range kernels {
+		if i >= topN {
+			break
+		}
+		pct, tf, gb := 0.0, 0.0, 0.0
+		if totGPU > 0 {
+			pct = 100.0 * (k.TotalUS / 1000.0) / totGPU
+		}
+		if k.TotalUS > 0 {
+			tf = (float64(k.TotalFLOPs) / 1e12) / (k.TotalUS / 1e6)
+			gb = (float64(k.TotalBytes) / 1e9) / (k.TotalUS / 1e6)
+		}
+		fmt.Fprintf(b, "%-16s %6d %9.2f %5.1f%% %8.1f %8.1f %8.1f %7.0f %8.2f %8.1f\n",
+			k.Name, k.Calls, k.TotalUS/1000.0, pct, k.TotalUS/float64(k.Calls), k.MinUS, k.MaxUS, float64(k.TotalWGs)/float64(k.Calls), tf, gb)
+	}
+}
+
+func writeDetailSummary(b *strings.Builder, details []DetailAgg, totGPU float64) {
+	fmt.Fprintf(b, "\n[Top 25 Hotspots (Scope x Kernel x Shape)]\n")
+	fmt.Fprintf(b, "%-18s %-15s %-30s %5s %8s %6s %7s %8s %7s %7s\n",
+		"Scope", "Kernel", "Shape", "Calls", "GPU_ms", "Share", "Avg_us", "GFLOPs", "TFLOPS", "GB/s")
+	for i, d := range details {
+		if i >= 25 {
+			break
+		}
+		pct, tf, gb := 0.0, 0.0, 0.0
+		if totGPU > 0 {
+			pct = 100.0 * (d.TotalUS / 1000.0) / totGPU
+		}
+		if d.TotalUS > 0 {
+			tf = (float64(d.TotalFLOPs) / 1e12) / (d.TotalUS / 1e6)
+			gb = (float64(d.TotalBytes) / 1e9) / (d.TotalUS / 1e6)
+		}
+		fmt.Fprintf(b, "%-18s %-15s %-30s %5d %8.2f %5.1f%% %7.1f %8.2f %7.2f %7.1f\n",
+			d.Scope, d.Kernel, d.Detail, d.Calls, d.TotalUS/1000.0, pct, d.TotalUS/float64(d.Calls), float64(d.TotalFLOPs)/1e9, tf, gb)
+	}
+}
+
 // FormatSummary renders dispatch timings, per-shape roofline metrics, and CPU/sync breakdowns.
 func (p *GPUProfiler) FormatSummary(title string, topN int) string {
 	if topN <= 0 {
 		topN = 25
 	}
-	scopes := p.ScopeStats()
-	kernels := p.KernelStats()
-	details := p.DetailStats()
-	cpus := p.CPUStats()
-
+	scopes, kernels, details, cpus := p.ScopeStats(), p.KernelStats(), p.DetailStats(), p.CPUStats()
 	p.mu.Lock()
-	totGPU := p.totalGPUUS / 1000.0
-	totCBWall := p.totalCBWallUS / 1000.0
-	wallMS := p.totalWallMS
-	totFLOPs := p.totalFLOPs
-	totBytes := p.totalBytes
-	barriers := p.totalBarriers
-	cbs := p.totalCBs
-	ovf := p.overflowed
+	totGPU, totCBWall, wallMS := p.totalGPUUS/1000.0, p.totalCBWallUS/1000.0, p.totalWallMS
+	totFLOPs, totBytes, barriers, cbs, ovf := p.totalFLOPs, p.totalBytes, p.totalBarriers, p.totalCBs, p.overflowed
 	timelineMS := 0.0
 	if p.hasBaseTick && p.hasLastTick && p.lastGPUTick >= p.baseGPUTick {
 		timelineMS = float64(p.lastGPUTick-p.baseGPUTick) * (p.periodNS / 1e6)
@@ -761,92 +762,37 @@ func (p *GPUProfiler) FormatSummary(title string, topN int) string {
 
 	var b strings.Builder
 	fmt.Fprintf(&b, "=== GPU Profile: %s ===\n", title)
-	gpuUtil := 0.0
+	gpuUtil, effTFLOPS := 0.0, 0.0
 	if wallMS > 0 {
 		gpuUtil = 100.0 * totGPU / wallMS
 	}
-	effTFLOPS := 0.0
 	if totGPU > 0 {
 		effTFLOPS = (float64(totFLOPs) / 1e12) / (totGPU / 1000.0)
 	}
 	fmt.Fprintf(&b, "Wall=%.2f ms | GPU_DispatchSum=%.2f ms | GPU_CBWall=%.2f ms | GPU/Wall=%.1f%% | CBs=%d | Barriers=%d | GFLOPs=%.2f | Eff_TFLOPS=%.2f | Bytes=%.1f MB | Overflow=%v\n",
 		wallMS, totGPU, totCBWall, gpuUtil, cbs, barriers, float64(totFLOPs)/1e9, effTFLOPS, float64(totBytes)/1e6, ovf)
 	if timelineMS > 0 && cbs > 1 {
-		gapMS := timelineMS - totCBWall
-		if gapMS < 0 {
-			gapMS = 0
-		}
-		activePct := 100.0 * totCBWall / timelineMS
+		gapMS := max(0, timelineMS-totCBWall)
 		fmt.Fprintf(&b, "GPU_Timeline=%.2f ms | InterCB_Gap=%.2f ms (%.1f%% active) | AvgGap=%.2f ms/CB\n",
-			timelineMS, gapMS, activePct, gapMS/float64(cbs-1))
+			timelineMS, gapMS, 100.0*totCBWall/timelineMS, gapMS/float64(cbs-1))
 	}
-
-	fmt.Fprintf(&b, "\n[By Scope]\n")
-	fmt.Fprintf(&b, "%-20s %7s %9s %6s %9s %8s\n", "Scope", "Disps", "GPU_ms", "Share", "GFLOPs", "TFLOPS")
+	fmt.Fprintf(&b, "\n[By Scope]\n%-20s %7s %9s %6s %9s %8s\n", "Scope", "Disps", "GPU_ms", "Share", "GFLOPs", "TFLOPS")
 	for _, s := range scopes {
-		pct := 0.0
+		pct, tf := 0.0, 0.0
 		if totGPU > 0 {
 			pct = 100.0 * (s.TotalUS / 1000.0) / totGPU
 		}
-		tf := 0.0
 		if s.TotalUS > 0 {
 			tf = (float64(s.TotalFLOPs) / 1e12) / (s.TotalUS / 1e6)
 		}
-		fmt.Fprintf(&b, "%-20s %7d %9.2f %5.1f%% %9.2f %8.2f\n",
-			s.Scope, s.Dispatches, s.TotalUS/1000.0, pct, float64(s.TotalFLOPs)/1e9, tf)
+		fmt.Fprintf(&b, "%-20s %7d %9.2f %5.1f%% %9.2f %8.2f\n", s.Scope, s.Dispatches, s.TotalUS/1000.0, pct, float64(s.TotalFLOPs)/1e9, tf)
 	}
-
-	fmt.Fprintf(&b, "\n[Top %d Kernels (Aggregated)]\n", topN)
-	fmt.Fprintf(&b, "%-16s %6s %9s %6s %8s %8s %8s %7s %8s %8s\n",
-		"Kernel", "Calls", "GPU_ms", "Share", "Avg_us", "Min_us", "Max_us", "AvgWGs", "TFLOPS", "GB/s")
-	for i, k := range kernels {
-		if i >= topN {
-			break
-		}
-		pct := 0.0
-		if totGPU > 0 {
-			pct = 100.0 * (k.TotalUS / 1000.0) / totGPU
-		}
-		avg := k.TotalUS / float64(k.Calls)
-		avgWG := float64(k.TotalWGs) / float64(k.Calls)
-		tf := 0.0
-		gb := 0.0
-		if k.TotalUS > 0 {
-			tf = (float64(k.TotalFLOPs) / 1e12) / (k.TotalUS / 1e6)
-			gb = (float64(k.TotalBytes) / 1e9) / (k.TotalUS / 1e6)
-		}
-		fmt.Fprintf(&b, "%-16s %6d %9.2f %5.1f%% %8.1f %8.1f %8.1f %7.0f %8.2f %8.1f\n",
-			k.Name, k.Calls, k.TotalUS/1000.0, pct, avg, k.MinUS, k.MaxUS, avgWG, tf, gb)
-	}
-
-	fmt.Fprintf(&b, "\n[Top 25 Hotspots (Scope x Kernel x Shape)]\n")
-	fmt.Fprintf(&b, "%-18s %-15s %-30s %5s %8s %6s %7s %8s %7s %7s\n",
-		"Scope", "Kernel", "Shape", "Calls", "GPU_ms", "Share", "Avg_us", "GFLOPs", "TFLOPS", "GB/s")
-	for i, d := range details {
-		if i >= 25 {
-			break
-		}
-		pct := 0.0
-		if totGPU > 0 {
-			pct = 100.0 * (d.TotalUS / 1000.0) / totGPU
-		}
-		avg := d.TotalUS / float64(d.Calls)
-		tf := 0.0
-		gb := 0.0
-		if d.TotalUS > 0 {
-			tf = (float64(d.TotalFLOPs) / 1e12) / (d.TotalUS / 1e6)
-			gb = (float64(d.TotalBytes) / 1e9) / (d.TotalUS / 1e6)
-		}
-		fmt.Fprintf(&b, "%-18s %-15s %-30s %5d %8.2f %5.1f%% %7.1f %8.2f %7.2f %7.1f\n",
-			d.Scope, d.Kernel, d.Detail, d.Calls, d.TotalUS/1000.0, pct, avg, float64(d.TotalFLOPs)/1e9, tf, gb)
-	}
-
+	writeKernelSummary(&b, kernels, totGPU, topN)
+	writeDetailSummary(&b, details, totGPU)
 	if len(cpus) > 0 {
-		fmt.Fprintf(&b, "\n[CPU / Sync Events]\n")
-		fmt.Fprintf(&b, "%-20s %-24s %6s %9s %8s %8s\n", "Scope", "Event", "Calls", "Total_ms", "Avg_us", "Max_us")
+		fmt.Fprintf(&b, "\n[CPU / Sync Events]\n%-20s %-24s %6s %9s %8s %8s\n", "Scope", "Event", "Calls", "Total_ms", "Avg_us", "Max_us")
 		for _, c := range cpus {
-			fmt.Fprintf(&b, "%-20s %-24s %6d %9.2f %8.1f %8.1f\n",
-				c.Scope, c.Name, c.Calls, c.TotalUS/1000.0, c.TotalUS/float64(c.Calls), c.MaxUS)
+			fmt.Fprintf(&b, "%-20s %-24s %6d %9.2f %8.1f %8.1f\n", c.Scope, c.Name, c.Calls, c.TotalUS/1000.0, c.TotalUS/float64(c.Calls), c.MaxUS)
 		}
 	}
 	return b.String()
