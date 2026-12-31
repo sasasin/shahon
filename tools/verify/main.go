@@ -93,47 +93,55 @@ type benchOptions struct {
 func parseBenchOptions(args []string) benchOptions {
 	var o benchOptions
 	for i := 0; i < len(args); i++ {
-		switch args[i] {
-		case "--prof":
-			o.prof = true
-		case "--no-golden":
-			o.noGolden = true
-		case "--deskew":
-			o.deskew = true
-		case "--strip-folio":
-			o.stripFolio = true
-		case "--pages":
-			if i+1 < len(args) {
-				o.pages, _ = strconv.Atoi(args[i+1])
-				i++
-			}
-		case "--workers", "-j":
-			if i+1 < len(args) {
-				o.workers, _ = strconv.Atoi(args[i+1])
-				i++
-			}
-		case "--golden":
-			if i+1 < len(args) {
-				o.golden = args[i+1]
-				i++
-			}
-		case "--trace":
-			if i+1 < len(args) {
-				o.traceOut = args[i+1]
-				i++
-			}
-		case "--max-cer":
-			if i+1 < len(args) {
-				o.maxCER = args[i+1]
-				i++
-			}
-		case "--precision":
-			if i+1 < len(args) {
-				o.precision = args[i+1]
-				i++
-			}
+		arg := args[i]
+		if applyBenchBoolFlag(&o, arg) {
+			continue
+		}
+		if i+1 < len(args) && applyBenchValueFlag(&o, arg, args[i+1]) {
+			i++
 		}
 	}
+	finalizeBenchOptions(&o)
+	return o
+}
+
+func applyBenchBoolFlag(o *benchOptions, arg string) bool {
+	switch arg {
+	case "--prof":
+		o.prof = true
+	case "--no-golden":
+		o.noGolden = true
+	case "--deskew":
+		o.deskew = true
+	case "--strip-folio":
+		o.stripFolio = true
+	default:
+		return false
+	}
+	return true
+}
+
+func applyBenchValueFlag(o *benchOptions, arg, val string) bool {
+	switch arg {
+	case "--pages":
+		o.pages, _ = strconv.Atoi(val)
+	case "--workers", "-j":
+		o.workers, _ = strconv.Atoi(val)
+	case "--golden":
+		o.golden = val
+	case "--trace":
+		o.traceOut = val
+	case "--max-cer":
+		o.maxCER = val
+	case "--precision":
+		o.precision = val
+	default:
+		return false
+	}
+	return true
+}
+
+func finalizeBenchOptions(o *benchOptions) {
 	if o.pages <= 0 {
 		if o.prof {
 			o.pages = 3
@@ -141,16 +149,18 @@ func parseBenchOptions(args []string) benchOptions {
 			o.pages = 20
 		}
 	}
-	if o.golden == "" && !o.noGolden && !o.deskew {
-		if envG := strings.TrimSpace(os.Getenv("SHAHON_GOLDEN_DIR")); envG != "" {
-			if info, err := os.Stat(envG); err == nil && info.IsDir() {
-				o.golden = envG
-			}
-		} else if info, err := os.Stat(defaultBookGoldenDir); err == nil && info.IsDir() {
-			o.golden = defaultBookGoldenDir
-		}
+	if o.golden != "" || o.noGolden || o.deskew {
+		return
 	}
-	return o
+	if envG := strings.TrimSpace(os.Getenv("SHAHON_GOLDEN_DIR")); envG != "" {
+		if info, err := os.Stat(envG); err == nil && info.IsDir() {
+			o.golden = envG
+		}
+		return
+	}
+	if info, err := os.Stat(defaultBookGoldenDir); err == nil && info.IsDir() {
+		o.golden = defaultBookGoldenDir
+	}
 }
 
 func buildBenchEnv(o *benchOptions) []string {

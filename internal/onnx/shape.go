@@ -82,25 +82,43 @@ func InferShapes(g *Graph) (*ShapeInfo, error) {
 	return si, nil
 }
 
-func inferNode(n *Node, si *ShapeInfo) error {
-	get := func(idx int) (ValueInfo, error) {
-		if idx >= len(n.Inputs) || n.Inputs[idx] == "" {
-			return ValueInfo{}, fmt.Errorf("missing input %d", idx)
-		}
-		v, ok := si.Values[n.Inputs[idx]]
-		if !ok {
-			return ValueInfo{}, fmt.Errorf("unknown input %q", n.Inputs[idx])
-		}
-		return v, nil
-	}
-	set := func(idx int, dt DataType, shape []int64) {
-		if idx >= len(n.Outputs) || n.Outputs[idx] == "" {
-			return
-		}
-		name := n.Outputs[idx]
-		si.Values[name] = ValueInfo{Name: name, DataType: dt, Shape: slices.Clone(shape)}
-	}
+type inferCtx struct {
+	n  *Node
+	si *ShapeInfo
+}
 
+func (c inferCtx) get(idx int) (ValueInfo, error) {
+	if idx >= len(c.n.Inputs) || c.n.Inputs[idx] == "" {
+		return ValueInfo{}, fmt.Errorf("missing input %d", idx)
+	}
+	v, ok := c.si.Values[c.n.Inputs[idx]]
+	if !ok {
+		return ValueInfo{}, fmt.Errorf("unknown input %q", c.n.Inputs[idx])
+	}
+	return v, nil
+}
+
+func (c inferCtx) set(idx int, dt DataType, shape []int64) {
+	if idx >= len(c.n.Outputs) || c.n.Outputs[idx] == "" {
+		return
+	}
+	name := c.n.Outputs[idx]
+	c.si.Values[name] = ValueInfo{Name: name, DataType: dt, Shape: slices.Clone(shape)}
+}
+
+func (c inferCtx) getConstInts(idx int, label string) ([]int64, error) {
+	if idx >= len(c.n.Inputs) || c.n.Inputs[idx] == "" {
+		return nil, fmt.Errorf("%s missing input %d", label, idx)
+	}
+	t, ok := c.si.Constants[c.n.Inputs[idx]]
+	if !ok {
+		return nil, fmt.Errorf("%s %q is not constant", label, c.n.Inputs[idx])
+	}
+	return t.AsInt64()
+}
+
+func inferNode(n *Node, si *ShapeInfo) error {
+	c := inferCtx{n: n, si: si}
 	switch n.OpType {
 	case "Constant":
 		t, err := constantFromNode(n)
@@ -108,412 +126,410 @@ func inferNode(n *Node, si *ShapeInfo) error {
 			return err
 		}
 		si.Constants[n.Outputs[0]] = t
-		set(0, t.DataType, t.Dims)
-
+		c.set(0, t.DataType, t.Dims)
+		return nil
 	case "Identity":
-		a, err := get(0)
-		if err != nil {
-			return err
-		}
-		if c, ok := si.Constants[a.Name]; ok {
-			cp := *c
-			cp.Name = n.Outputs[0]
-			si.Constants[n.Outputs[0]] = &cp
-		}
-		set(0, a.DataType, a.Shape)
-
+		return c.inferIdentity()
 	case "Cast":
-		a, err := get(0)
-		if err != nil {
-			return err
-		}
-		to := DataType(n.AttrInt("to", int64(DTypeUndefined)))
-		if to == DTypeUndefined {
-			return fmt.Errorf("Cast missing valid 'to' attribute")
-		}
-		set(0, to, a.Shape)
-
-	case "Sigmoid", "Erf", "Exp", "Softmax":
-		a, err := get(0)
-		if err != nil {
-			return err
-		}
-		set(0, a.DataType, a.Shape)
-
+		return c.inferCast()
+	case "Sigmoid", "Erf", "Exp", "Softmax", "BatchNormalization":
+		return c.inferUnaryPreserve()
 	case "LayerNormalization":
-		a, err := get(0)
-		if err != nil {
-			return err
-		}
-		set(0, a.DataType, a.Shape)
-		if len(n.Outputs) > 1 && n.Outputs[1] != "" {
-			axis := normAxis(int(n.AttrInt("axis", -1)), len(a.Shape))
-			rs := slices.Clone(a.Shape)
-			for i := axis; i < len(rs); i++ {
-				rs[i] = 1
-			}
-			set(1, DTypeFloat, rs)
-			set(2, DTypeFloat, rs)
-		}
-
-	case "BatchNormalization":
-		a, err := get(0)
-		if err != nil {
-			return err
-		}
-		set(0, a.DataType, a.Shape)
-
-	case "Add", "Sub", "Mul", "Div", "Mod":
-		a, err := get(0)
-		if err != nil {
-			return err
-		}
-		b, err := get(1)
-		if err != nil {
-			return err
-		}
-		out, err := broadcastShape(a.Shape, b.Shape)
-		if err != nil {
-			return err
-		}
-		set(0, a.DataType, out)
-
-	case "Less":
-		a, err := get(0)
-		if err != nil {
-			return err
-		}
-		b, err := get(1)
-		if err != nil {
-			return err
-		}
-		out, err := broadcastShape(a.Shape, b.Shape)
-		if err != nil {
-			return err
-		}
-		set(0, DTypeBool, out)
-
+		return c.inferLayerNorm()
+	case "Add", "Sub", "Mul", "Div", "Mod", "Less":
+		return c.inferBinaryBroadcast()
 	case "Where":
-		c, err := get(0)
-		if err != nil {
-			return err
-		}
-		x, err := get(1)
-		if err != nil {
-			return err
-		}
-		y, err := get(2)
-		if err != nil {
-			return err
-		}
-		xy, err := broadcastShape(x.Shape, y.Shape)
-		if err != nil {
-			return err
-		}
-		out, err := broadcastShape(c.Shape, xy)
-		if err != nil {
-			return err
-		}
-		set(0, x.DataType, out)
-
+		return c.inferWhere()
 	case "Reshape":
-		a, err := get(0)
-		if err != nil {
-			return err
-		}
-		shapeConst, ok := si.Constants[n.Inputs[1]]
-		if !ok {
-			return fmt.Errorf("Reshape target shape %q is not a constant", n.Inputs[1])
-		}
-		target, err := shapeConst.AsInt64()
-		if err != nil {
-			return err
-		}
-		out, err := resolveReshape(a.Shape, target, n.AttrInt("allowzero", 0) != 0)
-		if err != nil {
-			return err
-		}
-		set(0, a.DataType, out)
-
+		return c.inferReshape()
 	case "Transpose":
-		a, err := get(0)
-		if err != nil {
-			return err
-		}
-		perm := n.AttrInts("perm")
-		if len(perm) == 0 {
-			perm = make([]int64, len(a.Shape))
-			for i := range perm {
-				perm[i] = int64(len(a.Shape) - 1 - i)
-			}
-		}
-		if len(perm) != len(a.Shape) {
-			return fmt.Errorf("Transpose perm len %d != rank %d", len(perm), len(a.Shape))
-		}
-		out := make([]int64, len(perm))
-		for i, p := range perm {
-			out[i] = a.Shape[p]
-		}
-		set(0, a.DataType, out)
-
+		return c.inferTranspose()
 	case "Concat":
-		if len(n.Inputs) == 0 {
-			return fmt.Errorf("Concat has no inputs")
-		}
-		first, err := get(0)
-		if err != nil {
-			return err
-		}
-		axis := normAxis(int(n.AttrInt("axis", 0)), len(first.Shape))
-		out := slices.Clone(first.Shape)
-		for i := 1; i < len(n.Inputs); i++ {
-			v, err := get(i)
-			if err != nil {
-				return err
-			}
-			if len(v.Shape) != len(out) {
-				return fmt.Errorf("Concat rank mismatch: %v vs %v", v.Shape, out)
-			}
-			out[axis] += v.Shape[axis]
-		}
-		set(0, first.DataType, out)
-
+		return c.inferConcat()
 	case "Slice":
-		a, err := get(0)
-		if err != nil {
-			return err
-		}
-		startsT, ok := si.Constants[n.Inputs[1]]
-		if !ok {
-			return fmt.Errorf("Slice starts %q is not constant", n.Inputs[1])
-		}
-		endsT, ok := si.Constants[n.Inputs[2]]
-		if !ok {
-			return fmt.Errorf("Slice ends %q is not constant", n.Inputs[2])
-		}
-		starts, err := startsT.AsInt64()
-		if err != nil {
-			return err
-		}
-		ends, err := endsT.AsInt64()
-		if err != nil {
-			return err
-		}
-		var axes []int64
-		if len(n.Inputs) > 3 && n.Inputs[3] != "" {
-			axT, ok := si.Constants[n.Inputs[3]]
-			if !ok {
-				return fmt.Errorf("Slice axes %q is not constant", n.Inputs[3])
-			}
-			axes, err = axT.AsInt64()
-			if err != nil {
-				return err
-			}
-		} else {
-			axes = make([]int64, len(starts))
-			for i := range axes {
-				axes[i] = int64(i)
-			}
-		}
-		steps := make([]int64, len(starts))
-		for i := range steps {
-			steps[i] = 1
-		}
-		if len(n.Inputs) > 4 && n.Inputs[4] != "" {
-			stT, ok := si.Constants[n.Inputs[4]]
-			if !ok {
-				return fmt.Errorf("Slice steps %q is not constant", n.Inputs[4])
-			}
-			steps, err = stT.AsInt64()
-			if err != nil {
-				return err
-			}
-		}
-		out := slices.Clone(a.Shape)
-		for i := range axes {
-			ax := normAxis(int(axes[i]), len(out))
-			out[ax] = sliceLen(out[ax], starts[i], ends[i], steps[i])
-		}
-		set(0, a.DataType, out)
-
+		return c.inferSlice()
 	case "Pad":
-		a, err := get(0)
-		if err != nil {
-			return err
-		}
-		padsT, ok := si.Constants[n.Inputs[1]]
-		if !ok {
-			return fmt.Errorf("Pad pads %q is not constant", n.Inputs[1])
-		}
-		pads, err := padsT.AsInt64()
-		if err != nil {
-			return err
-		}
-		rank := len(a.Shape)
-		if len(pads) != rank*2 {
-			return fmt.Errorf("Pad len(pads)=%d != 2*rank(%d)", len(pads), rank)
-		}
-		out := slices.Clone(a.Shape)
-		for i := range rank {
-			out[i] += pads[i] + pads[i+rank]
-		}
-		set(0, a.DataType, out)
-
+		return c.inferPad()
 	case "Gather":
-		data, err := get(0)
-		if err != nil {
-			return err
-		}
-		idx, err := get(1)
-		if err != nil {
-			return err
-		}
-		axis := normAxis(int(n.AttrInt("axis", 0)), len(data.Shape))
-		out := make([]int64, 0, len(data.Shape)-1+len(idx.Shape))
-		out = append(out, data.Shape[:axis]...)
-		out = append(out, idx.Shape...)
-		out = append(out, data.Shape[axis+1:]...)
-		set(0, data.DataType, out)
-
+		return c.inferGather()
 	case "ReduceMean", "ReduceSum":
-		a, err := get(0)
-		if err != nil {
-			return err
-		}
-		keepDims := n.AttrInt("keepdims", 1) != 0
-		axes := n.AttrInts("axes")
-		if len(n.Inputs) > 1 && n.Inputs[1] != "" {
-			axT, ok := si.Constants[n.Inputs[1]]
-			if !ok {
-				return fmt.Errorf("%s axes %q is not constant", n.OpType, n.Inputs[1])
-			}
-			var err error
-			axes, err = axT.AsInt64()
-			if err != nil {
-				return err
-			}
-		}
-		out := reduceShape(a.Shape, axes, keepDims)
-		set(0, a.DataType, out)
-
+		return c.inferReduce()
 	case "Conv":
-		x, err := get(0)
-		if err != nil {
-			return err
-		}
-		w, err := get(1)
-		if err != nil {
-			return err
-		}
-		if len(x.Shape) != 4 || len(w.Shape) != 4 {
-			return fmt.Errorf("Conv expects 4D NCHW tensors, got x=%v w=%v", x.Shape, w.Shape)
-		}
-		kH, kW := w.Shape[2], w.Shape[3]
-		strides := n.AttrInts("strides")
-		sH, sW := int64(1), int64(1)
-		if len(strides) == 2 {
-			sH, sW = strides[0], strides[1]
-		}
-		pads := n.AttrInts("pads")
-		var pT, pL, pB, pR int64
-		if len(pads) == 4 {
-			pT, pL, pB, pR = pads[0], pads[1], pads[2], pads[3]
-		}
-		dils := n.AttrInts("dilations")
-		dH, dW := int64(1), int64(1)
-		if len(dils) == 2 {
-			dH, dW = dils[0], dils[1]
-		}
-		outH := (x.Shape[2]+pT+pB-dH*(kH-1)-1)/sH + 1
-		outW := (x.Shape[3]+pL+pR-dW*(kW-1)-1)/sW + 1
-		set(0, x.DataType, []int64{x.Shape[0], w.Shape[0], outH, outW})
-
+		return c.inferConv()
 	case "MaxPool":
-		x, err := get(0)
-		if err != nil {
-			return err
-		}
-		if len(x.Shape) != 4 {
-			return fmt.Errorf("MaxPool expects 4D NCHW tensor, got %v", x.Shape)
-		}
-		ks := n.AttrInts("kernel_shape")
-		if len(ks) != 2 {
-			return fmt.Errorf("MaxPool invalid kernel_shape %v", ks)
-		}
-		strides := n.AttrInts("strides")
-		sH, sW := int64(1), int64(1)
-		if len(strides) == 2 {
-			sH, sW = strides[0], strides[1]
-		}
-		pads := n.AttrInts("pads")
-		var pT, pL, pB, pR int64
-		if len(pads) == 4 {
-			pT, pL, pB, pR = pads[0], pads[1], pads[2], pads[3]
-		}
-		dils := n.AttrInts("dilations")
-		dH, dW := int64(1), int64(1)
-		if len(dils) == 2 {
-			dH, dW = dils[0], dils[1]
-		}
-		outH := (x.Shape[2]+pT+pB-dH*(ks[0]-1)-1)/sH + 1
-		outW := (x.Shape[3]+pL+pR-dW*(ks[1]-1)-1)/sW + 1
-		set(0, x.DataType, []int64{x.Shape[0], x.Shape[1], outH, outW})
-
+		return c.inferMaxPool()
 	case "Resize":
-		x, err := get(0)
-		if err != nil {
-			return err
-		}
-		switch {
-		case len(n.Inputs) >= 4 && n.Inputs[3] != "":
-			szT, ok := si.Constants[n.Inputs[3]]
-			if !ok {
-				return fmt.Errorf("Resize sizes %q is not constant", n.Inputs[3])
-			}
-			sz, err := szT.AsInt64()
-			if err != nil {
-				return err
-			}
-			set(0, x.DataType, sz)
-		case len(n.Inputs) >= 3 && n.Inputs[2] != "":
-			scT, ok := si.Constants[n.Inputs[2]]
-			if !ok {
-				return fmt.Errorf("Resize scales %q is not constant", n.Inputs[2])
-			}
-			sc, err := scT.AsFloat32()
-			if err != nil {
-				return err
-			}
-			if len(sc) != len(x.Shape) {
-				return fmt.Errorf("Resize scales len %d != rank %d", len(sc), len(x.Shape))
-			}
-			out := make([]int64, len(x.Shape))
-			for i, d := range x.Shape {
-				out[i] = int64(math.Floor(float64(d) * float64(sc[i])))
-			}
-			set(0, x.DataType, out)
-		default:
-			return fmt.Errorf("Resize has neither scales nor sizes")
-		}
-
+		return c.inferResize()
 	case "MatMul":
-		a, err := get(0)
-		if err != nil {
-			return err
-		}
-		b, err := get(1)
-		if err != nil {
-			return err
-		}
-		out, err := matmulShape(a.Shape, b.Shape)
-		if err != nil {
-			return err
-		}
-		set(0, a.DataType, out)
-
+		return c.inferMatMul()
 	default:
 		return fmt.Errorf("shape inference not implemented for %q", n.OpType)
 	}
+}
+
+func (c inferCtx) inferIdentity() error {
+	a, err := c.get(0)
+	if err != nil {
+		return err
+	}
+	if ct, ok := c.si.Constants[a.Name]; ok {
+		cp := *ct
+		cp.Name = c.n.Outputs[0]
+		c.si.Constants[c.n.Outputs[0]] = &cp
+	}
+	c.set(0, a.DataType, a.Shape)
+	return nil
+}
+
+func (c inferCtx) inferCast() error {
+	a, err := c.get(0)
+	if err != nil {
+		return err
+	}
+	to := DataType(c.n.AttrInt("to", int64(DTypeUndefined)))
+	if to == DTypeUndefined {
+		return fmt.Errorf("Cast missing valid 'to' attribute")
+	}
+	c.set(0, to, a.Shape)
+	return nil
+}
+
+func (c inferCtx) inferUnaryPreserve() error {
+	a, err := c.get(0)
+	if err != nil {
+		return err
+	}
+	c.set(0, a.DataType, a.Shape)
+	return nil
+}
+
+func (c inferCtx) inferLayerNorm() error {
+	a, err := c.get(0)
+	if err != nil {
+		return err
+	}
+	c.set(0, a.DataType, a.Shape)
+	if len(c.n.Outputs) > 1 && c.n.Outputs[1] != "" {
+		axis := normAxis(int(c.n.AttrInt("axis", -1)), len(a.Shape))
+		rs := slices.Clone(a.Shape)
+		for i := axis; i < len(rs); i++ {
+			rs[i] = 1
+		}
+		c.set(1, DTypeFloat, rs)
+		c.set(2, DTypeFloat, rs)
+	}
+	return nil
+}
+
+func (c inferCtx) inferBinaryBroadcast() error {
+	a, err := c.get(0)
+	if err != nil {
+		return err
+	}
+	b, err := c.get(1)
+	if err != nil {
+		return err
+	}
+	out, err := broadcastShape(a.Shape, b.Shape)
+	if err != nil {
+		return err
+	}
+	dt := a.DataType
+	if c.n.OpType == "Less" {
+		dt = DTypeBool
+	}
+	c.set(0, dt, out)
+	return nil
+}
+
+func (c inferCtx) inferWhere() error {
+	cond, err := c.get(0)
+	if err != nil {
+		return err
+	}
+	x, err := c.get(1)
+	if err != nil {
+		return err
+	}
+	y, err := c.get(2)
+	if err != nil {
+		return err
+	}
+	xy, err := broadcastShape(x.Shape, y.Shape)
+	if err != nil {
+		return err
+	}
+	out, err := broadcastShape(cond.Shape, xy)
+	if err != nil {
+		return err
+	}
+	c.set(0, x.DataType, out)
+	return nil
+}
+
+func (c inferCtx) inferReshape() error {
+	a, err := c.get(0)
+	if err != nil {
+		return err
+	}
+	target, err := c.getConstInts(1, "Reshape target shape")
+	if err != nil {
+		return err
+	}
+	out, err := resolveReshape(a.Shape, target, c.n.AttrInt("allowzero", 0) != 0)
+	if err != nil {
+		return err
+	}
+	c.set(0, a.DataType, out)
+	return nil
+}
+
+func (c inferCtx) inferTranspose() error {
+	a, err := c.get(0)
+	if err != nil {
+		return err
+	}
+	perm := c.n.AttrInts("perm")
+	if len(perm) == 0 {
+		perm = make([]int64, len(a.Shape))
+		for i := range perm {
+			perm[i] = int64(len(a.Shape) - 1 - i)
+		}
+	}
+	if len(perm) != len(a.Shape) {
+		return fmt.Errorf("Transpose perm len %d != rank %d", len(perm), len(a.Shape))
+	}
+	out := make([]int64, len(perm))
+	for i, p := range perm {
+		out[i] = a.Shape[p]
+	}
+	c.set(0, a.DataType, out)
+	return nil
+}
+
+func (c inferCtx) inferConcat() error {
+	if len(c.n.Inputs) == 0 {
+		return fmt.Errorf("Concat has no inputs")
+	}
+	first, err := c.get(0)
+	if err != nil {
+		return err
+	}
+	axis := normAxis(int(c.n.AttrInt("axis", 0)), len(first.Shape))
+	out := slices.Clone(first.Shape)
+	for i := 1; i < len(c.n.Inputs); i++ {
+		v, err := c.get(i)
+		if err != nil {
+			return err
+		}
+		if len(v.Shape) != len(out) {
+			return fmt.Errorf("Concat rank mismatch: %v vs %v", v.Shape, out)
+		}
+		out[axis] += v.Shape[axis]
+	}
+	c.set(0, first.DataType, out)
+	return nil
+}
+
+func (c inferCtx) inferSlice() error {
+	a, err := c.get(0)
+	if err != nil {
+		return err
+	}
+	starts, err := c.getConstInts(1, "Slice starts")
+	if err != nil {
+		return err
+	}
+	ends, err := c.getConstInts(2, "Slice ends")
+	if err != nil {
+		return err
+	}
+	axes := make([]int64, len(starts))
+	for i := range axes {
+		axes[i] = int64(i)
+	}
+	if len(c.n.Inputs) > 3 && c.n.Inputs[3] != "" {
+		if axes, err = c.getConstInts(3, "Slice axes"); err != nil {
+			return err
+		}
+	}
+	steps := make([]int64, len(starts))
+	for i := range steps {
+		steps[i] = 1
+	}
+	if len(c.n.Inputs) > 4 && c.n.Inputs[4] != "" {
+		if steps, err = c.getConstInts(4, "Slice steps"); err != nil {
+			return err
+		}
+	}
+	out := slices.Clone(a.Shape)
+	for i := range axes {
+		ax := normAxis(int(axes[i]), len(out))
+		out[ax] = sliceLen(out[ax], starts[i], ends[i], steps[i])
+	}
+	c.set(0, a.DataType, out)
+	return nil
+}
+
+func (c inferCtx) inferPad() error {
+	a, err := c.get(0)
+	if err != nil {
+		return err
+	}
+	pads, err := c.getConstInts(1, "Pad pads")
+	if err != nil {
+		return err
+	}
+	rank := len(a.Shape)
+	if len(pads) != rank*2 {
+		return fmt.Errorf("Pad len(pads)=%d != 2*rank(%d)", len(pads), rank)
+	}
+	out := slices.Clone(a.Shape)
+	for i := range rank {
+		out[i] += pads[i] + pads[i+rank]
+	}
+	c.set(0, a.DataType, out)
+	return nil
+}
+
+func (c inferCtx) inferGather() error {
+	data, err := c.get(0)
+	if err != nil {
+		return err
+	}
+	idx, err := c.get(1)
+	if err != nil {
+		return err
+	}
+	axis := normAxis(int(c.n.AttrInt("axis", 0)), len(data.Shape))
+	out := make([]int64, 0, len(data.Shape)-1+len(idx.Shape))
+	out = append(out, data.Shape[:axis]...)
+	out = append(out, idx.Shape...)
+	out = append(out, data.Shape[axis+1:]...)
+	c.set(0, data.DataType, out)
+	return nil
+}
+
+func (c inferCtx) inferReduce() error {
+	a, err := c.get(0)
+	if err != nil {
+		return err
+	}
+	keepDims := c.n.AttrInt("keepdims", 1) != 0
+	axes := c.n.AttrInts("axes")
+	if len(c.n.Inputs) > 1 && c.n.Inputs[1] != "" {
+		if axes, err = c.getConstInts(1, c.n.OpType+" axes"); err != nil {
+			return err
+		}
+	}
+	c.set(0, a.DataType, reduceShape(a.Shape, axes, keepDims))
+	return nil
+}
+
+func poolOutHW(n *Node, inH, inW, kH, kW int64) (int64, int64) {
+	strides := n.AttrInts("strides")
+	sH, sW := int64(1), int64(1)
+	if len(strides) == 2 {
+		sH, sW = strides[0], strides[1]
+	}
+	pads := n.AttrInts("pads")
+	var pT, pL, pB, pR int64
+	if len(pads) == 4 {
+		pT, pL, pB, pR = pads[0], pads[1], pads[2], pads[3]
+	}
+	dils := n.AttrInts("dilations")
+	dH, dW := int64(1), int64(1)
+	if len(dils) == 2 {
+		dH, dW = dils[0], dils[1]
+	}
+	outH := (inH+pT+pB-dH*(kH-1)-1)/sH + 1
+	outW := (inW+pL+pR-dW*(kW-1)-1)/sW + 1
+	return outH, outW
+}
+
+func (c inferCtx) inferConv() error {
+	x, err := c.get(0)
+	if err != nil {
+		return err
+	}
+	w, err := c.get(1)
+	if err != nil {
+		return err
+	}
+	if len(x.Shape) != 4 || len(w.Shape) != 4 {
+		return fmt.Errorf("Conv expects 4D NCHW tensors, got x=%v w=%v", x.Shape, w.Shape)
+	}
+	outH, outW := poolOutHW(c.n, x.Shape[2], x.Shape[3], w.Shape[2], w.Shape[3])
+	c.set(0, x.DataType, []int64{x.Shape[0], w.Shape[0], outH, outW})
+	return nil
+}
+
+func (c inferCtx) inferMaxPool() error {
+	x, err := c.get(0)
+	if err != nil {
+		return err
+	}
+	if len(x.Shape) != 4 {
+		return fmt.Errorf("MaxPool expects 4D NCHW tensor, got %v", x.Shape)
+	}
+	ks := c.n.AttrInts("kernel_shape")
+	if len(ks) != 2 {
+		return fmt.Errorf("MaxPool invalid kernel_shape %v", ks)
+	}
+	outH, outW := poolOutHW(c.n, x.Shape[2], x.Shape[3], ks[0], ks[1])
+	c.set(0, x.DataType, []int64{x.Shape[0], x.Shape[1], outH, outW})
+	return nil
+}
+
+func (c inferCtx) inferResize() error {
+	x, err := c.get(0)
+	if err != nil {
+		return err
+	}
+	if len(c.n.Inputs) >= 4 && c.n.Inputs[3] != "" {
+		sz, err := c.getConstInts(3, "Resize sizes")
+		if err != nil {
+			return err
+		}
+		c.set(0, x.DataType, sz)
+		return nil
+	}
+	if len(c.n.Inputs) >= 3 && c.n.Inputs[2] != "" {
+		scT, ok := c.si.Constants[c.n.Inputs[2]]
+		if !ok {
+			return fmt.Errorf("Resize scales %q is not constant", c.n.Inputs[2])
+		}
+		sc, err := scT.AsFloat32()
+		if err != nil {
+			return err
+		}
+		if len(sc) != len(x.Shape) {
+			return fmt.Errorf("Resize scales len %d != rank %d", len(sc), len(x.Shape))
+		}
+		out := make([]int64, len(x.Shape))
+		for i, d := range x.Shape {
+			out[i] = int64(math.Floor(float64(d) * float64(sc[i])))
+		}
+		c.set(0, x.DataType, out)
+		return nil
+	}
+	return fmt.Errorf("Resize has neither scales nor sizes")
+}
+
+func (c inferCtx) inferMatMul() error {
+	a, err := c.get(0)
+	if err != nil {
+		return err
+	}
+	b, err := c.get(1)
+	if err != nil {
+		return err
+	}
+	out, err := matmulShape(a.Shape, b.Shape)
+	if err != nil {
+		return err
+	}
+	c.set(0, a.DataType, out)
 	return nil
 }
 
@@ -712,92 +728,15 @@ func FoldBatchNorm(g *Graph) (int, error) {
 	folded := 0
 	newNodes := make([]*Node, 0, len(g.Nodes))
 	producer := make(map[string]*Node, len(g.Nodes))
-
+	ctx := bnFoldCtx{g: g, initByName: initByName, useCount: useCount, outNames: outNames, producer: producer}
 	for _, n := range g.Nodes {
-		if n.OpType == "BatchNormalization" && len(n.Inputs) == 5 && len(n.Outputs) == 1 {
-			xName := n.Inputs[0]
-			conv := producer[xName]
-			if conv != nil && conv.OpType == "Conv" && useCount[xName] == 1 && !outNames[xName] {
-				wT, okW := initByName[conv.Inputs[1]]
-				scaleT, okS := initByName[n.Inputs[1]]
-				biasBNT, okB := initByName[n.Inputs[2]]
-				meanT, okM := initByName[n.Inputs[3]]
-				varT, okV := initByName[n.Inputs[4]]
-				if okW && okS && okB && okM && okV {
-					eps := float64(n.AttrFloat("epsilon", 1e-5))
-					wData, err := wT.AsFloat32()
-					if err != nil {
-						return folded, err
-					}
-					scale, err := scaleT.AsFloat32()
-					if err != nil {
-						return folded, err
-					}
-					biasBN, err := biasBNT.AsFloat32()
-					if err != nil {
-						return folded, err
-					}
-					mean, err := meanT.AsFloat32()
-					if err != nil {
-						return folded, err
-					}
-					variance, err := varT.AsFloat32()
-					if err != nil {
-						return folded, err
-					}
-
-					outC := int(wT.Dims[0])
-					inner := int(wT.NumElements()) / outC
-					var convBias []float32
-					if len(conv.Inputs) >= 3 && conv.Inputs[2] != "" {
-						if bT, ok := initByName[conv.Inputs[2]]; ok {
-							convBias, err = bT.AsFloat32()
-							if err != nil {
-								return folded, err
-							}
-						}
-					}
-					if convBias == nil {
-						convBias = make([]float32, outC)
-					}
-
-					newW := make([]float32, len(wData))
-					newB := make([]float32, outC)
-					for c := range outC {
-						factor := float64(scale[c]) / math.Sqrt(float64(variance[c])+eps)
-						base := c * inner
-						for i := range inner {
-							newW[base+i] = float32(float64(wData[base+i]) * factor)
-						}
-						newB[c] = float32((float64(convBias[c])-float64(mean[c]))*factor + float64(biasBN[c]))
-					}
-
-					newWName := conv.Inputs[1] + "_bnfolded"
-					newWT := float32Tensor(newWName, wT.Dims, newW)
-					g.Initializers = append(g.Initializers, newWT)
-					initByName[newWName] = newWT
-
-					newBName := conv.Name + "_bnfolded_bias"
-					if conv.Name == "" {
-						newBName = conv.Outputs[0] + "_bnfolded_bias"
-					}
-					newBT := float32Tensor(newBName, []int64{int64(outC)}, newB)
-					g.Initializers = append(g.Initializers, newBT)
-					initByName[newBName] = newBT
-
-					conv.Inputs[1] = newWName
-					if len(conv.Inputs) >= 3 {
-						conv.Inputs[2] = newBName
-					} else {
-						conv.Inputs = append(conv.Inputs, newBName)
-					}
-					conv.Outputs[0] = n.Outputs[0]
-					producer[n.Outputs[0]] = conv
-					delete(producer, xName)
-					folded++
-					continue
-				}
-			}
+		didFold, err := ctx.tryFold(n)
+		if err != nil {
+			return folded, err
+		}
+		if didFold {
+			folded++
+			continue
 		}
 		newNodes = append(newNodes, n)
 		for _, out := range n.Outputs {
@@ -808,6 +747,105 @@ func FoldBatchNorm(g *Graph) (int, error) {
 	}
 	g.Nodes = newNodes
 	return folded, nil
+}
+
+type bnFoldCtx struct {
+	g          *Graph
+	initByName map[string]*Tensor
+	useCount   map[string]int
+	outNames   map[string]bool
+	producer   map[string]*Node
+}
+
+func (ctx bnFoldCtx) tryFold(n *Node) (bool, error) {
+	if n.OpType != "BatchNormalization" || len(n.Inputs) != 5 || len(n.Outputs) != 1 {
+		return false, nil
+	}
+	xName := n.Inputs[0]
+	conv := ctx.producer[xName]
+	if conv == nil || conv.OpType != "Conv" || ctx.useCount[xName] != 1 || ctx.outNames[xName] {
+		return false, nil
+	}
+	wT, okW := ctx.initByName[conv.Inputs[1]]
+	scaleT, okS := ctx.initByName[n.Inputs[1]]
+	biasBNT, okB := ctx.initByName[n.Inputs[2]]
+	meanT, okM := ctx.initByName[n.Inputs[3]]
+	varT, okV := ctx.initByName[n.Inputs[4]]
+	if !okW || !okS || !okB || !okM || !okV {
+		return false, nil
+	}
+	newW, newB, err := foldConvBNWeights(conv, n, wT, ctx.initByName, [4]*Tensor{scaleT, biasBNT, meanT, varT})
+	if err != nil {
+		return false, err
+	}
+	newWName := conv.Inputs[1] + "_bnfolded"
+	newWT := float32Tensor(newWName, wT.Dims, newW)
+	ctx.g.Initializers = append(ctx.g.Initializers, newWT)
+	ctx.initByName[newWName] = newWT
+
+	newBName := conv.Name + "_bnfolded_bias"
+	if conv.Name == "" {
+		newBName = conv.Outputs[0] + "_bnfolded_bias"
+	}
+	newBT := float32Tensor(newBName, []int64{int64(len(newB))}, newB)
+	ctx.g.Initializers = append(ctx.g.Initializers, newBT)
+	ctx.initByName[newBName] = newBT
+
+	conv.Inputs[1] = newWName
+	if len(conv.Inputs) >= 3 {
+		conv.Inputs[2] = newBName
+	} else {
+		conv.Inputs = append(conv.Inputs, newBName)
+	}
+	conv.Outputs[0] = n.Outputs[0]
+	ctx.producer[n.Outputs[0]] = conv
+	delete(ctx.producer, xName)
+	return true, nil
+}
+
+func foldConvBNWeights(conv, bn *Node, wT *Tensor, initByName map[string]*Tensor, bnT [4]*Tensor) ([]float32, []float32, error) {
+	eps := float64(bn.AttrFloat("epsilon", 1e-5))
+	wData, err := wT.AsFloat32()
+	if err != nil {
+		return nil, nil, err
+	}
+	scale, err := bnT[0].AsFloat32()
+	if err != nil {
+		return nil, nil, err
+	}
+	biasBN, err := bnT[1].AsFloat32()
+	if err != nil {
+		return nil, nil, err
+	}
+	mean, err := bnT[2].AsFloat32()
+	if err != nil {
+		return nil, nil, err
+	}
+	variance, err := bnT[3].AsFloat32()
+	if err != nil {
+		return nil, nil, err
+	}
+	outC := int(wT.Dims[0])
+	inner := int(wT.NumElements()) / outC
+	convBias := make([]float32, outC)
+	if len(conv.Inputs) >= 3 && conv.Inputs[2] != "" {
+		if bT, ok := initByName[conv.Inputs[2]]; ok {
+			if convBias, err = bT.AsFloat32(); err != nil {
+				return nil, nil, err
+			}
+		}
+	}
+	newW := make([]float32, len(wData))
+	newB := make([]float32, outC)
+	for c := range outC {
+		factor := float64(scale[c]) / math.Sqrt(float64(variance[c])+eps)
+		base := c * inner
+		for i := range inner {
+			newW[base+i] = float32(float64(wData[base+i]) * factor)
+		}
+		newB[c] = float32((float64(convBias[c])-float64(mean[c]))*factor + float64(biasBN[c]))
+	}
+	return newW, newB, nil
 }
 
 func float32Tensor(name string, dims []int64, vals []float32) *Tensor {

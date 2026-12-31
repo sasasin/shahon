@@ -28,7 +28,7 @@ func runKernelTest(t *testing.T, ctx *vk.Context, spv []uint32, pc unsafe.Pointe
 	if err := ctx.BeginCmd(cb, vk.CmdUsageOneTime); err != nil {
 		t.Fatalf("BeginCmd: %v", err)
 	}
-	ctx.CmdBindDispatch(cb, pipe, pc, pcSize, gx, gy, gz)
+	ctx.CmdBindDispatch(cb, pipe, pc, pcSize, [3]uint32{gx, gy, gz})
 	if err := ctx.EndCmd(cb); err != nil {
 		t.Fatalf("EndCmd: %v", err)
 	}
@@ -472,7 +472,7 @@ func runKernelTestSubgroup(t *testing.T, ctx *vk.Context, spv []uint32, pc unsaf
 	if err := ctx.BeginCmd(cb, vk.CmdUsageOneTime); err != nil {
 		t.Fatalf("BeginCmd: %v", err)
 	}
-	ctx.CmdBindDispatch(cb, pipe, pc, pcSize, gx, gy, gz)
+	ctx.CmdBindDispatch(cb, pipe, pc, pcSize, [3]uint32{gx, gy, gz})
 	if err := ctx.EndCmd(cb); err != nil {
 		t.Fatalf("EndCmd: %v", err)
 	}

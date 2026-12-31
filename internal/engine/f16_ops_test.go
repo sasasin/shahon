@@ -153,7 +153,7 @@ func TestF16IntermediateKernelsMatchFP32(t *testing.T) {
 		if err := ctx.BeginCmd(cb, vk.CmdUsageOneTime); err != nil {
 			t.Fatal(err)
 		}
-		ctx.CmdBindDispatch(cb, pipe, pc, pcSz, gx, gy, gz)
+		ctx.CmdBindDispatch(cb, pipe, pc, pcSz, [3]uint32{gx, gy, gz})
 		ctx.CmdBarrierAll(cb)
 		if err := ctx.EndCmd(cb); err != nil {
 			t.Fatal(err)

@@ -315,6 +315,42 @@ func medianF64(vals []float64) float64 {
 	return (cp[mid-1] + cp[mid]) / 2.0
 }
 
+func searchCoarseSkew(pts inkPointsSoA, maxAngle float64, maxRadius int, hProj, vProj []int32) (bestAngle, bestScore, medH, medV float64, useHoriz bool) {
+	const coarseStep = 0.5
+	capCoarse := int(maxAngle*4) + 2
+	coarseAngles := make([]float64, 0, capCoarse)
+	coarseH := make([]float64, 0, capCoarse)
+	coarseV := make([]float64, 0, capCoarse)
+	for a := -maxAngle; a <= maxAngle+1e-9; a += coarseStep {
+		if a > maxAngle {
+			a = maxAngle
+		}
+		eh, ev := evalProjectionScores(pts, a, maxRadius, hProj, vProj)
+		coarseAngles = append(coarseAngles, a)
+		coarseH = append(coarseH, eh)
+		coarseV = append(coarseV, ev)
+	}
+	medH = medianF64(coarseH)
+	medV = medianF64(coarseV)
+	if medH <= 0 {
+		medH = 1
+	}
+	if medV <= 0 {
+		medV = 1
+	}
+	bestScore = -1.0
+	useHoriz = true
+	for i, a := range coarseAngles {
+		nh, nv := coarseH[i]/medH, coarseV[i]/medV
+		if nh >= nv && nh > bestScore {
+			bestScore, bestAngle, useHoriz = nh, a, true
+		} else if nv > nh && nv > bestScore {
+			bestScore, bestAngle, useHoriz = nv, a, false
+		}
+	}
+	return bestAngle, bestScore, medH, medV, useHoriz
+}
+
 func estimateSkewFromGray(gray []uint8, sw, sh int, opts DeskewOptions) DeskewResult {
 	pts, rawInk, innerPixels := extractInkPoints(gray, sw, sh)
 	nPts := len(pts.dx)
@@ -327,96 +363,31 @@ func estimateSkewFromGray(gray []uint8, sw, sh int, opts DeskewOptions) DeskewRe
 	hProj := make([]int32, bufLen)
 	vProj := make([]int32, bufLen)
 
-	// Stage 1: coarse search at 0.5 deg step.
-	const coarseStep = 0.5
-	capCoarse := int(opts.MaxAngle*4) + 2
-	coarseAngles := make([]float64, 0, capCoarse)
-	coarseH := make([]float64, 0, capCoarse)
-	coarseV := make([]float64, 0, capCoarse)
-	for a := -opts.MaxAngle; a <= opts.MaxAngle+1e-9; a += coarseStep {
-		if a > opts.MaxAngle {
-			a = opts.MaxAngle
-		}
-		eh, ev := evalProjectionScores(pts, a, maxRadius, hProj, vProj)
-		coarseAngles = append(coarseAngles, a)
-		coarseH = append(coarseH, eh)
-		coarseV = append(coarseV, ev)
-	}
+	coarseBest, coarseScore, medH, medV, useHoriz := searchCoarseSkew(pts, opts.MaxAngle, maxRadius, hProj, vProj)
 
-	medH := medianF64(coarseH)
-	medV := medianF64(coarseV)
-	if medH <= 0 {
-		medH = 1
-	}
-	if medV <= 0 {
-		medV = 1
-	}
-
-	coarseBest := 0.0
-	coarseScore := -1.0
-	useHoriz := true
-	for i, a := range coarseAngles {
-		nh := coarseH[i] / medH
-		nv := coarseV[i] / medV
-		if nh >= nv {
-			if nh > coarseScore {
-				coarseScore = nh
-				coarseBest = a
-				useHoriz = true
-			}
-		} else {
-			if nv > coarseScore {
-				coarseScore = nv
-				coarseBest = a
-				useHoriz = false
-			}
-		}
-	}
-
-	// Stage 2: fine search around coarseBest at 0.05 deg step (chosen axis only).
 	const fineStep = 0.05
 	fMin := max(-opts.MaxAngle, coarseBest-0.6)
 	fMax := min(opts.MaxAngle, coarseBest+0.6)
-	bestAngle := coarseBest
-	bestConf := coarseScore
-	med := medV
-	projBuf := vProj
+	bestAngle, bestConf := coarseBest, coarseScore
+	med, projBuf := medV, vProj
 	if useHoriz {
-		med = medH
-		projBuf = hProj
+		med, projBuf = medH, hProj
 	}
 	for a := fMin; a <= fMax+1e-9; a += fineStep {
 		if a > fMax {
 			a = fMax
 		}
-		e := evalProjectionSingle(pts, a, maxRadius, useHoriz, projBuf)
-		norm := e / med
-		if norm > bestConf {
-			bestConf = norm
-			bestAngle = a
+		if norm := evalProjectionSingle(pts, a, maxRadius, useHoriz, projBuf) / med; norm > bestConf {
+			bestConf, bestAngle = norm, a
 		}
 	}
-
 	if math.Abs(bestAngle) < 1e-6 {
 		bestAngle = 0
 	}
-
-	applied := true
-	switch {
-	case bestConf < deskewMinConfidence:
-		applied = false
-	case math.Abs(bestAngle) >= opts.MaxAngle-0.05 && bestConf < deskewEdgeConfidence:
-		applied = false
-	case math.Abs(bestAngle) < opts.MinAngle:
-		applied = false
-	}
-
-	return DeskewResult{
-		Angle:      bestAngle,
-		Applied:    applied,
-		Confidence: bestConf,
-		InkPoints:  nPts,
-	}
+	applied := bestConf >= deskewMinConfidence &&
+		(math.Abs(bestAngle) < opts.MaxAngle-0.05 || bestConf >= deskewEdgeConfidence) &&
+		math.Abs(bestAngle) >= opts.MinAngle
+	return DeskewResult{Angle: bestAngle, Applied: applied, Confidence: bestConf, InkPoints: nPts}
 }
 
 // EstimateSkew estimates the dominant clockwise skew angle of text lines in img.
@@ -443,99 +414,92 @@ func estimateSkewGrayPlane(pix []uint8, stride, w, h int, opts DeskewOptions) De
 	return estimateSkewFromGray(gray, sw, sh, opts)
 }
 
+type ddaAxis struct {
+	s0, ds, max int64
+}
+
+func clampSpanAxis(lo, hi int, ax ddaAxis) (int, int, bool) {
+	switch {
+	case ax.ds > 0:
+		if ax.s0 < 0 {
+			lo = max(lo, int((-ax.s0+ax.ds-1)/ax.ds))
+		}
+		if ax.s0 >= ax.max {
+			return 0, 0, false
+		}
+		hi = min(hi, int((ax.max-1-ax.s0)/ax.ds)+1)
+	case ax.ds < 0:
+		ads := -ax.ds
+		if ax.s0 >= ax.max {
+			lo = max(lo, int((ax.s0-(ax.max-1)+ads-1)/ads))
+		}
+		if ax.s0 < 0 {
+			return 0, 0, false
+		}
+		hi = min(hi, int(ax.s0/ads)+1)
+	case ax.s0 < 0 || ax.s0 >= ax.max:
+		return 0, 0, false
+	}
+	return lo, hi, true
+}
+
 // interiorSpan returns the half-open x range [xLo, xHi) where the Q16 DDA ray stays strictly
 // inside [0, w-1) x [0, h-1) so bilinear loads need zero bounds checks.
-func interiorSpan(w int, sx0, sy0, dxS, dyS, maxX, maxY int64) (int, int) {
-	lo := 0
-	hi := w
-	switch {
-	case dxS > 0:
-		if sx0 < 0 {
-			lo = max(lo, int((-sx0+dxS-1)/dxS))
-		}
-		if sx0 >= maxX {
-			return 0, 0
-		}
-		hi = min(hi, int((maxX-1-sx0)/dxS)+1)
-	case dxS < 0:
-		adx := -dxS
-		if sx0 >= maxX {
-			lo = max(lo, int((sx0-(maxX-1)+adx-1)/adx))
-		}
-		if sx0 < 0 {
-			return 0, 0
-		}
-		hi = min(hi, int(sx0/adx)+1)
-	case sx0 < 0 || sx0 >= maxX:
+func interiorSpan(w int, xAx, yAx ddaAxis) (int, int) {
+	lo, hi, ok := clampSpanAxis(0, w, xAx)
+	if !ok {
 		return 0, 0
 	}
-
-	switch {
-	case dyS > 0:
-		if sy0 < 0 {
-			lo = max(lo, int((-sy0+dyS-1)/dyS))
-		}
-		if sy0 >= maxY {
-			return 0, 0
-		}
-		hi = min(hi, int((maxY-1-sy0)/dyS)+1)
-	case dyS < 0:
-		ady := -dyS
-		if sy0 >= maxY {
-			lo = max(lo, int((sy0-(maxY-1)+ady-1)/ady))
-		}
-		if sy0 < 0 {
-			return 0, 0
-		}
-		hi = min(hi, int(sy0/ady)+1)
-	case sy0 < 0 || sy0 >= maxY:
-		return 0, 0
-	}
-
-	if lo >= hi {
+	lo, hi, ok = clampSpanAxis(lo, hi, yAx)
+	if !ok || lo >= hi {
 		return 0, 0
 	}
 	return lo, hi
 }
 
-func sampleBilinearBorderRGBA(pix []uint8, stride, ox, oy, w, h, x0, y0 int, fx, fy int32) (r, g, b uint8) {
+type rgbaSrcView struct {
+	pix            []uint8
+	stride, ox, oy int
+	w, h           int
+}
+
+type graySrcView struct {
+	pix    []uint8
+	stride int
+	w, h   int
+}
+
+func (v rgbaSrcView) sampleBorder(x0, y0 int, fx, fy int32) (r, g, b uint8) {
 	get := func(x, y int) (int32, int32, int32) {
-		if uint(x) >= uint(w) || uint(y) >= uint(h) {
+		if uint(x) >= uint(v.w) || uint(y) >= uint(v.h) {
 			return 255, 255, 255
 		}
-		i := (oy+y)*stride + ox + x*4
-		return int32(pix[i]), int32(pix[i+1]), int32(pix[i+2])
+		i := (v.oy+y)*v.stride + v.ox + x*4
+		return int32(v.pix[i]), int32(v.pix[i+1]), int32(v.pix[i+2])
 	}
 	r00, g00, b00 := get(x0, y0)
 	r10, g10, b10 := get(x0+1, y0)
 	r01, g01, b01 := get(x0, y0+1)
 	r11, g11, b11 := get(x0+1, y0+1)
-	ifx := 256 - fx
-	ify := 256 - fy
-	rt := r00*ifx + r10*fx
-	rb := r01*ifx + r11*fx
-	gt := g00*ifx + g10*fx
-	gb := g01*ifx + g11*fx
-	bt := b00*ifx + b10*fx
-	bb := b01*ifx + b11*fx
+	ifx, ify := 256-fx, 256-fy
+	rt, rb := r00*ifx+r10*fx, r01*ifx+r11*fx
+	gt, gb := g00*ifx+g10*fx, g01*ifx+g11*fx
+	bt, bb := b00*ifx+b10*fx, b01*ifx+b11*fx
 	return uint8((rt*ify + rb*fy + 32768) >> 16),
 		uint8((gt*ify + gb*fy + 32768) >> 16),
 		uint8((bt*ify + bb*fy + 32768) >> 16)
 }
 
-func sampleBilinearBorderGray(pix []uint8, stride, w, h, x0, y0 int, fx, fy int32) uint8 {
+func (v graySrcView) sampleBorder(x0, y0 int, fx, fy int32) uint8 {
 	get := func(x, y int) int32 {
-		if uint(x) >= uint(w) || uint(y) >= uint(h) {
+		if uint(x) >= uint(v.w) || uint(y) >= uint(v.h) {
 			return 255
 		}
-		return int32(pix[y*stride+x])
+		return int32(v.pix[y*v.stride+x])
 	}
-	p00 := get(x0, y0)
-	p10 := get(x0+1, y0)
-	p01 := get(x0, y0+1)
-	p11 := get(x0+1, y0+1)
-	ifx := 256 - fx
-	ify := 256 - fy
+	p00, p10 := get(x0, y0), get(x0+1, y0)
+	p01, p11 := get(x0, y0+1), get(x0+1, y0+1)
+	ifx, ify := 256-fx, 256-fy
 	top := p00*ifx + p10*fx
 	bot := p01*ifx + p11*fx
 	return uint8((top*ify + bot*fy + 32768) >> 16)
@@ -574,6 +538,7 @@ func RotateRGBA(src *image.RGBA, angleDeg float64) *image.RGBA {
 	srcOy := b.Min.Y - src.Rect.Min.Y
 	srcStride := src.Stride
 	srcPix := src.Pix
+	view := rgbaSrcView{pix: srcPix, stride: srcStride, ox: srcOx, oy: srcOy, w: w, h: h}
 	dstStride := dst.Stride
 	dstPix := dst.Pix
 
@@ -581,7 +546,7 @@ func RotateRGBA(src *image.RGBA, angleDeg float64) *image.RGBA {
 		dyp := float64(y) - cy
 		sx0 := int64(math.Round((cx - cx*c - dyp*s) * q))
 		sy0 := int64(math.Round((cy - cx*s + dyp*c) * q))
-		xLo, xHi := interiorSpan(w, sx0, sy0, cFix, sFix, maxX, maxY)
+		xLo, xHi := interiorSpan(w, ddaAxis{sx0, cFix, maxX}, ddaAxis{sy0, sFix, maxY})
 		dstRow := y * dstStride
 
 		// Left boundary segment.
@@ -598,7 +563,7 @@ func RotateRGBA(src *image.RGBA, angleDeg float64) *image.RGBA {
 				y0 := int(sy >> 16)
 				fx := int32((sx >> 8) & 0xFF)
 				fy := int32((sy >> 8) & 0xFF)
-				r, g, bl := sampleBilinearBorderRGBA(srcPix, srcStride, srcOx, srcOy, w, h, x0, y0, fx, fy)
+				r, g, bl := view.sampleBorder(x0, y0, fx, fy)
 				dstPix[di] = r
 				dstPix[di+1] = g
 				dstPix[di+2] = bl
@@ -646,7 +611,7 @@ func RotateRGBA(src *image.RGBA, angleDeg float64) *image.RGBA {
 				y0 := int(sy >> 16)
 				fx := int32((sx >> 8) & 0xFF)
 				fy := int32((sy >> 8) & 0xFF)
-				r, g, bl := sampleBilinearBorderRGBA(srcPix, srcStride, srcOx, srcOy, w, h, x0, y0, fx, fy)
+				r, g, bl := view.sampleBorder(x0, y0, fx, fy)
 				dstPix[di] = r
 				dstPix[di+1] = g
 				dstPix[di+2] = bl
@@ -687,12 +652,13 @@ func rotateRGBAToBGR(src *image.RGBA, angleDeg float64) []byte {
 	srcOy := b.Min.Y - src.Rect.Min.Y
 	srcStride := src.Stride
 	srcPix := src.Pix
+	view := rgbaSrcView{pix: srcPix, stride: srcStride, ox: srcOx, oy: srcOy, w: w, h: h}
 
 	for y := range h {
 		dyp := float64(y) - cy
 		sx0 := int64(math.Round((cx - cx*c - dyp*s) * q))
 		sy0 := int64(math.Round((cy - cx*s + dyp*c) * q))
-		xLo, xHi := interiorSpan(w, sx0, sy0, cFix, sFix, maxX, maxY)
+		xLo, xHi := interiorSpan(w, ddaAxis{sx0, cFix, maxX}, ddaAxis{sy0, sFix, maxY})
 		dstRow := y * w * 3
 
 		sx, sy := sx0, sy0
@@ -707,7 +673,7 @@ func rotateRGBAToBGR(src *image.RGBA, angleDeg float64) []byte {
 				y0 := int(sy >> 16)
 				fx := int32((sx >> 8) & 0xFF)
 				fy := int32((sy >> 8) & 0xFF)
-				r, g, bl := sampleBilinearBorderRGBA(srcPix, srcStride, srcOx, srcOy, w, h, x0, y0, fx, fy)
+				r, g, bl := view.sampleBorder(x0, y0, fx, fy)
 				bgr[di] = bl
 				bgr[di+1] = g
 				bgr[di+2] = r
@@ -750,7 +716,7 @@ func rotateRGBAToBGR(src *image.RGBA, angleDeg float64) []byte {
 				y0 := int(sy >> 16)
 				fx := int32((sx >> 8) & 0xFF)
 				fy := int32((sy >> 8) & 0xFF)
-				r, g, bl := sampleBilinearBorderRGBA(srcPix, srcStride, srcOx, srcOy, w, h, x0, y0, fx, fy)
+				r, g, bl := view.sampleBorder(x0, y0, fx, fy)
 				bgr[di] = bl
 				bgr[di+1] = g
 				bgr[di+2] = r
@@ -764,88 +730,69 @@ func rotateRGBAToBGR(src *image.RGBA, angleDeg float64) []byte {
 
 // rotateGrayToBGR rotates a 1-channel grayscale buffer and packs directly into 24-bit BGR.
 // When outW != w or outH != h, rotation and resize are fused into a single pass.
-func rotateGrayToBGR(pix []uint8, stride, w, h, outW, outH int, angleDeg float64) []byte {
+func rotateGrayToBGR(src graySrcView, outW, outH int, angleDeg float64) []byte {
 	bgr := make([]byte, outW*outH*3)
-	if w <= 0 || h <= 0 || outW <= 0 || outH <= 0 {
+	if src.w <= 0 || src.h <= 0 || outW <= 0 || outH <= 0 {
 		return bgr
 	}
 
 	const q = 65536.0
 	rad := angleDeg * math.Pi / 180.0
-	c := math.Cos(rad)
-	s := math.Sin(rad)
-	scaleX := float64(w) / float64(outW)
-	scaleY := float64(h) / float64(outH)
+	c, s := math.Cos(rad), math.Sin(rad)
+	scaleX := float64(src.w) / float64(outW)
+	scaleY := float64(src.h) / float64(outH)
 	dxS := int64(math.Round(scaleX * c * q))
 	dyS := int64(math.Round(scaleX * s * q))
-	cx := float64(w-1) / 2.0
-	cy := float64(h-1) / 2.0
-	maxX := int64(w-1) << 16
-	maxY := int64(h-1) << 16
-	limXLow := int64(-1 << 16)
-	limYLow := int64(-1 << 16)
-	limXHigh := int64(w) << 16
-	limYHigh := int64(h) << 16
+	cx, cy := float64(src.w-1)/2.0, float64(src.h-1)/2.0
+	maxX, maxY := int64(src.w-1)<<16, int64(src.h-1)<<16
+	limXLow, limYLow := int64(-1<<16), int64(-1<<16)
+	limXHigh, limYHigh := int64(src.w)<<16, int64(src.h)<<16
+
+	writeBorderPixel := func(dst []byte, di int, sx, sy int64) {
+		var v uint8 = 255
+		if sx > limXLow && sx < limXHigh && sy > limYLow && sy < limYHigh {
+			v = src.sampleBorder(int(sx>>16), int(sy>>16), int32((sx>>8)&0xFF), int32((sy>>8)&0xFF))
+		}
+		dst[di], dst[di+1], dst[di+2] = v, v, v
+	}
 
 	for y := range outH {
 		oy := float64(y)
-		if outH != h {
+		if outH != src.h {
 			oy = (float64(y)+0.5)*scaleY - 0.5
 		}
 		ox0 := 0.0
-		if outW != w {
+		if outW != src.w {
 			ox0 = 0.5*scaleX - 0.5
 		}
-		dyp := oy - cy
-		dxp0 := ox0 - cx
+		dyp, dxp0 := oy-cy, ox0-cx
 		sx0 := int64(math.Round((cx + dxp0*c - dyp*s) * q))
 		sy0 := int64(math.Round((cy + dxp0*s + dyp*c) * q))
-		xLo, xHi := interiorSpan(outW, sx0, sy0, dxS, dyS, maxX, maxY)
+		xLo, xHi := interiorSpan(outW, ddaAxis{sx0, dxS, maxX}, ddaAxis{sy0, dyS, maxY})
 		dstRow := y * outW * 3
 
 		sx, sy := sx0, sy0
 		for x := range xLo {
-			di := dstRow + x*3
-			var v uint8 = 255
-			if sx > limXLow && sx < limXHigh && sy > limYLow && sy < limYHigh {
-				v = sampleBilinearBorderGray(pix, stride, w, h, int(sx>>16), int(sy>>16), int32((sx>>8)&0xFF), int32((sy>>8)&0xFF))
-			}
-			bgr[di] = v
-			bgr[di+1] = v
-			bgr[di+2] = v
+			writeBorderPixel(bgr, dstRow+x*3, sx, sy)
 			sx += dxS
 			sy += dyS
 		}
-
 		for x := xLo; x < xHi; x++ {
-			x0 := int(sx >> 16)
-			y0 := int(sy >> 16)
-			fx := int32((sx >> 8) & 0xFF)
-			fy := int32((sy >> 8) & 0xFF)
-			ifx := 256 - fx
-			ify := 256 - fy
-			i0 := y0*stride + x0
-			i1 := i0 + stride
-			top := int32(pix[i0])*ifx + int32(pix[i0+1])*fx
-			bot := int32(pix[i1])*ifx + int32(pix[i1+1])*fx
+			x0, y0 := int(sx>>16), int(sy>>16)
+			fx, fy := int32((sx>>8)&0xFF), int32((sy>>8)&0xFF)
+			ifx, ify := 256-fx, 256-fy
+			i0 := y0*src.stride + x0
+			i1 := i0 + src.stride
+			top := int32(src.pix[i0])*ifx + int32(src.pix[i0+1])*fx
+			bot := int32(src.pix[i1])*ifx + int32(src.pix[i1+1])*fx
 			v := uint8((top*ify + bot*fy + 32768) >> 16)
 			di := dstRow + x*3
-			bgr[di] = v
-			bgr[di+1] = v
-			bgr[di+2] = v
+			bgr[di], bgr[di+1], bgr[di+2] = v, v, v
 			sx += dxS
 			sy += dyS
 		}
-
 		for x := xHi; x < outW; x++ {
-			di := dstRow + x*3
-			var v uint8 = 255
-			if sx > limXLow && sx < limXHigh && sy > limYLow && sy < limYHigh {
-				v = sampleBilinearBorderGray(pix, stride, w, h, int(sx>>16), int(sy>>16), int32((sx>>8)&0xFF), int32((sy>>8)&0xFF))
-			}
-			bgr[di] = v
-			bgr[di+1] = v
-			bgr[di+2] = v
+			writeBorderPixel(bgr, dstRow+x*3, sx, sy)
 			sx += dxS
 			sy += dyS
 		}

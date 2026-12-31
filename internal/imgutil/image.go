@@ -155,121 +155,128 @@ func LoadBGRWithOptions(path string, resize float64, deskew bool, deskewOpts Des
 	if format == "jpeg" {
 		orient = ReadJPEGOrientation(bytes.NewReader(data))
 	}
-
-	// Fast paths for upright (orient == 1) images avoiding RGBA allocation & generic draw.Draw.
 	if orient <= 1 || orient > 8 {
-		switch src := img.(type) {
-		case *image.Gray:
-			b := src.Bounds()
-			origW, origH := b.Dx(), b.Dy()
-			off := src.PixOffset(b.Min.X, b.Min.Y)
-			pix := src.Pix[off:]
-			newW, newH := origW, origH
-			if resize > 0 && resize != 1.0 {
-				newW = max(1, int(float64(origW)*resize))
-				newH = max(1, int(float64(origH)*resize))
-			}
-			if deskew {
-				tEst := time.Now()
-				dr = estimateSkewGrayPlane(pix, src.Stride, origW, origH, deskewOpts)
-				dr.EstimateMS = float64(time.Since(tEst).Nanoseconds()) / 1e6
-				if dr.Applied {
-					tRot := time.Now()
-					bgr := rotateGrayToBGR(pix, src.Stride, origW, origH, newW, newH, dr.Angle)
-					dr.RotateMS = float64(time.Since(tRot).Nanoseconds()) / 1e6
-					return bgr, newW, newH, origW, origH, dr, nil
-				}
-			}
-			if newW == origW && newH == origH {
-				return grayToBGR(pix, src.Stride, origW, origH), origW, origH, origW, origH, dr, nil
-			}
-			return resizeGrayToBGR(pix, src.Stride, origW, origH, newW, newH), newW, newH, origW, origH, dr, nil
-
-		case *image.YCbCr:
-			b := src.Bounds()
-			origW, origH := b.Dx(), b.Dy()
-			if deskew {
-				yOff := src.YOffset(b.Min.X, b.Min.Y)
-				tEst := time.Now()
-				dr = estimateSkewGrayPlane(src.Y[yOff:], src.YStride, origW, origH, deskewOpts)
-				dr.EstimateMS = float64(time.Since(tEst).Nanoseconds()) / 1e6
-			}
-			needResize := resize > 0 && resize != 1.0 && (max(1, int(float64(origW)*resize)) != origW || max(1, int(float64(origH)*resize)) != origH)
-			if !dr.Applied && !needResize {
-				return ycbcrToBGR(src), origW, origH, origW, origH, dr, nil
-			}
-			rgba := ApplyOrientation(src, 1)
-			if dr.Applied && !needResize {
-				tRot := time.Now()
-				bgr := rotateRGBAToBGR(rgba, dr.Angle)
-				dr.RotateMS = float64(time.Since(tRot).Nanoseconds()) / 1e6
-				return bgr, origW, origH, origW, origH, dr, nil
-			}
-			if dr.Applied {
-				tRot := time.Now()
-				rgba = RotateRGBA(rgba, dr.Angle)
-				dr.RotateMS = float64(time.Since(tRot).Nanoseconds()) / 1e6
-			}
-			w, h := origW, origH
-			if needResize {
-				newW := max(1, int(float64(w)*resize))
-				newH := max(1, int(float64(h)*resize))
-				rgba = ResizeBilinear(rgba, newW, newH)
-				w, h = newW, newH
-			}
-			return rgbaToBGR(rgba), w, h, origW, origH, dr, nil
-
-		case *image.RGBA:
-			origW, origH := src.Bounds().Dx(), src.Bounds().Dy()
-			needResize := resize > 0 && resize != 1.0 && (max(1, int(float64(origW)*resize)) != origW || max(1, int(float64(origH)*resize)) != origH)
-			rgba := src
-			if deskew {
-				tEst := time.Now()
-				dr = EstimateSkew(rgba, deskewOpts)
-				dr.EstimateMS = float64(time.Since(tEst).Nanoseconds()) / 1e6
-				if dr.Applied && !needResize {
-					tRot := time.Now()
-					bgr := rotateRGBAToBGR(rgba, dr.Angle)
-					dr.RotateMS = float64(time.Since(tRot).Nanoseconds()) / 1e6
-					return bgr, origW, origH, origW, origH, dr, nil
-				}
-				if dr.Applied {
-					tRot := time.Now()
-					rgba = RotateRGBA(rgba, dr.Angle)
-					dr.RotateMS = float64(time.Since(tRot).Nanoseconds()) / 1e6
-				}
-			}
-			w, h := origW, origH
-			if needResize {
-				newW := max(1, int(float64(w)*resize))
-				newH := max(1, int(float64(h)*resize))
-				rgba = ResizeBilinear(rgba, newW, newH)
-				w, h = newW, newH
-			}
-			return rgbaToBGR(rgba), w, h, origW, origH, dr, nil
+		if bgr, w, h, ow, oh, res, ok := loadUprightFast(img, resize, deskew, deskewOpts); ok {
+			return bgr, w, h, ow, oh, res, nil
 		}
 	}
-
 	rgba := ApplyOrientation(img, orient)
 	origW, origH := rgba.Bounds().Dx(), rgba.Bounds().Dy()
-	needResize := resize > 0 && resize != 1.0 && (max(1, int(float64(origW)*resize)) != origW || max(1, int(float64(origH)*resize)) != origH)
+	bgr, w, h, dr := finishRGBALoad(rgba, resize, deskew, deskewOpts, false)
+	return bgr, w, h, origW, origH, dr, nil
+}
+
+func resizedDims(w, h int, resize float64) (newW, newH int, need bool) {
+	newW, newH = w, h
+	if resize > 0 && resize != 1.0 {
+		newW = max(1, int(float64(w)*resize))
+		newH = max(1, int(float64(h)*resize))
+	}
+	return newW, newH, newW != w || newH != h
+}
+
+func loadUprightFast(img image.Image, resize float64, deskew bool, deskewOpts DeskewOptions) ([]byte, int, int, int, int, DeskewResult, bool) {
+	switch src := img.(type) {
+	case *image.Gray:
+		bgr, w, h, ow, oh, dr := loadUprightGray(src, resize, deskew, deskewOpts)
+		return bgr, w, h, ow, oh, dr, true
+	case *image.YCbCr:
+		bgr, w, h, ow, oh, dr := loadUprightYCbCr(src, resize, deskew, deskewOpts)
+		return bgr, w, h, ow, oh, dr, true
+	case *image.RGBA:
+		ow, oh := src.Bounds().Dx(), src.Bounds().Dy()
+		bgr, w, h, dr := finishRGBALoad(src, resize, deskew, deskewOpts, true)
+		return bgr, w, h, ow, oh, dr, true
+	default:
+		return nil, 0, 0, 0, 0, DeskewResult{}, false
+	}
+}
+
+func loadUprightGray(src *image.Gray, resize float64, deskew bool, deskewOpts DeskewOptions) ([]byte, int, int, int, int, DeskewResult) {
+	var dr DeskewResult
+	b := src.Bounds()
+	origW, origH := b.Dx(), b.Dy()
+	pix := src.Pix[src.PixOffset(b.Min.X, b.Min.Y):]
+	newW, newH, needResize := resizedDims(origW, origH, resize)
 	if deskew {
+		tEst := time.Now()
+		dr = estimateSkewGrayPlane(pix, src.Stride, origW, origH, deskewOpts)
+		dr.EstimateMS = float64(time.Since(tEst).Nanoseconds()) / 1e6
+		if dr.Applied {
+			tRot := time.Now()
+			view := graySrcView{pix: pix, stride: src.Stride, w: origW, h: origH}
+			bgr := rotateGrayToBGR(view, newW, newH, dr.Angle)
+			dr.RotateMS = float64(time.Since(tRot).Nanoseconds()) / 1e6
+			return bgr, newW, newH, origW, origH, dr
+		}
+	}
+	if !needResize {
+		return grayToBGR(pix, src.Stride, origW, origH), origW, origH, origW, origH, dr
+	}
+	return resizeGrayToBGR(pix, src.Stride, origW, origH, newW, newH), newW, newH, origW, origH, dr
+}
+
+func loadUprightYCbCr(src *image.YCbCr, resize float64, deskew bool, deskewOpts DeskewOptions) ([]byte, int, int, int, int, DeskewResult) {
+	var dr DeskewResult
+	b := src.Bounds()
+	origW, origH := b.Dx(), b.Dy()
+	if deskew {
+		tEst := time.Now()
+		dr = estimateSkewGrayPlane(src.Y[src.YOffset(b.Min.X, b.Min.Y):], src.YStride, origW, origH, deskewOpts)
+		dr.EstimateMS = float64(time.Since(tEst).Nanoseconds()) / 1e6
+	}
+	newW, newH, needResize := resizedDims(origW, origH, resize)
+	if !dr.Applied && !needResize {
+		return ycbcrToBGR(src), origW, origH, origW, origH, dr
+	}
+	rgba := ApplyOrientation(src, 1)
+	if dr.Applied {
+		tRot := time.Now()
+		if !needResize {
+			bgr := rotateRGBAToBGR(rgba, dr.Angle)
+			dr.RotateMS = float64(time.Since(tRot).Nanoseconds()) / 1e6
+			return bgr, origW, origH, origW, origH, dr
+		}
+		rgba = RotateRGBA(rgba, dr.Angle)
+		dr.RotateMS = float64(time.Since(tRot).Nanoseconds()) / 1e6
+	}
+	if needResize {
+		rgba = ResizeBilinear(rgba, newW, newH)
+		return rgbaToBGR(rgba), newW, newH, origW, origH, dr
+	}
+	return rgbaToBGR(rgba), origW, origH, origW, origH, dr
+}
+
+func finishRGBALoad(rgba *image.RGBA, resize float64, deskew bool, deskewOpts DeskewOptions, recordTimes bool) ([]byte, int, int, DeskewResult) {
+	var dr DeskewResult
+	w, h := rgba.Bounds().Dx(), rgba.Bounds().Dy()
+	newW, newH, needResize := resizedDims(w, h, resize)
+	if deskew {
+		tEst := time.Now()
 		dr = EstimateSkew(rgba, deskewOpts)
-		if dr.Applied && !needResize {
-			return rotateRGBAToBGR(rgba, dr.Angle), origW, origH, origW, origH, dr, nil
+		if recordTimes {
+			dr.EstimateMS = float64(time.Since(tEst).Nanoseconds()) / 1e6
 		}
 		if dr.Applied {
+			tRot := time.Now()
+			if !needResize {
+				bgr := rotateRGBAToBGR(rgba, dr.Angle)
+				if recordTimes {
+					dr.RotateMS = float64(time.Since(tRot).Nanoseconds()) / 1e6
+				}
+				return bgr, w, h, dr
+			}
 			rgba = RotateRGBA(rgba, dr.Angle)
+			if recordTimes {
+				dr.RotateMS = float64(time.Since(tRot).Nanoseconds()) / 1e6
+			}
 		}
 	}
-	w, h := origW, origH
 	if needResize {
-		newW := max(1, int(float64(w)*resize))
-		newH := max(1, int(float64(h)*resize))
 		rgba = ResizeBilinear(rgba, newW, newH)
-		w, h = newW, newH
+		return rgbaToBGR(rgba), newW, newH, dr
 	}
-	return rgbaToBGR(rgba), w, h, origW, origH, dr, nil
+	return rgbaToBGR(rgba), w, h, dr
 }
 
 // ReadImageSize reads the oriented image dimensions without full pixel decoding.

@@ -2,7 +2,6 @@ package main
 
 // Temporary ratchet baseline for structural refactoring (removed at hard-lock).
 var qualityBaselineFiles = map[string]int{
-	"cmd/shahon/main.go":               1023,
 	"internal/engine/engine.go":        4457,
 	"internal/engine/fuse.go":          1413,
 	"internal/folio/detect.go":         1702,
@@ -11,9 +10,6 @@ var qualityBaselineFiles = map[string]int{
 }
 
 var qualityBaselineFuncs = map[string]funcMetrics{
-	"cmd/shahon/main.go::parseArgs":                                       {Lines: 225, Cyclo: 71, Cognit: 106, Depth: 3, Params: 1},
-	"cmd/shahon/main.go::run":                                             {Lines: 363, Cyclo: 84, Cognit: 136, Depth: 4, Params: 1},
-	"cmd/shahon/main.go::writeBatchOutputs":                               {Lines: 128, Cyclo: 31, Cognit: 84, Depth: 5, Params: 9},
 	"internal/engine/engine.go::(*Session).EnableDetectorCompact":         {Lines: 170, Cyclo: 32, Cognit: 29, Depth: 1, Params: 1},
 	"internal/engine/engine.go::(*Session).initExecutionResources":        {Lines: 140, Cyclo: 23, Cognit: 28, Depth: 2, Params: 1},
 	"internal/engine/engine.go::(*Session).recordNodes":                   {Lines: 1746, Cyclo: 499, Cognit: 1189, Depth: 9, Params: 8},
@@ -37,12 +33,6 @@ var qualityBaselineFuncs = map[string]funcMetrics{
 	"internal/folio/detect.go::extractCandidates":                         {Lines: 141, Cyclo: 50, Cognit: 93, Depth: 5, Params: 2},
 	"internal/folio/detect.go::parseFolioToken":                           {Lines: 67, Cyclo: 29, Cognit: 34, Depth: 3, Params: 1},
 	"internal/folio/detect.go::resolvePageSizes":                          {Lines: 64, Cyclo: 20, Cognit: 39, Depth: 4, Params: 1},
-	"internal/imgutil/deskew.go::estimateSkewFromGray":                    {Lines: 103, Cyclo: 21, Cognit: 26, Depth: 3, Params: 4},
-	"internal/imgutil/deskew.go::interiorSpan":                            {Lines: 52, Cyclo: 18, Cognit: 21, Depth: 2, Params: 7},
-	"internal/imgutil/deskew.go::rotateGrayToBGR":                         {Lines: 88, Cyclo: 19, Cognit: 21, Depth: 3, Params: 7},
-	"internal/imgutil/deskew.go::sampleBilinearBorderGray":                {Lines: 17, Cyclo: 3, Cognit: 3, Depth: 2, Params: 8},
-	"internal/imgutil/deskew.go::sampleBilinearBorderRGBA":                {Lines: 24, Cyclo: 3, Cognit: 3, Depth: 2, Params: 10},
-	"internal/imgutil/image.go::LoadBGRWithOptions":                       {Lines: 130, Cyclo: 41, Cognit: 67, Depth: 4, Params: 4},
 	"internal/ocr/batch.go::(*Pipeline).ProcessBatch":                     {Lines: 685, Cyclo: 103, Cognit: 337, Depth: 7, Params: 4},
 	"internal/ocr/json_fast.go::appendJSONString":                         {Lines: 56, Cyclo: 18, Cognit: 26, Depth: 3, Params: 2},
 	"internal/ocr/json_fast.go::marshalResultPretty":                      {Lines: 171, Cyclo: 30, Cognit: 66, Depth: 3, Params: 1},
@@ -56,16 +46,6 @@ var qualityBaselineFuncs = map[string]funcMetrics{
 	"internal/ocr/ocr.go::reconstructResult":                              {Lines: 178, Cyclo: 41, Cognit: 102, Depth: 5, Params: 3},
 	"internal/ocr/ocr.go::softmaxTopK5":                                   {Lines: 51, Cyclo: 12, Cognit: 27, Depth: 4, Params: 3},
 	"internal/ocr/ocr.go::updateChunkFromTopK":                            {Lines: 66, Cyclo: 24, Cognit: 50, Depth: 5, Params: 7},
-	"internal/onnx/fold.go::FoldConstants":                                {Lines: 56, Cyclo: 15, Cognit: 27, Depth: 3, Params: 1},
-	"internal/onnx/fold.go::evalConstNode":                                {Lines: 304, Cyclo: 77, Cognit: 143, Depth: 4, Params: 2},
-	"internal/onnx/model.go::(*Tensor).AsInt64":                           {Lines: 70, Cyclo: 21, Cognit: 37, Depth: 4, Params: 0},
-	"internal/onnx/model.go::Parse":                                       {Lines: 53, Cyclo: 16, Cognit: 29, Depth: 3, Params: 1},
-	"internal/onnx/model.go::parseAttribute":                              {Lines: 89, Cyclo: 27, Cognit: 61, Depth: 4, Params: 1},
-	"internal/onnx/model.go::parseGraph":                                  {Lines: 62, Cyclo: 18, Cognit: 35, Depth: 3, Params: 1},
-	"internal/onnx/model.go::parseNode":                                   {Lines: 54, Cyclo: 17, Cognit: 29, Depth: 3, Params: 1},
-	"internal/onnx/model.go::parseTensor":                                 {Lines: 105, Cyclo: 30, Cognit: 81, Depth: 4, Params: 1},
-	"internal/onnx/shape.go::FoldBatchNorm":                               {Lines: 116, Cyclo: 34, Cognit: 94, Depth: 7, Params: 1},
-	"internal/onnx/shape.go::inferNode":                                   {Lines: 434, Cyclo: 117, Cognit: 200, Depth: 3, Params: 2},
 	"internal/textline/after_search.go::(*detector).renumberID":           {Lines: 198, Cyclo: 55, Cognit: 191, Depth: 7, Params: 2},
 	"internal/textline/hough_linefind.go::(*detector).detectLine":         {Lines: 74, Cyclo: 21, Cognit: 40, Depth: 5, Params: 3},
 	"internal/textline/hough_linefind.go::(*detector).lineGrow":           {Lines: 88, Cyclo: 23, Cognit: 79, Depth: 5, Params: 6},
@@ -90,6 +70,4 @@ var qualityBaselineFuncs = map[string]funcMetrics{
 	"internal/textline/split_doubleline.go::(*detector).splitDoubleLine1": {Lines: 51, Cyclo: 13, Cognit: 33, Depth: 4, Params: 2},
 	"internal/textline/split_doubleline.go::(*detector).splitDoubleLine2": {Lines: 78, Cyclo: 20, Cognit: 54, Depth: 4, Params: 2},
 	"internal/textline/split_doubleline.go::(*detector).splitDoubleLine3": {Lines: 193, Cyclo: 49, Cognit: 178, Depth: 7, Params: 2},
-	"internal/vk/vk.go::(*Context).CmdBindDispatch":                       {Lines: 10, Cyclo: 3, Cognit: 2, Depth: 1, Params: 7},
-	"tools/verify/main.go::parseBenchOptions":                             {Lines: 62, Cyclo: 28, Cognit: 35, Depth: 3, Params: 1},
 }

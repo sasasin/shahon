@@ -239,68 +239,84 @@ func (t *Tensor) AsInt64() ([]int64, error) {
 	n := int(t.NumElements())
 	switch t.DataType {
 	case DTypeInt64:
-		if len(t.Int64Data) > 0 {
-			out := make([]int64, len(t.Int64Data))
-			copy(out, t.Int64Data)
-			return out, nil
-		}
-		if len(t.RawData) != n*8 {
-			return nil, fmt.Errorf("tensor %q INT64 raw_data len=%d, want %d", t.Name, len(t.RawData), n*8)
-		}
-		out := make([]int64, n)
-		for i := range n {
-			out[i] = int64(binary.LittleEndian.Uint64(t.RawData[i*8 : i*8+8]))
-		}
-		return out, nil
+		return t.int64FromI64(n)
 	case DTypeInt32:
-		if len(t.Int32Data) > 0 {
-			out := make([]int64, len(t.Int32Data))
-			for i, v := range t.Int32Data {
-				out[i] = int64(v)
-			}
-			return out, nil
-		}
-		if len(t.RawData) != n*4 {
-			return nil, fmt.Errorf("tensor %q INT32 raw_data len=%d, want %d", t.Name, len(t.RawData), n*4)
-		}
-		out := make([]int64, n)
-		for i := range n {
-			out[i] = int64(int32(binary.LittleEndian.Uint32(t.RawData[i*4 : i*4+4])))
+		return t.int64FromI32(n)
+	case DTypeBool:
+		return t.int64FromBool(n)
+	case DTypeFloat:
+		return t.int64FromFloat()
+	default:
+		return nil, fmt.Errorf("tensor %q unsupported AsInt64 dtype %s", t.Name, t.DataType)
+	}
+}
+
+func (t *Tensor) int64FromI64(n int) ([]int64, error) {
+	if len(t.Int64Data) > 0 {
+		out := make([]int64, len(t.Int64Data))
+		copy(out, t.Int64Data)
+		return out, nil
+	}
+	if len(t.RawData) != n*8 {
+		return nil, fmt.Errorf("tensor %q INT64 raw_data len=%d, want %d", t.Name, len(t.RawData), n*8)
+	}
+	out := make([]int64, n)
+	for i := range n {
+		out[i] = int64(binary.LittleEndian.Uint64(t.RawData[i*8 : i*8+8]))
+	}
+	return out, nil
+}
+
+func (t *Tensor) int64FromI32(n int) ([]int64, error) {
+	if len(t.Int32Data) > 0 {
+		out := make([]int64, len(t.Int32Data))
+		for i, v := range t.Int32Data {
+			out[i] = int64(v)
 		}
 		return out, nil
-	case DTypeBool:
-		if len(t.Int32Data) > 0 {
-			out := make([]int64, len(t.Int32Data))
-			for i, v := range t.Int32Data {
-				if v != 0 {
-					out[i] = 1
-				}
-			}
-			return out, nil
-		}
-		if len(t.RawData) != n {
-			return nil, fmt.Errorf("tensor %q BOOL raw_data len=%d, want %d", t.Name, len(t.RawData), n)
-		}
-		out := make([]int64, n)
-		for i := range n {
-			if t.RawData[i] != 0 {
+	}
+	if len(t.RawData) != n*4 {
+		return nil, fmt.Errorf("tensor %q INT32 raw_data len=%d, want %d", t.Name, len(t.RawData), n*4)
+	}
+	out := make([]int64, n)
+	for i := range n {
+		out[i] = int64(int32(binary.LittleEndian.Uint32(t.RawData[i*4 : i*4+4])))
+	}
+	return out, nil
+}
+
+func (t *Tensor) int64FromBool(n int) ([]int64, error) {
+	if len(t.Int32Data) > 0 {
+		out := make([]int64, len(t.Int32Data))
+		for i, v := range t.Int32Data {
+			if v != 0 {
 				out[i] = 1
 			}
 		}
 		return out, nil
-	case DTypeFloat:
-		fs, err := t.AsFloat32()
-		if err != nil {
-			return nil, err
-		}
-		out := make([]int64, len(fs))
-		for i, v := range fs {
-			out[i] = int64(v)
-		}
-		return out, nil
-	default:
-		return nil, fmt.Errorf("tensor %q unsupported AsInt64 dtype %s", t.Name, t.DataType)
 	}
+	if len(t.RawData) != n {
+		return nil, fmt.Errorf("tensor %q BOOL raw_data len=%d, want %d", t.Name, len(t.RawData), n)
+	}
+	out := make([]int64, n)
+	for i := range n {
+		if t.RawData[i] != 0 {
+			out[i] = 1
+		}
+	}
+	return out, nil
+}
+
+func (t *Tensor) int64FromFloat() ([]int64, error) {
+	fs, err := t.AsFloat32()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]int64, len(fs))
+	for i, v := range fs {
+		out[i] = int64(v)
+	}
+	return out, nil
 }
 
 type ValueInfo struct {
@@ -337,50 +353,47 @@ func Parse(data []byte) (*Model, error) {
 		if err != nil {
 			return nil, err
 		}
-		switch field {
-		case 1: // ir_version
-			v, err := r.readVarint()
-			if err != nil {
-				return nil, err
-			}
-			m.IRVersion = int64(v)
-		case 2: // producer_name
-			m.ProducerName, err = r.readString()
-			if err != nil {
-				return nil, err
-			}
-		case 3: // producer_version
-			m.ProducerVersion, err = r.readString()
-			if err != nil {
-				return nil, err
-			}
-		case 7: // graph
-			b, err := r.readBytes()
-			if err != nil {
-				return nil, err
-			}
-			g, err := parseGraph(b)
-			if err != nil {
-				return nil, err
-			}
-			m.Graph = g
-		case 8: // opset_import
-			b, err := r.readBytes()
-			if err != nil {
-				return nil, err
-			}
-			oset, err := parseOpSetID(b)
-			if err != nil {
-				return nil, err
-			}
-			m.OpSets = append(m.OpSets, oset)
-		default:
-			if err := r.skip(wt); err != nil {
-				return nil, err
-			}
+		if err := parseModelField(&m, &r, field, wt); err != nil {
+			return nil, err
 		}
 	}
 	return &m, nil
+}
+
+func parseModelField(m *Model, r *wireReader, field uint32, wt uint8) error {
+	var err error
+	switch field {
+	case 1:
+		v, err := r.readVarint()
+		if err != nil {
+			return err
+		}
+		m.IRVersion = int64(v)
+	case 2:
+		m.ProducerName, err = r.readString()
+	case 3:
+		m.ProducerVersion, err = r.readString()
+	case 7:
+		b, err := r.readBytes()
+		if err != nil {
+			return err
+		}
+		m.Graph, err = parseGraph(b)
+		return err
+	case 8:
+		b, err := r.readBytes()
+		if err != nil {
+			return err
+		}
+		oset, err := parseOpSetID(b)
+		if err != nil {
+			return err
+		}
+		m.OpSets = append(m.OpSets, oset)
+	default:
+		return r.skip(wt)
+	}
+	return err
 }
 
 func parseOpSetID(data []byte) (OpSetID, error) {
@@ -420,59 +433,57 @@ func parseGraph(data []byte) (Graph, error) {
 		if err != nil {
 			return g, err
 		}
-		switch field {
-		case 1: // node
-			b, err := r.readBytes()
-			if err != nil {
-				return g, err
-			}
-			n, err := parseNode(b)
-			if err != nil {
-				return g, err
-			}
-			g.Nodes = append(g.Nodes, n)
-		case 2: // name
-			g.Name, err = r.readString()
-			if err != nil {
-				return g, err
-			}
-		case 5: // initializer
-			b, err := r.readBytes()
-			if err != nil {
-				return g, err
-			}
-			t, err := parseTensor(b)
-			if err != nil {
-				return g, err
-			}
-			g.Initializers = append(g.Initializers, t)
-		case 11: // input
-			b, err := r.readBytes()
-			if err != nil {
-				return g, err
-			}
-			vi, err := parseValueInfo(b)
-			if err != nil {
-				return g, err
-			}
-			g.Inputs = append(g.Inputs, vi)
-		case 12: // output
-			b, err := r.readBytes()
-			if err != nil {
-				return g, err
-			}
-			vi, err := parseValueInfo(b)
-			if err != nil {
-				return g, err
-			}
-			g.Outputs = append(g.Outputs, vi)
-		default:
-			if err := r.skip(wt); err != nil {
-				return g, err
-			}
+		if err := parseGraphField(&g, &r, field, wt); err != nil {
+			return g, err
 		}
 	}
 	return g, nil
+}
+
+func parseGraphField(g *Graph, r *wireReader, field uint32, wt uint8) error {
+	switch field {
+	case 1:
+		b, err := r.readBytes()
+		if err != nil {
+			return err
+		}
+		n, err := parseNode(b)
+		if err != nil {
+			return err
+		}
+		g.Nodes = append(g.Nodes, n)
+	case 2:
+		var err error
+		g.Name, err = r.readString()
+		return err
+	case 5:
+		b, err := r.readBytes()
+		if err != nil {
+			return err
+		}
+		t, err := parseTensor(b)
+		if err != nil {
+			return err
+		}
+		g.Initializers = append(g.Initializers, t)
+	case 11, 12:
+		b, err := r.readBytes()
+		if err != nil {
+			return err
+		}
+		vi, err := parseValueInfo(b)
+		if err != nil {
+			return err
+		}
+		if field == 11 {
+			g.Inputs = append(g.Inputs, vi)
+		} else {
+			g.Outputs = append(g.Outputs, vi)
+		}
+	default:
+		return r.skip(wt)
+	}
+	return nil
 }
 
 func parseNode(data []byte) (*Node, error) {
@@ -483,51 +494,93 @@ func parseNode(data []byte) (*Node, error) {
 		if err != nil {
 			return nil, err
 		}
-		switch field {
-		case 1: // input
-			s, err := r.readString()
-			if err != nil {
-				return nil, err
-			}
-			n.Inputs = append(n.Inputs, s)
-		case 2: // output
-			s, err := r.readString()
-			if err != nil {
-				return nil, err
-			}
-			n.Outputs = append(n.Outputs, s)
-		case 3: // name
-			n.Name, err = r.readString()
-			if err != nil {
-				return nil, err
-			}
-		case 4: // op_type
-			n.OpType, err = r.readString()
-			if err != nil {
-				return nil, err
-			}
-		case 5: // attribute
-			b, err := r.readBytes()
-			if err != nil {
-				return nil, err
-			}
-			a, err := parseAttribute(b)
-			if err != nil {
-				return nil, err
-			}
-			n.Attrs[a.Name] = a
-		case 7: // domain
-			n.Domain, err = r.readString()
-			if err != nil {
-				return nil, err
-			}
-		default:
-			if err := r.skip(wt); err != nil {
-				return nil, err
-			}
+		if err := parseNodeField(n, &r, field, wt); err != nil {
+			return nil, err
 		}
 	}
 	return n, nil
+}
+
+func parseNodeField(n *Node, r *wireReader, field uint32, wt uint8) error {
+	var err error
+	switch field {
+	case 1:
+		s, err := r.readString()
+		if err != nil {
+			return err
+		}
+		n.Inputs = append(n.Inputs, s)
+	case 2:
+		s, err := r.readString()
+		if err != nil {
+			return err
+		}
+		n.Outputs = append(n.Outputs, s)
+	case 3:
+		n.Name, err = r.readString()
+	case 4:
+		n.OpType, err = r.readString()
+	case 5:
+		b, err := r.readBytes()
+		if err != nil {
+			return err
+		}
+		a, err := parseAttribute(b)
+		if err != nil {
+			return err
+		}
+		n.Attrs[a.Name] = a
+	case 7:
+		n.Domain, err = r.readString()
+	default:
+		return r.skip(wt)
+	}
+	return err
+}
+
+func readFloatsField(r *wireReader, wt uint8) ([]float32, error) {
+	if wt == wireBytes {
+		b, err := r.readBytes()
+		if err != nil {
+			return nil, err
+		}
+		return readPackedFloats(b)
+	}
+	f, err := r.readFloat32()
+	if err != nil {
+		return nil, err
+	}
+	return []float32{f}, nil
+}
+
+func readVarintsField(r *wireReader, wt uint8) ([]int64, error) {
+	if wt == wireBytes {
+		b, err := r.readBytes()
+		if err != nil {
+			return nil, err
+		}
+		return readPackedVarints(b)
+	}
+	v, err := r.readVarint()
+	if err != nil {
+		return nil, err
+	}
+	return []int64{int64(v)}, nil
+}
+
+func readInt32sField(r *wireReader, wt uint8) ([]int32, error) {
+	if wt == wireBytes {
+		b, err := r.readBytes()
+		if err != nil {
+			return nil, err
+		}
+		return readPackedInt32s(b)
+	}
+	v, err := r.readVarint()
+	if err != nil {
+		return nil, err
+	}
+	return []int32{int32(v)}, nil
 }
 
 func parseAttribute(data []byte) (*Attribute, error) {
@@ -538,86 +591,57 @@ func parseAttribute(data []byte) (*Attribute, error) {
 		if err != nil {
 			return nil, err
 		}
-		switch field {
-		case 1: // name
-			a.Name, err = r.readString()
-			if err != nil {
-				return nil, err
-			}
-		case 2: // f
-			a.F, err = r.readFloat32()
-			if err != nil {
-				return nil, err
-			}
-		case 3: // i
-			v, err := r.readVarint()
-			if err != nil {
-				return nil, err
-			}
-			a.I = int64(v)
-		case 4: // s
-			a.S, err = r.readString()
-			if err != nil {
-				return nil, err
-			}
-		case 5: // t
-			b, err := r.readBytes()
-			if err != nil {
-				return nil, err
-			}
-			a.T, err = parseTensor(b)
-			if err != nil {
-				return nil, err
-			}
-		case 7: // floats (packed or unpacked)
-			if wt == wireBytes {
-				b, err := r.readBytes()
-				if err != nil {
-					return nil, err
-				}
-				fs, err := readPackedFloats(b)
-				if err != nil {
-					return nil, err
-				}
-				a.Floats = append(a.Floats, fs...)
-			} else {
-				f, err := r.readFloat32()
-				if err != nil {
-					return nil, err
-				}
-				a.Floats = append(a.Floats, f)
-			}
-		case 8: // ints (packed or unpacked)
-			if wt == wireBytes {
-				b, err := r.readBytes()
-				if err != nil {
-					return nil, err
-				}
-				is, err := readPackedVarints(b)
-				if err != nil {
-					return nil, err
-				}
-				a.Ints = append(a.Ints, is...)
-			} else {
-				v, err := r.readVarint()
-				if err != nil {
-					return nil, err
-				}
-				a.Ints = append(a.Ints, int64(v))
-			}
-		case 20: // type
-			v, err := r.readVarint()
-			if err != nil {
-				return nil, err
-			}
-			a.Type = AttributeType(v)
-		default:
-			if err := r.skip(wt); err != nil {
-				return nil, err
-			}
+		if err := parseAttributeField(a, &r, field, wt); err != nil {
+			return nil, err
 		}
 	}
 	return a, nil
+}
+
+func parseAttributeField(a *Attribute, r *wireReader, field uint32, wt uint8) error {
+	var err error
+	switch field {
+	case 1:
+		a.Name, err = r.readString()
+	case 2:
+		a.F, err = r.readFloat32()
+	case 3:
+		v, err := r.readVarint()
+		if err != nil {
+			return err
+		}
+		a.I = int64(v)
+	case 4:
+		a.S, err = r.readString()
+	case 5:
+		b, err := r.readBytes()
+		if err != nil {
+			return err
+		}
+		a.T, err = parseTensor(b)
+		return err
+	case 7:
+		fs, err := readFloatsField(r, wt)
+		if err != nil {
+			return err
+		}
+		a.Floats = append(a.Floats, fs...)
+	case 8:
+		is, err := readVarintsField(r, wt)
+		if err != nil {
+			return err
+		}
+		a.Ints = append(a.Ints, is...)
+	case 20:
+		v, err := r.readVarint()
+		if err != nil {
+			return err
+		}
+		a.Type = AttributeType(v)
+	default:
+		return r.skip(wt)
+	}
+	return err
 }
 
 func parseTensor(data []byte) (*Tensor, error) {
@@ -628,102 +652,54 @@ func parseTensor(data []byte) (*Tensor, error) {
 		if err != nil {
 			return nil, err
 		}
-		switch field {
-		case 1: // dims
-			if wt == wireBytes {
-				b, err := r.readBytes()
-				if err != nil {
-					return nil, err
-				}
-				is, err := readPackedVarints(b)
-				if err != nil {
-					return nil, err
-				}
-				t.Dims = append(t.Dims, is...)
-			} else {
-				v, err := r.readVarint()
-				if err != nil {
-					return nil, err
-				}
-				t.Dims = append(t.Dims, int64(v))
-			}
-		case 2: // data_type
-			v, err := r.readVarint()
-			if err != nil {
-				return nil, err
-			}
-			t.DataType = DataType(v)
-		case 4: // float_data
-			if wt == wireBytes {
-				b, err := r.readBytes()
-				if err != nil {
-					return nil, err
-				}
-				fs, err := readPackedFloats(b)
-				if err != nil {
-					return nil, err
-				}
-				t.FloatData = append(t.FloatData, fs...)
-			} else {
-				f, err := r.readFloat32()
-				if err != nil {
-					return nil, err
-				}
-				t.FloatData = append(t.FloatData, f)
-			}
-		case 5: // int32_data
-			if wt == wireBytes {
-				b, err := r.readBytes()
-				if err != nil {
-					return nil, err
-				}
-				is, err := readPackedInt32s(b)
-				if err != nil {
-					return nil, err
-				}
-				t.Int32Data = append(t.Int32Data, is...)
-			} else {
-				v, err := r.readVarint()
-				if err != nil {
-					return nil, err
-				}
-				t.Int32Data = append(t.Int32Data, int32(v))
-			}
-		case 7: // int64_data
-			if wt == wireBytes {
-				b, err := r.readBytes()
-				if err != nil {
-					return nil, err
-				}
-				is, err := readPackedVarints(b)
-				if err != nil {
-					return nil, err
-				}
-				t.Int64Data = append(t.Int64Data, is...)
-			} else {
-				v, err := r.readVarint()
-				if err != nil {
-					return nil, err
-				}
-				t.Int64Data = append(t.Int64Data, int64(v))
-			}
-		case 8: // name
-			t.Name, err = r.readString()
-			if err != nil {
-				return nil, err
-			}
-		case 9: // raw_data
-			t.RawData, err = r.readBytes()
-			if err != nil {
-				return nil, err
-			}
-		default:
-			if err := r.skip(wt); err != nil {
-				return nil, err
-			}
+		if err := parseTensorField(t, &r, field, wt); err != nil {
+			return nil, err
 		}
 	}
 	return t, nil
+}
+
+func parseTensorField(t *Tensor, r *wireReader, field uint32, wt uint8) error {
+	var err error
+	switch field {
+	case 1:
+		is, err := readVarintsField(r, wt)
+		if err != nil {
+			return err
+		}
+		t.Dims = append(t.Dims, is...)
+	case 2:
+		v, err := r.readVarint()
+		if err != nil {
+			return err
+		}
+		t.DataType = DataType(v)
+	case 4:
+		fs, err := readFloatsField(r, wt)
+		if err != nil {
+			return err
+		}
+		t.FloatData = append(t.FloatData, fs...)
+	case 5:
+		is, err := readInt32sField(r, wt)
+		if err != nil {
+			return err
+		}
+		t.Int32Data = append(t.Int32Data, is...)
+	case 7:
+		is, err := readVarintsField(r, wt)
+		if err != nil {
+			return err
+		}
+		t.Int64Data = append(t.Int64Data, is...)
+	case 8:
+		t.Name, err = r.readString()
+	case 9:
+		t.RawData, err = r.readBytes()
+	default:
+		return r.skip(wt)
+	}
+	return err
 }
 
 func parseValueInfo(data []byte) (ValueInfo, error) {
