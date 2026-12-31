@@ -5,6 +5,32 @@ import (
 	"slices"
 )
 
+func (d *detector) applySplitChain(boxes []charbox, chains [][]int, ci int, splited []int) [][]int {
+	chain := chains[ci]
+	if len(splited) == len(chain) {
+		return chains
+	}
+	if len(splited) > 0 {
+		gen := d.nextMemberGen()
+		for _, id := range splited {
+			d.memberMark[id] = gen
+		}
+		dst := 0
+		for _, id := range chain {
+			if d.memberMark[id] != gen {
+				chain[dst] = id
+				dst++
+			}
+		}
+		chains[ci] = chain[:dst]
+	}
+	if len(splited) >= 2 {
+		sortChain(splited, boxes)
+		chains = slices.Insert(chains, ci, splited)
+	}
+	return chains
+}
+
 func (d *detector) splitDoubleLine1(boxes []charbox, lineBoxChain *[][]int) {
 	d.logf("split_doubleline1\n")
 	fixChainInfo(boxes, lineBoxChain)
@@ -15,46 +41,40 @@ func (d *detector) splitDoubleLine1(boxes []charbox, lineBoxChain *[][]int) {
 		if len(chain) < 3 {
 			continue
 		}
-		frontID := chain[0]
-		dir := float32(boxes[frontID].direction)
-		frontHori := math.Abs(float64(dir)) < math.Pi/4
-
+		frontHori := math.Abs(float64(float32(boxes[chain[0]].direction))) < math.Pi/4
 		var splited []int
 		for _, boxid := range chain {
 			boxHori := math.Abs(float64(float32(boxes[boxid].direction))) < math.Pi/4
-			if frontHori {
-				if !boxHori {
-					splited = append(splited, boxid)
-				}
-			} else {
-				if boxHori {
-					splited = append(splited, boxid)
-				}
+			if boxHori != frontHori {
+				splited = append(splited, boxid)
 			}
 		}
-		if len(splited) == len(chain) {
-			continue
-		}
-		if len(splited) > 0 {
-			gen := d.nextMemberGen()
-			for _, id := range splited {
-				d.memberMark[id] = gen
-			}
-			dst := 0
-			for _, id := range chain {
-				if d.memberMark[id] != gen {
-					chain[dst] = id
-					dst++
-				}
-			}
-			chains[ci] = chain[:dst]
-		}
-		if len(splited) >= 2 {
-			sortChain(splited, boxes)
-			chains = slices.Insert(chains, ci, splited)
-		}
+		chains = d.applySplitChain(boxes, chains, ci, splited)
 	}
 	*lineBoxChain = chains
+}
+
+func collectGapSplit(chain []int, boxes []charbox, hori bool, limit float32) []int {
+	splitFlag := false
+	var splited []int
+	prev := boxes[chain[0]].cy
+	if hori {
+		prev = boxes[chain[0]].cx
+	}
+	for _, boxid := range chain {
+		cur := boxes[boxid].cy
+		if hori {
+			cur = boxes[boxid].cx
+		}
+		if float32(math.Abs(float64(cur-prev))) > limit {
+			splitFlag = true
+		}
+		if splitFlag {
+			splited = append(splited, boxid)
+		}
+		prev = cur
+	}
+	return splited
 }
 
 func (d *detector) splitDoubleLine2(boxes []charbox, lineBoxChain *[][]int) {
@@ -67,73 +87,154 @@ func (d *detector) splitDoubleLine2(boxes []charbox, lineBoxChain *[][]int) {
 		if len(chain) < 3 {
 			continue
 		}
-		frontID := chain[0]
 		var maxW, maxH float32
 		for _, boxid := range chain {
-			if boxes[boxid].w > maxW {
-				maxW = boxes[boxid].w
-			}
-			if boxes[boxid].h > maxH {
-				maxH = boxes[boxid].h
-			}
+			maxW = max(maxW, boxes[boxid].w)
+			maxH = max(maxH, boxes[boxid].h)
 		}
-		maxDim := maxW
-		if maxH > maxDim {
-			maxDim = maxH
-		}
-		limit := 3 * maxDim
-
-		dir := float32(boxes[frontID].direction)
-		splitFlag := false
-		var splited []int
-		if math.Abs(float64(dir)) < math.Pi/4 {
-			x1 := boxes[frontID].cx
-			for _, boxid := range chain {
-				x := boxes[boxid].cx
-				if float32(math.Abs(float64(x-x1))) > limit {
-					splitFlag = true
-				}
-				if splitFlag {
-					splited = append(splited, boxid)
-				}
-				x1 = x
-			}
-		} else {
-			y1 := boxes[frontID].cy
-			for _, boxid := range chain {
-				y := boxes[boxid].cy
-				if float32(math.Abs(float64(y-y1))) > limit {
-					splitFlag = true
-				}
-				if splitFlag {
-					splited = append(splited, boxid)
-				}
-				y1 = y
-			}
-		}
-		if len(splited) == len(chain) {
-			continue
-		}
-		if len(splited) > 0 {
-			gen := d.nextMemberGen()
-			for _, id := range splited {
-				d.memberMark[id] = gen
-			}
-			dst := 0
-			for _, id := range chain {
-				if d.memberMark[id] != gen {
-					chain[dst] = id
-					dst++
-				}
-			}
-			chains[ci] = chain[:dst]
-		}
-		if len(splited) >= 2 {
-			sortChain(splited, boxes)
-			chains = slices.Insert(chains, ci, splited)
-		}
+		limit := 3 * max(maxW, maxH)
+		hori := math.Abs(float64(float32(boxes[chain[0]].direction))) < math.Pi/4
+		splited := collectGapSplit(chain, boxes, hori, limit)
+		chains = d.applySplitChain(boxes, chains, ci, splited)
 	}
 	*lineBoxChain = chains
+}
+
+func seedDoubleLine3Hori(chain []int, boxes []charbox) {
+	lastSX, lastEX, lastIdx := float32(-1), float32(-1), -1
+	for _, boxid := range chain {
+		if (boxes[boxid].subtype & (2 + 4)) == (2 + 4) {
+			continue
+		}
+		cx, w := boxes[boxid].cx, boxes[boxid].w
+		minx, maxx := max(lastSX, cx-w/2), min(lastEX, cx+w/2)
+		if lastIdx >= 0 && minx < maxx && float64(maxx-minx) > float64(w)*0.2 {
+			if boxes[lastIdx].cy < boxes[boxid].cy {
+				if boxes[lastIdx].cy+boxes[lastIdx].h/2*0.75 < boxes[boxid].cy-boxes[boxid].h/2*0.75 {
+					boxes[lastIdx].doubleLine, boxes[boxid].doubleLine = 1, 2
+				}
+			} else if boxes[boxid].cy+boxes[boxid].h/2*0.75 < boxes[lastIdx].cy-boxes[lastIdx].h/2*0.75 {
+				boxes[lastIdx].doubleLine, boxes[boxid].doubleLine = 2, 1
+			}
+		}
+		lastSX, lastEX, lastIdx = cx-w/2, cx+w/2, boxid
+	}
+}
+
+func markDoubleLine3Hori(chain []int, boxes []charbox) {
+	seedDoubleLine3Hori(chain, boxes)
+	var sumH, sumCY1, sumCY2 float64
+	var cntH, cntCY1, cntCY2 int
+	for _, boxid := range chain {
+		switch boxes[boxid].doubleLine {
+		case 1:
+			sumH, cntH = sumH+float64(boxes[boxid].h), cntH+1
+			sumCY1, cntCY1 = sumCY1+float64(boxes[boxid].cy), cntCY1+1
+		case 2:
+			sumH, cntH = sumH+float64(boxes[boxid].h), cntH+1
+			sumCY2, cntCY2 = sumCY2+float64(boxes[boxid].cy), cntCY2+1
+		}
+	}
+	if cntH == 0 {
+		return
+	}
+	hS := float32(sumH / float64(cntH))
+	cy1S, cy2S := float32(-1), float32(-1)
+	if cntCY1 > 0 {
+		cy1S = float32(sumCY1 / float64(cntCY1))
+	}
+	if cntCY2 > 0 {
+		cy2S = float32(sumCY2 / float64(cntCY2))
+	}
+	splitCount := 0
+	for _, boxid := range chain {
+		if (boxes[boxid].subtype & (2 + 4)) == (2 + 4) {
+			continue
+		}
+		if boxes[boxid].doubleLine > 0 {
+			splitCount++
+		}
+		if splitCount > 1 && boxes[boxid].doubleLine == 0 {
+			switch {
+			case float32(math.Abs(float64(boxes[boxid].cy-cy1S))) < hS/5:
+				boxes[boxid].doubleLine = 1
+			case float32(math.Abs(float64(boxes[boxid].cy-cy2S))) < hS/5:
+				boxes[boxid].doubleLine = 2
+			default:
+				splitCount = 0
+			}
+		}
+	}
+}
+
+func seedDoubleLine3Vert(chain []int, boxes []charbox) {
+	lastSY, lastEY, lastIdx := float32(-1), float32(-1), -1
+	for _, boxid := range chain {
+		if (boxes[boxid].subtype & (2 + 4)) == (2 + 4) {
+			continue
+		}
+		cy, h := boxes[boxid].cy, boxes[boxid].h
+		miny, maxy := max(lastSY, cy-h/2), min(lastEY, cy+h/2)
+		if lastIdx >= 0 && miny < maxy && float64(maxy-miny) > float64(h)*0.2 {
+			if boxes[lastIdx].cx > boxes[boxid].cx {
+				if boxes[boxid].cx+boxes[boxid].w/2*0.75 < boxes[lastIdx].cx-boxes[lastIdx].w/2*0.75 {
+					boxes[lastIdx].doubleLine, boxes[boxid].doubleLine = 1, 2
+				}
+			} else if boxes[lastIdx].cx+boxes[lastIdx].w/2*0.75 < boxes[boxid].cx-boxes[boxid].w/2*0.75 {
+				boxes[lastIdx].doubleLine, boxes[boxid].doubleLine = 2, 1
+			}
+		}
+		lastSY, lastEY, lastIdx = cy-h/2, cy+h/2, boxid
+	}
+}
+
+func markDoubleLine3Vert(chain []int, boxes []charbox) {
+	seedDoubleLine3Vert(chain, boxes)
+	var sumW, sumS, sumCX1, sumCX2 float64
+	var cntW, cntCX1, cntCX2 int
+	for _, boxid := range chain {
+		switch boxes[boxid].doubleLine {
+		case 1:
+			sumW, sumS, cntW = sumW+float64(boxes[boxid].w), sumS+float64(max(boxes[boxid].h, boxes[boxid].w)), cntW+1
+			sumCX1, cntCX1 = sumCX1+float64(boxes[boxid].cx), cntCX1+1
+		case 2:
+			sumW, sumS, cntW = sumW+float64(boxes[boxid].w), sumS+float64(max(boxes[boxid].h, boxes[boxid].w)), cntW+1
+			sumCX2, cntCX2 = sumCX2+float64(boxes[boxid].cx), cntCX2+1
+		}
+	}
+	if cntW == 0 {
+		return
+	}
+	wS, sS := float32(sumW/float64(cntW)), float32(sumS/float64(cntW))
+	cx1S, cx2S := float32(-1), float32(-1)
+	if cntCX1 > 0 {
+		cx1S = float32(sumCX1 / float64(cntCX1))
+	}
+	if cntCX2 > 0 {
+		cx2S = float32(sumCX2 / float64(cntCX2))
+	}
+	splitCount := 0
+	for _, boxid := range chain {
+		if (boxes[boxid].subtype & (2 + 4)) == (2 + 4) {
+			continue
+		}
+		if boxes[boxid].doubleLine > 0 {
+			splitCount++
+		} else if splitCount > 2 {
+			if float64(max(boxes[boxid].h, boxes[boxid].w)) > float64(sS)*1.5 {
+				splitCount = 0
+				continue
+			}
+			switch {
+			case boxes[boxid].cx-boxes[boxid].w/2*0.75 > cx2S+wS/2*0.75:
+				boxes[boxid].doubleLine = 1
+			case boxes[boxid].cx+boxes[boxid].w/2*0.75 < cx1S-wS/2*0.75:
+				boxes[boxid].doubleLine = 2
+			default:
+				splitCount = 0
+			}
+		}
+	}
 }
 
 func (d *detector) splitDoubleLine3(boxes []charbox, lineBoxChain *[][]int) {
@@ -155,177 +256,10 @@ func (d *detector) splitDoubleLine3(boxes []charbox, lineBoxChain *[][]int) {
 		if hasDL {
 			continue
 		}
-
-		frontID := chain[0]
-		dir := float32(boxes[frontID].direction)
-		if math.Abs(float64(dir)) < math.Pi/4 {
-			// Horizontal
-			lastSX := float32(-1)
-			lastEX := float32(-1)
-			lastIdx := -1
-			for _, boxid := range chain {
-				if (boxes[boxid].subtype & (2 + 4)) == (2 + 4) {
-					continue
-				}
-				cx := boxes[boxid].cx
-				w := boxes[boxid].w
-				minx := max(lastSX, cx-w/2)
-				maxx := min(lastEX, cx+w/2)
-				if lastIdx >= 0 {
-					if minx < maxx && float64(maxx-minx) > float64(w)*0.2 {
-						if boxes[lastIdx].cy < boxes[boxid].cy {
-							if boxes[lastIdx].cy+boxes[lastIdx].h/2*0.75 < boxes[boxid].cy-boxes[boxid].h/2*0.75 {
-								boxes[lastIdx].doubleLine = 1
-								boxes[boxid].doubleLine = 2
-							}
-						} else {
-							if boxes[boxid].cy+boxes[boxid].h/2*0.75 < boxes[lastIdx].cy-boxes[lastIdx].h/2*0.75 {
-								boxes[lastIdx].doubleLine = 2
-								boxes[boxid].doubleLine = 1
-							}
-						}
-					}
-				}
-				lastSX = cx - w/2
-				lastEX = cx + w/2
-				lastIdx = boxid
-			}
-
-			var sumH float64
-			var cntH int
-			var sumCY1, sumCY2 float64
-			var cntCY1, cntCY2 int
-			for _, boxid := range chain {
-				switch boxes[boxid].doubleLine {
-				case 1:
-					sumH += float64(boxes[boxid].h)
-					cntH++
-					sumCY1 += float64(boxes[boxid].cy)
-					cntCY1++
-				case 2:
-					sumH += float64(boxes[boxid].h)
-					cntH++
-					sumCY2 += float64(boxes[boxid].cy)
-					cntCY2++
-				}
-			}
-			if cntH > 0 {
-				hS := float32(sumH / float64(cntH))
-				cy1S := float32(-1)
-				if cntCY1 > 0 {
-					cy1S = float32(sumCY1 / float64(cntCY1))
-				}
-				cy2S := float32(-1)
-				if cntCY2 > 0 {
-					cy2S = float32(sumCY2 / float64(cntCY2))
-				}
-				splitCount := 0
-				for _, boxid := range chain {
-					if (boxes[boxid].subtype & (2 + 4)) == (2 + 4) {
-						continue
-					}
-					if boxes[boxid].doubleLine > 0 {
-						splitCount++
-					}
-					if splitCount > 1 && boxes[boxid].doubleLine == 0 {
-						switch {
-						case float32(math.Abs(float64(boxes[boxid].cy-cy1S))) < hS/5:
-							boxes[boxid].doubleLine = 1
-						case float32(math.Abs(float64(boxes[boxid].cy-cy2S))) < hS/5:
-							boxes[boxid].doubleLine = 2
-						default:
-							splitCount = 0
-						}
-					}
-				}
-			}
+		if math.Abs(float64(float32(boxes[chain[0]].direction))) < math.Pi/4 {
+			markDoubleLine3Hori(chain, boxes)
 		} else {
-			// Vertical
-			lastSY := float32(-1)
-			lastEY := float32(-1)
-			lastIdx := -1
-			for _, boxid := range chain {
-				if (boxes[boxid].subtype & (2 + 4)) == (2 + 4) {
-					continue
-				}
-				cy := boxes[boxid].cy
-				h := boxes[boxid].h
-				miny := max(lastSY, cy-h/2)
-				maxy := min(lastEY, cy+h/2)
-				if lastIdx >= 0 {
-					if miny < maxy && float64(maxy-miny) > float64(h)*0.2 {
-						if boxes[lastIdx].cx > boxes[boxid].cx {
-							if boxes[boxid].cx+boxes[boxid].w/2*0.75 < boxes[lastIdx].cx-boxes[lastIdx].w/2*0.75 {
-								boxes[lastIdx].doubleLine = 1
-								boxes[boxid].doubleLine = 2
-							}
-						} else {
-							if boxes[lastIdx].cx+boxes[lastIdx].w/2*0.75 < boxes[boxid].cx-boxes[boxid].w/2*0.75 {
-								boxes[lastIdx].doubleLine = 2
-								boxes[boxid].doubleLine = 1
-							}
-						}
-					}
-				}
-				lastSY = cy - h/2
-				lastEY = cy + h/2
-				lastIdx = boxid
-			}
-
-			var sumW, sumS float64
-			var cntW int
-			var sumCX1, sumCX2 float64
-			var cntCX1, cntCX2 int
-			for _, boxid := range chain {
-				switch boxes[boxid].doubleLine {
-				case 1:
-					sumW += float64(boxes[boxid].w)
-					sumS += float64(max(boxes[boxid].h, boxes[boxid].w))
-					cntW++
-					sumCX1 += float64(boxes[boxid].cx)
-					cntCX1++
-				case 2:
-					sumW += float64(boxes[boxid].w)
-					sumS += float64(max(boxes[boxid].h, boxes[boxid].w))
-					cntW++
-					sumCX2 += float64(boxes[boxid].cx)
-					cntCX2++
-				}
-			}
-			if cntW > 0 {
-				wS := float32(sumW / float64(cntW))
-				sS := float32(sumS / float64(cntW))
-				cx1S := float32(-1)
-				if cntCX1 > 0 {
-					cx1S = float32(sumCX1 / float64(cntCX1))
-				}
-				cx2S := float32(-1)
-				if cntCX2 > 0 {
-					cx2S = float32(sumCX2 / float64(cntCX2))
-				}
-				splitCount := 0
-				for _, boxid := range chain {
-					if (boxes[boxid].subtype & (2 + 4)) == (2 + 4) {
-						continue
-					}
-					if boxes[boxid].doubleLine > 0 {
-						splitCount++
-					} else if splitCount > 2 {
-						if float64(max(boxes[boxid].h, boxes[boxid].w)) > float64(sS)*1.5 {
-							splitCount = 0
-							continue
-						}
-						switch {
-						case boxes[boxid].cx-boxes[boxid].w/2*0.75 > cx2S+wS/2*0.75:
-							boxes[boxid].doubleLine = 1
-						case boxes[boxid].cx+boxes[boxid].w/2*0.75 < cx1S-wS/2*0.75:
-							boxes[boxid].doubleLine = 2
-						default:
-							splitCount = 0
-						}
-					}
-				}
-			}
+			markDoubleLine3Vert(chain, boxes)
 		}
 	}
 }

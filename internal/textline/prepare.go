@@ -1,5 +1,48 @@
 package textline
 
+type connFloodCtx struct {
+	w, h  int
+	immap []bool
+	idmap []int32
+	visit []uint8
+	stack []int
+}
+
+func (c *connFloodCtx) tryVisit(ni int, cid int32) {
+	if c.visit[ni] != 0 {
+		return
+	}
+	c.visit[ni] = 1
+	if c.immap[ni] {
+		c.idmap[ni] = cid
+		c.stack = append(c.stack, ni)
+	}
+}
+
+func (c *connFloodCtx) flood(start int, cid int32) {
+	c.visit[start] = 1
+	c.idmap[start] = cid
+	c.stack = append(c.stack[:0], start)
+	for len(c.stack) > 0 {
+		cur := c.stack[len(c.stack)-1]
+		c.stack = c.stack[:len(c.stack)-1]
+		cy := cur / c.w
+		cx := cur - cy*c.w
+		if cx > 0 {
+			c.tryVisit(cur-1, cid)
+		}
+		if cy > 0 {
+			c.tryVisit(cur-c.w, cid)
+		}
+		if cx+1 < c.w {
+			c.tryVisit(cur+1, cid)
+		}
+		if cy+1 < c.h {
+			c.tryVisit(cur+c.w, cid)
+		}
+	}
+}
+
 func (d *detector) searchConnection(immap []bool, idmap []int32) int {
 	w, h := d.width, d.height
 	total := w * h
@@ -11,76 +54,25 @@ func (d *detector) searchConnection(immap []bool, idmap []int32) int {
 	} else {
 		clear(d.visitBuf[:total])
 	}
-	visit := d.visitBuf[:total]
-	stack := d.dfsStack[:0]
+	fc := connFloodCtx{w: w, h: h, immap: immap, idmap: idmap, visit: d.visitBuf[:total], stack: d.dfsStack[:0]}
 
 	clusterIdx := 0
 	for y := range h {
 		row := y * w
 		for x := range w {
 			idx := row + x
-			if visit[idx] != 0 {
+			if fc.visit[idx] != 0 {
 				continue
 			}
 			if !immap[idx] {
-				visit[idx] = 1
+				fc.visit[idx] = 1
 				continue
 			}
-
-			cid := int32(clusterIdx)
-			visit[idx] = 1
-			idmap[idx] = cid
-			stack = append(stack, idx)
-			for len(stack) > 0 {
-				cur := stack[len(stack)-1]
-				stack = stack[:len(stack)-1]
-				cy := cur / w
-				cx := cur - cy*w
-				if cx > 0 {
-					ni := cur - 1
-					if visit[ni] == 0 {
-						visit[ni] = 1
-						if immap[ni] {
-							idmap[ni] = cid
-							stack = append(stack, ni)
-						}
-					}
-				}
-				if cy > 0 {
-					ni := cur - w
-					if visit[ni] == 0 {
-						visit[ni] = 1
-						if immap[ni] {
-							idmap[ni] = cid
-							stack = append(stack, ni)
-						}
-					}
-				}
-				if cx+1 < w {
-					ni := cur + 1
-					if visit[ni] == 0 {
-						visit[ni] = 1
-						if immap[ni] {
-							idmap[ni] = cid
-							stack = append(stack, ni)
-						}
-					}
-				}
-				if cy+1 < h {
-					ni := cur + w
-					if visit[ni] == 0 {
-						visit[ni] = 1
-						if immap[ni] {
-							idmap[ni] = cid
-							stack = append(stack, ni)
-						}
-					}
-				}
-			}
+			fc.flood(idx, int32(clusterIdx))
 			clusterIdx++
 		}
 	}
-	d.dfsStack = stack
+	d.dfsStack = fc.stack
 	return clusterIdx
 }
 
@@ -100,28 +92,18 @@ func (d *detector) prepareIDImage(boxes []charbox) (idImage, idImageMain []int32
 		right := int((box.cx+box.w/2)/4) + 1
 		top := int((box.cy - box.h/2) / 4)
 		bottom := int((box.cy+box.h/2)/4) + 1
-		if left < 0 || right >= w {
-			continue
-		}
-		if top < 0 || bottom >= h {
+		if left < 0 || right >= w || top < 0 || bottom >= h {
 			continue
 		}
 		isRuby := (box.subtype & (2 + 4)) == (2 + 4)
 		id := box.id
-		if !isRuby {
-			for y := top; y < bottom; y++ {
-				row := y * w
-				for x := left; x < right; x++ {
+		for y := top; y < bottom; y++ {
+			row := y * w
+			for x := left; x < right; x++ {
+				if !isRuby {
 					idImageMain[row+x] = id
-					idImage[row+x] = id
 				}
-			}
-		} else {
-			for y := top; y < bottom; y++ {
-				row := y * w
-				for x := left; x < right; x++ {
-					idImage[row+x] = id
-				}
+				idImage[row+x] = id
 			}
 		}
 	}
@@ -147,19 +129,13 @@ func (d *detector) makeLineBlocker(sepImage []float32) []bool {
 	clusterCount := d.searchConnection(lineBlocker, blockerCluster)
 	clusterWeight := make([]float64, clusterCount)
 	for i := range total {
-		id := blockerCluster[i]
-		if id < 0 {
-			continue
+		if id := blockerCluster[i]; id >= 0 {
+			clusterWeight[id] += float64(sepImage[i])
 		}
-		clusterWeight[id] += float64(sepImage[i])
 	}
 	limit := float64(sepClusterTh)
 	for i := range total {
-		id := blockerCluster[i]
-		if id < 0 {
-			continue
-		}
-		if clusterWeight[id] < limit {
+		if id := blockerCluster[i]; id >= 0 && clusterWeight[id] < limit {
 			lineBlocker[i] = false
 		}
 	}

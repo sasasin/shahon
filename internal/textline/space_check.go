@@ -39,70 +39,42 @@ func removeDupSpace(boxes []charbox) {
 	}
 }
 
+func propagateSpaceBit(boxes []charbox, boxid1, boxid2 int) {
+	b1, b2 := &boxes[boxid1], &boxes[boxid2]
+	if (b1.subtype&8) != 8 || (b2.subtype&8) == 8 {
+		return
+	}
+	if b1.block != b2.block || (b1.subtype&1) != (b2.subtype&1) {
+		return
+	}
+	if (b1.subtype & 1) == 0 {
+		allowdiff := float32(float64(min(b1.w, b2.w)) * 0.5)
+		if math.Abs(float64((b1.cx-b1.w/2)-(b2.cx-b2.w/2))) < float64(allowdiff) {
+			b2.subtype |= 8
+		}
+	} else {
+		allowdiff := float32(float64(min(b1.h, b2.h)) * 0.5)
+		if math.Abs(float64((b1.cy-b1.h/2)-(b2.cy-b2.h/2))) < float64(allowdiff) {
+			b2.subtype |= 8
+		}
+	}
+}
+
 func appendLostSpace(boxes []charbox) {
 	var headIdx []int
 	for i := range boxes {
-		if boxes[i].subidx > 0 {
-			continue
+		if boxes[i].subidx <= 0 {
+			headIdx = append(headIdx, i)
 		}
-		headIdx = append(headIdx, i)
 	}
 	if len(headIdx) < 2 {
 		return
 	}
 	for i := 0; i < len(headIdx)-1; i++ {
-		boxid1 := headIdx[i]
-		if (boxes[boxid1].subtype & 8) != 8 {
-			continue
-		}
-		boxid2 := headIdx[i+1]
-		if (boxes[boxid2].subtype & 8) == 8 {
-			continue
-		}
-		if boxes[boxid1].block != boxes[boxid2].block {
-			continue
-		}
-		if (boxes[boxid1].subtype & 1) != (boxes[boxid2].subtype & 1) {
-			continue
-		}
-		if (boxes[boxid1].subtype & 1) == 0 {
-			allowdiff := float32(float64(min(boxes[boxid1].w, boxes[boxid2].w)) * 0.5)
-			if math.Abs(float64((boxes[boxid1].cx-boxes[boxid1].w/2)-(boxes[boxid2].cx-boxes[boxid2].w/2))) < float64(allowdiff) {
-				boxes[boxid2].subtype |= 8
-			}
-		} else {
-			allowdiff := float32(float64(min(boxes[boxid1].h, boxes[boxid2].h)) * 0.5)
-			if math.Abs(float64((boxes[boxid1].cy-boxes[boxid1].h/2)-(boxes[boxid2].cy-boxes[boxid2].h/2))) < float64(allowdiff) {
-				boxes[boxid2].subtype |= 8
-			}
-		}
+		propagateSpaceBit(boxes, headIdx[i], headIdx[i+1])
 	}
 	for i := len(headIdx) - 1; i > 0; i-- {
-		boxid1 := headIdx[i]
-		if (boxes[boxid1].subtype & 8) != 8 {
-			continue
-		}
-		boxid2 := headIdx[i-1]
-		if (boxes[boxid2].subtype & 8) == 8 {
-			continue
-		}
-		if boxes[boxid1].block != boxes[boxid2].block {
-			continue
-		}
-		if (boxes[boxid1].subtype & 1) != (boxes[boxid2].subtype & 1) {
-			continue
-		}
-		if (boxes[boxid1].subtype & 1) == 0 {
-			allowdiff := float32(float64(min(boxes[boxid1].w, boxes[boxid2].w)) * 0.5)
-			if math.Abs(float64((boxes[boxid1].cx-boxes[boxid1].w/2)-(boxes[boxid2].cx-boxes[boxid2].w/2))) < float64(allowdiff) {
-				boxes[boxid2].subtype |= 8
-			}
-		} else {
-			allowdiff := float32(float64(min(boxes[boxid1].h, boxes[boxid2].h)) * 0.5)
-			if math.Abs(float64((boxes[boxid1].cy-boxes[boxid1].h/2)-(boxes[boxid2].cy-boxes[boxid2].h/2))) < float64(allowdiff) {
-				boxes[boxid2].subtype |= 8
-			}
-		}
+		propagateSpaceBit(boxes, headIdx[i], headIdx[i-1])
 	}
 }
 

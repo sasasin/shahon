@@ -5,10 +5,206 @@ import (
 	"slices"
 )
 
-func (d *detector) numberUnbind(boxes []charbox, lineBlocker []bool, nextID int) int {
+func sortBoxIDsByCYCX(ids []int, boxes []charbox) {
+	slices.SortFunc(ids, func(a, b int) int {
+		if c := cmpF32(boxes[a].cy, boxes[b].cy); c != 0 {
+			return c
+		}
+		if c := cmpF32(boxes[a].cx, boxes[b].cx); c != 0 {
+			return c
+		}
+		return a - b
+	})
+}
+
+func sortBoxIDsByCXCY(ids []int, boxes []charbox) {
+	slices.SortFunc(ids, func(a, b int) int {
+		if c := cmpF32(boxes[a].cx, boxes[b].cx); c != 0 {
+			return c
+		}
+		if c := cmpF32(boxes[a].cy, boxes[b].cy); c != 0 {
+			return c
+		}
+		return a - b
+	})
+}
+
+func appendToChainList(list [][]int, id1, id2 int) [][]int {
+	for j := range list {
+		if slices.Contains(list[j], id1) {
+			list[j] = append(list[j], id2)
+			return list
+		}
+	}
+	return append(list, []int{id1, id2})
+}
+
+func aggregateUnbindAxis(sorted []int, boxes []charbox, allowMainDiff float64, hori bool) [][]int {
+	var aggIdx [][]int
+	for i := 0; i < len(sorted)-1; i++ {
+		id1, id2 := sorted[i], sorted[i+1]
+		diff := boxes[id2].cx - boxes[id1].cx
+		if hori {
+			diff = boxes[id2].cy - boxes[id1].cy
+		}
+		s := max(max(boxes[id1].w, boxes[id1].h), max(boxes[id2].w, boxes[id2].h))
+		if float64(diff) < float64(s)*allowMainDiff {
+			aggIdx = appendToChainList(aggIdx, id1, id2)
+		}
+	}
+	return aggIdx
+}
+
+func (d *detector) pairBlockedHori(b1, b2 *charbox, boxes []charbox, lineBlocker []bool) bool {
+	bw, bh := d.width, d.height
+	x1, x2, y1, y2 := b1.cx+b1.w/2, b2.cx-b2.w/2, b1.cy, b2.cy
+	if math.Abs(float64(x1-x2)) > 0 {
+		a := (y2 - y1) / (x2 - x1)
+		for x := int(x1); float32(x) < x2; x += boxScale {
+			xi, yi := x/boxScale, int(a*(float32(x)-x1)+y1)/boxScale
+			if xi >= 0 && xi < bw && yi >= 0 && yi < bh && lineBlocker[yi*bw+xi] {
+				return true
+			}
+		}
+	}
+	minY, maxY := min(b1.cy-b1.h/2, b2.cy-b2.h/2), max(b1.cy+b1.h/2, b2.cy+b2.h/2)
+	for k := range boxes {
+		bk := &boxes[k]
+		if bk.idx >= 0 && b1.cx < bk.cx && bk.cx < b2.cx && minY < bk.cy && bk.cy < maxY {
+			return true
+		}
+	}
+	return false
+}
+
+func (d *detector) pairBlockedVert(b1, b2 *charbox, boxes []charbox, lineBlocker []bool) bool {
+	bw, bh := d.width, d.height
+	x1, x2, y1, y2 := b1.cx, b2.cx, b1.cy+b1.h/2, b2.cy-b2.h/2
+	if math.Abs(float64(y1-y2)) > 0 {
+		a := (x2 - x1) / (y2 - y1)
+		// Preserve C++ quirk: loop bound compares y < x2 (number_unbind.cpp:213).
+		for y := int(y1); float32(y) < x2; y += boxScale {
+			xi, yi := int(a*(float32(y)-y1)+x1)/boxScale, y/boxScale
+			if xi >= 0 && xi < bw && yi >= 0 && yi < bh && lineBlocker[yi*bw+xi] {
+				return true
+			}
+		}
+	}
+	minX, maxX := min(b1.cx-b1.w/2, b2.cx-b2.w/2), max(b1.cx+b1.w/2, b2.cx+b2.w/2)
+	for k := range boxes {
+		bk := &boxes[k]
+		if bk.idx >= 0 && b1.cy < bk.cy && bk.cy < b2.cy && minX < bk.cx && bk.cx < maxX {
+			return true
+		}
+	}
+	return false
+}
+
+func (d *detector) unbindPairValid(b1, b2 *charbox, boxes []charbox, lineBlocker []bool, hori bool) bool {
 	const allowMainDiff = 1.0
 	const allowSubDiff = 10.0
+	s := max(b1.w, b1.h)
+	if hori {
+		if math.Abs(float64(b2.cy-b1.cy)) > float64(s)*allowMainDiff || float64(b2.cx-b1.cx) > float64(s)*allowSubDiff {
+			return false
+		}
+		return !d.pairBlockedHori(b1, b2, boxes, lineBlocker)
+	}
+	if math.Abs(float64(b2.cx-b1.cx)) > float64(s)*allowMainDiff || float64(b2.cy-b1.cy) > float64(s)*allowSubDiff {
+		return false
+	}
+	return !d.pairBlockedVert(b1, b2, boxes, lineBlocker)
+}
 
+func (d *detector) buildUnbindChains(unbindBoxes []int, boxes []charbox, lineBlocker []bool, hori bool) [][]int {
+	const allowMainDiff = 1.0
+	sorted := slices.Clone(unbindBoxes)
+	if hori {
+		sortBoxIDsByCYCX(sorted, boxes)
+	} else {
+		sortBoxIDsByCXCY(sorted, boxes)
+	}
+	aggIdx := aggregateUnbindAxis(sorted, boxes, allowMainDiff, hori)
+	var out [][]int
+	for _, chain := range aggIdx {
+		inner := slices.Clone(chain)
+		if hori {
+			sortBoxIDsByCXCY(inner, boxes)
+		} else {
+			sortBoxIDsByCYCX(inner, boxes)
+		}
+		for i := 0; i < len(inner)-1; i++ {
+			id1, id2 := inner[i], inner[i+1]
+			if d.unbindPairValid(&boxes[id1], &boxes[id2], boxes, lineBlocker, hori) {
+				out = appendToChainList(out, id1, id2)
+			}
+		}
+	}
+	return out
+}
+
+func resolveUnbindOverlap(horiLineBoxID, vertLineBoxID [][]int) ([][]int, [][]int) {
+	var flatH, flatV []int
+	for _, ch := range horiLineBoxID {
+		flatH = append(flatH, ch...)
+	}
+	for _, ch := range vertLineBoxID {
+		flatV = append(flatV, ch...)
+	}
+	slices.Sort(flatH)
+	slices.Sort(flatV)
+	var dupBox []int
+	for ih, iv := 0, 0; ih < len(flatH) && iv < len(flatV); {
+		switch {
+		case flatH[ih] < flatV[iv]:
+			ih++
+		case flatH[ih] > flatV[iv]:
+			iv++
+		default:
+			dupBox = append(dupBox, flatH[ih])
+			ih++
+			iv++
+		}
+	}
+	for _, dupID := range dupBox {
+		hi := slices.IndexFunc(horiLineBoxID, func(ch []int) bool { return slices.Contains(ch, dupID) })
+		if hi < 0 {
+			continue
+		}
+		vi := slices.IndexFunc(vertLineBoxID, func(ch []int) bool { return slices.Contains(ch, dupID) })
+		if vi < 0 {
+			continue
+		}
+		if len(horiLineBoxID[hi]) >= len(vertLineBoxID[vi]) {
+			vertLineBoxID = slices.Delete(vertLineBoxID, vi, vi+1)
+		} else {
+			horiLineBoxID = slices.Delete(horiLineBoxID, hi, hi+1)
+		}
+	}
+	return horiLineBoxID, vertLineBoxID
+}
+
+func assignUnbindChains(boxes []charbox, chains [][]int, nextID int, vert bool) int {
+	for _, ch := range chains {
+		lineIdx := int32(nextID)
+		nextID++
+		for subidx, boxid := range ch {
+			b := &boxes[boxid]
+			b.idx = lineIdx
+			b.subidx = int32(subidx)
+			if vert {
+				b.subtype |= 1
+				b.direction = math.Pi / 2
+			} else {
+				b.subtype &^= 1
+				b.direction = 0
+			}
+		}
+	}
+	return nextID
+}
+
+func (d *detector) numberUnbind(boxes []charbox, lineBlocker []bool, nextID int) int {
 	var unbindBoxes []int
 	for i := range boxes {
 		if boxes[i].idx < 0 {
@@ -19,350 +215,13 @@ func (d *detector) numberUnbind(boxes []charbox, lineBlocker []bool, nextID int)
 		return nextID
 	}
 	d.logf("number_unbind %d\n", len(unbindBoxes))
-
-	bw, bh := d.width, d.height
 	if len(unbindBoxes) > 1 {
-		// Horizontal candidate chains
-		var horiLineBoxID [][]int
-		sortedCY := slices.Clone(unbindBoxes)
-		slices.SortFunc(sortedCY, func(a, b int) int {
-			ay, by := boxes[a].cy, boxes[b].cy
-			if ay < by {
-				return -1
-			}
-			if ay > by {
-				return 1
-			}
-			ax, bx := boxes[a].cx, boxes[b].cx
-			if ax < bx {
-				return -1
-			}
-			if ax > bx {
-				return 1
-			}
-			return a - b
-		})
-
-		var aggIdx [][]int
-		for i := 0; i < len(sortedCY)-1; i++ {
-			id1, id2 := sortedCY[i], sortedCY[i+1]
-			diffCY := boxes[id2].cy - boxes[id1].cy
-			s1 := max(boxes[id1].w, boxes[id1].h)
-			s2 := max(boxes[id2].w, boxes[id2].h)
-			s := max(s1, s2)
-			if float64(diffCY) < float64(s)*allowMainDiff {
-				chainIdx := -1
-				for j := range aggIdx {
-					if slices.Contains(aggIdx[j], id1) {
-						chainIdx = j
-						break
-					}
-				}
-				if chainIdx < 0 {
-					aggIdx = append(aggIdx, []int{id1, id2})
-				} else {
-					aggIdx[chainIdx] = append(aggIdx[chainIdx], id2)
-				}
-			}
-		}
-
-		for _, chain := range aggIdx {
-			sortedCX := slices.Clone(chain)
-			slices.SortFunc(sortedCX, func(a, b int) int {
-				ax, bx := boxes[a].cx, boxes[b].cx
-				if ax < bx {
-					return -1
-				}
-				if ax > bx {
-					return 1
-				}
-				ay, by := boxes[a].cy, boxes[b].cy
-				if ay < by {
-					return -1
-				}
-				if ay > by {
-					return 1
-				}
-				return a - b
-			})
-			for i := 0; i < len(sortedCX)-1; i++ {
-				id1, id2 := sortedCX[i], sortedCX[i+1]
-				b1, b2 := &boxes[id1], &boxes[id2]
-				diffCX := b2.cx - b1.cx
-				diffCY := b2.cy - b1.cy
-				s := max(b1.w, b1.h)
-				if math.Abs(float64(diffCY)) > float64(s)*allowMainDiff {
-					continue
-				}
-				if float64(diffCX) > float64(s)*allowSubDiff {
-					continue
-				}
-
-				x1 := b1.cx + b1.w/2
-				x2 := b2.cx - b2.w/2
-				y1 := b1.cy
-				y2 := b2.cy
-				blocked := false
-				if math.Abs(float64(x1-x2)) > 0 {
-					a := (y2 - y1) / (x2 - x1)
-					for x := int(x1); float32(x) < x2; x += boxScale {
-						y := a*(float32(x)-x1) + y1
-						xi := x / boxScale
-						yi := int(y) / boxScale
-						if xi < 0 || xi >= bw || yi < 0 || yi >= bh {
-							continue
-						}
-						if lineBlocker[yi*bw+xi] {
-							blocked = true
-							break
-						}
-					}
-				}
-				if blocked {
-					continue
-				}
-
-				minY := min(b1.cy-b1.h/2, b2.cy-b2.h/2)
-				maxY := max(b1.cy+b1.h/2, b2.cy+b2.h/2)
-				for k := range boxes {
-					bk := &boxes[k]
-					if bk.idx < 0 {
-						continue
-					}
-					if b1.cx < bk.cx && bk.cx < b2.cx && minY < bk.cy && bk.cy < maxY {
-						blocked = true
-						break
-					}
-				}
-				if blocked {
-					continue
-				}
-
-				chainIdx := -1
-				for j := range horiLineBoxID {
-					if slices.Contains(horiLineBoxID[j], id1) {
-						chainIdx = j
-						break
-					}
-				}
-				if chainIdx < 0 {
-					horiLineBoxID = append(horiLineBoxID, []int{id1, id2})
-				} else {
-					horiLineBoxID[chainIdx] = append(horiLineBoxID[chainIdx], id2)
-				}
-			}
-		}
-
-		// Vertical candidate chains
-		var vertLineBoxID [][]int
-		sortedCX := slices.Clone(unbindBoxes)
-		slices.SortFunc(sortedCX, func(a, b int) int {
-			ax, bx := boxes[a].cx, boxes[b].cx
-			if ax < bx {
-				return -1
-			}
-			if ax > bx {
-				return 1
-			}
-			ay, by := boxes[a].cy, boxes[b].cy
-			if ay < by {
-				return -1
-			}
-			if ay > by {
-				return 1
-			}
-			return a - b
-		})
-
-		aggIdx = aggIdx[:0]
-		for i := 0; i < len(sortedCX)-1; i++ {
-			id1, id2 := sortedCX[i], sortedCX[i+1]
-			diffCX := boxes[id2].cx - boxes[id1].cx
-			s1 := max(boxes[id1].w, boxes[id1].h)
-			s2 := max(boxes[id2].w, boxes[id2].h)
-			s := max(s1, s2)
-			if float64(diffCX) < float64(s)*allowMainDiff {
-				chainIdx := -1
-				for j := range aggIdx {
-					if slices.Contains(aggIdx[j], id1) {
-						chainIdx = j
-						break
-					}
-				}
-				if chainIdx < 0 {
-					aggIdx = append(aggIdx, []int{id1, id2})
-				} else {
-					aggIdx[chainIdx] = append(aggIdx[chainIdx], id2)
-				}
-			}
-		}
-
-		for _, chain := range aggIdx {
-			sortedCY2 := slices.Clone(chain)
-			slices.SortFunc(sortedCY2, func(a, b int) int {
-				ay, by := boxes[a].cy, boxes[b].cy
-				if ay < by {
-					return -1
-				}
-				if ay > by {
-					return 1
-				}
-				ax, bx := boxes[a].cx, boxes[b].cx
-				if ax < bx {
-					return -1
-				}
-				if ax > bx {
-					return 1
-				}
-				return a - b
-			})
-			for i := 0; i < len(sortedCY2)-1; i++ {
-				id1, id2 := sortedCY2[i], sortedCY2[i+1]
-				b1, b2 := &boxes[id1], &boxes[id2]
-				diffCX := b2.cx - b1.cx
-				diffCY := b2.cy - b1.cy
-				s := max(b1.w, b1.h)
-				if math.Abs(float64(diffCX)) > float64(s)*allowMainDiff {
-					continue
-				}
-				if float64(diffCY) > float64(s)*allowSubDiff {
-					continue
-				}
-
-				x1 := b1.cx
-				x2 := b2.cx
-				y1 := b1.cy + b1.h/2
-				y2 := b2.cy - b2.h/2
-				blocked := false
-				if math.Abs(float64(y1-y2)) > 0 {
-					a := (x2 - x1) / (y2 - y1)
-					// Preserve C++ quirk: loop bound compares y < x2 (number_unbind.cpp:213).
-					for y := int(y1); float32(y) < x2; y += boxScale {
-						x := a*(float32(y)-y1) + x1
-						xi := int(x) / boxScale
-						yi := y / boxScale
-						if xi < 0 || xi >= bw || yi < 0 || yi >= bh {
-							continue
-						}
-						if lineBlocker[yi*bw+xi] {
-							blocked = true
-							break
-						}
-					}
-				}
-				if blocked {
-					continue
-				}
-
-				minX := min(b1.cx-b1.w/2, b2.cx-b2.w/2)
-				maxX := max(b1.cx+b1.w/2, b2.cx+b2.w/2)
-				for k := range boxes {
-					bk := &boxes[k]
-					if bk.idx < 0 {
-						continue
-					}
-					if b1.cy < bk.cy && bk.cy < b2.cy && minX < bk.cx && bk.cx < maxX {
-						blocked = true
-						break
-					}
-				}
-				if blocked {
-					continue
-				}
-
-				chainIdx := -1
-				for j := range vertLineBoxID {
-					if slices.Contains(vertLineBoxID[j], id1) {
-						chainIdx = j
-						break
-					}
-				}
-				if chainIdx < 0 {
-					vertLineBoxID = append(vertLineBoxID, []int{id1, id2})
-				} else {
-					vertLineBoxID[chainIdx] = append(vertLineBoxID[chainIdx], id2)
-				}
-			}
-		}
-
-		// Resolve horizontal/vertical overlap by keeping the longer chain.
-		var flatH, flatV []int
-		for _, ch := range horiLineBoxID {
-			flatH = append(flatH, ch...)
-		}
-		for _, ch := range vertLineBoxID {
-			flatV = append(flatV, ch...)
-		}
-		slices.Sort(flatH)
-		slices.Sort(flatV)
-		var dupBox []int
-		ih, iv := 0, 0
-		for ih < len(flatH) && iv < len(flatV) {
-			switch {
-			case flatH[ih] < flatV[iv]:
-				ih++
-			case flatH[ih] > flatV[iv]:
-				iv++
-			default:
-				dupBox = append(dupBox, flatH[ih])
-				ih++
-				iv++
-			}
-		}
-		for _, dupID := range dupBox {
-			hi := -1
-			for i := range horiLineBoxID {
-				if slices.Contains(horiLineBoxID[i], dupID) {
-					hi = i
-					break
-				}
-			}
-			if hi < 0 {
-				continue
-			}
-			vi := -1
-			for i := range vertLineBoxID {
-				if slices.Contains(vertLineBoxID[i], dupID) {
-					vi = i
-					break
-				}
-			}
-			if vi < 0 {
-				continue
-			}
-			if len(horiLineBoxID[hi]) >= len(vertLineBoxID[vi]) {
-				vertLineBoxID = slices.Delete(vertLineBoxID, vi, vi+1)
-			} else {
-				horiLineBoxID = slices.Delete(horiLineBoxID, hi, hi+1)
-			}
-		}
-
-		for _, ch := range horiLineBoxID {
-			lineIdx := int32(nextID)
-			nextID++
-			subidx := int32(0)
-			for _, boxid := range ch {
-				boxes[boxid].idx = lineIdx
-				boxes[boxid].subidx = subidx
-				boxes[boxid].subtype &^= 1
-				boxes[boxid].direction = 0
-				subidx++
-			}
-		}
-		for _, ch := range vertLineBoxID {
-			lineIdx := int32(nextID)
-			nextID++
-			subidx := int32(0)
-			for _, boxid := range ch {
-				boxes[boxid].idx = lineIdx
-				boxes[boxid].subidx = subidx
-				boxes[boxid].subtype |= 1
-				boxes[boxid].direction = math.Pi / 2
-				subidx++
-			}
-		}
+		hori := d.buildUnbindChains(unbindBoxes, boxes, lineBlocker, true)
+		vert := d.buildUnbindChains(unbindBoxes, boxes, lineBlocker, false)
+		hori, vert = resolveUnbindOverlap(hori, vert)
+		nextID = assignUnbindChains(boxes, hori, nextID, false)
+		nextID = assignUnbindChains(boxes, vert, nextID, true)
 	}
-
 	direction := 0
 	for i := range boxes {
 		if boxes[i].idx < 0 {
@@ -374,20 +233,20 @@ func (d *detector) numberUnbind(boxes []charbox, lineBlocker []bool, nextID int)
 			direction--
 		}
 	}
-
 	// Preserve C++ quirk: direction < 0 -> horizontal, else -> vertical (number_unbind.cpp:339-349).
 	for _, boxid := range unbindBoxes {
-		if boxes[boxid].idx < 0 {
-			boxes[boxid].idx = int32(nextID)
-			nextID++
-			boxes[boxid].subidx = 0
-			if direction < 0 {
-				boxes[boxid].subtype &^= 1
-				boxes[boxid].direction = 0
-			} else {
-				boxes[boxid].subtype |= 1
-				boxes[boxid].direction = math.Pi / 2
-			}
+		if boxes[boxid].idx >= 0 {
+			continue
+		}
+		boxes[boxid].idx = int32(nextID)
+		nextID++
+		boxes[boxid].subidx = 0
+		if direction < 0 {
+			boxes[boxid].subtype &^= 1
+			boxes[boxid].direction = 0
+		} else {
+			boxes[boxid].subtype |= 1
+			boxes[boxid].direction = math.Pi / 2
 		}
 	}
 	return nextID
