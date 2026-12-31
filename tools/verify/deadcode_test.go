@@ -194,8 +194,8 @@ func countPipelineDispatchRefs(engineDir string) (map[string]int, error) {
 			if !ok || fd.Body == nil {
 				continue
 			}
-			// Skip constructor and destructor so only actual dispatch/runtime usage counts.
-			if fd.Name.Name == "NewPipelines" || (fd.Name.Name == "Close" && fd.Recv != nil) {
+			// Skip constructors, init helpers, and destructor so only actual dispatch/runtime usage counts.
+			if fd.Name.Name == "NewPipelines" || strings.HasPrefix(fd.Name.Name, "initPipelines") || (fd.Name.Name == "Close" && fd.Recv != nil) {
 				continue
 			}
 			ast.Inspect(fd.Body, func(n ast.Node) bool {
