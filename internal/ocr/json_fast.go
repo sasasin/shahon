@@ -12,62 +12,48 @@ import (
 
 const hexLower = "0123456789abcdef"
 
+func appendEscapedASCII(dst []byte, b byte) []byte {
+	switch b {
+	case '\\', '"':
+		return append(dst, '\\', b)
+	case '\n':
+		return append(dst, '\\', 'n')
+	case '\r':
+		return append(dst, '\\', 'r')
+	case '\t':
+		return append(dst, '\\', 't')
+	default:
+		return append(dst, '\\', 'u', '0', '0', hexLower[b>>4], hexLower[b&0xF])
+	}
+}
+
 // appendJSONString appends s encoded as a JSON string matching encoding/json with SetEscapeHTML(false).
 func appendJSONString(dst []byte, s string) []byte {
 	dst = append(dst, '"')
 	start := 0
 	for i := 0; i < len(s); {
-		b := s[i]
-		if b < utf8.RuneSelf {
+		if b := s[i]; b < utf8.RuneSelf {
 			if b >= 0x20 && b != '\\' && b != '"' {
 				i++
 				continue
 			}
-			if start < i {
-				dst = append(dst, s[start:i]...)
-			}
-			switch b {
-			case '\\', '"':
-				dst = append(dst, '\\', b)
-			case '\n':
-				dst = append(dst, '\\', 'n')
-			case '\r':
-				dst = append(dst, '\\', 'r')
-			case '\t':
-				dst = append(dst, '\\', 't')
-			default:
-				dst = append(dst, '\\', 'u', '0', '0', hexLower[b>>4], hexLower[b&0xF])
-			}
+			dst = appendEscapedASCII(append(dst, s[start:i]...), b)
 			i++
 			start = i
 			continue
 		}
 		c, size := utf8.DecodeRuneInString(s[i:])
-		if c == utf8.RuneError && size == 1 {
-			if start < i {
-				dst = append(dst, s[start:i]...)
-			}
-			dst = append(dst, "\xef\xbf\xbd"...)
-			i += size
-			start = i
-			continue
-		}
-		if c == '\u2028' || c == '\u2029' {
-			if start < i {
-				dst = append(dst, s[start:i]...)
-			}
-			dst = append(dst, `\u202`...)
-			dst = append(dst, hexLower[c&0xF])
-			i += size
-			start = i
-			continue
+		switch {
+		case c == utf8.RuneError && size == 1:
+			dst = append(append(dst, s[start:i]...), "\xef\xbf\xbd"...)
+			start = i + size
+		case c == '\u2028' || c == '\u2029':
+			dst = append(append(append(dst, s[start:i]...), `\u202`...), hexLower[c&0xF])
+			start = i + size
 		}
 		i += size
 	}
-	if start < len(s) {
-		dst = append(dst, s[start:]...)
-	}
-	return append(dst, '"')
+	return append(append(dst, s[start:]...), '"')
 }
 
 // appendJSONFloat32 matches Go encoding/json float32 formatting exactly.
@@ -92,10 +78,132 @@ func appendJSONFloat32(dst []byte, f float32) ([]byte, bool) {
 	return dst, true
 }
 
-func marshalResultPretty(res *Result) ([]byte, error) {
-	est := 64 + len(res.Block)*96 + len(res.Box)*160 + len(res.Line)*128 + len(res.Text)
-	buf := make([]byte, 0, est)
+func appendF32Field(dst []byte, sep string, v float32) ([]byte, bool) {
+	dst = append(dst, sep...)
+	return appendJSONFloat32(dst, v)
+}
 
+func appendBlocksJSON(buf []byte, blocks []BlockInfo) ([]byte, bool) {
+	if blocks == nil {
+		return append(buf, "null"...), true
+	}
+	if len(blocks) == 0 {
+		return append(buf, "[]"...), true
+	}
+	buf = append(buf, "[\n"...)
+	var ok bool
+	for i := range blocks {
+		blk := &blocks[i]
+		buf = strconv.AppendInt(append(buf, "    {\n      \"blockidx\": "...), int64(blk.BlockIdx), 10)
+		buf = appendJSONString(append(buf, ",\n      \"text\": "...), blk.Text)
+		buf = strconv.AppendInt(append(buf, ",\n      \"vertical\": "...), int64(blk.Vertical), 10)
+		if buf, ok = appendF32Field(buf, ",\n      \"x1\": ", blk.X1); !ok {
+			return nil, false
+		}
+		if buf, ok = appendF32Field(buf, ",\n      \"x2\": ", blk.X2); !ok {
+			return nil, false
+		}
+		if buf, ok = appendF32Field(buf, ",\n      \"y1\": ", blk.Y1); !ok {
+			return nil, false
+		}
+		if buf, ok = appendF32Field(buf, ",\n      \"y2\": ", blk.Y2); !ok {
+			return nil, false
+		}
+		if blk.Folio != "" {
+			buf = appendJSONString(append(buf, ",\n      \"folio\": "...), blk.Folio)
+		}
+		buf = append(buf, "\n    }"...)
+		if i+1 < len(blocks) {
+			buf = append(buf, ',')
+		}
+		buf = append(buf, '\n')
+	}
+	return append(buf, "  ]"...), true
+}
+
+func appendBoxesJSON(buf []byte, boxes []BoxInfo) ([]byte, bool) {
+	if boxes == nil {
+		return append(buf, "null"...), true
+	}
+	if len(boxes) == 0 {
+		return append(buf, "[]"...), true
+	}
+	buf = append(buf, "[\n"...)
+	var ok bool
+	for i := range boxes {
+		bx := &boxes[i]
+		buf = strconv.AppendInt(append(buf, "    {\n      \"blockidx\": "...), int64(bx.BlockIdx), 10)
+		buf = strconv.AppendInt(append(buf, ",\n      \"lineidx\": "...), int64(bx.LineIdx), 10)
+		buf = strconv.AppendInt(append(buf, ",\n      \"subidx\": "...), int64(bx.SubIdx), 10)
+		buf = appendJSONString(append(buf, ",\n      \"text\": "...), bx.Text)
+		buf = strconv.AppendInt(append(buf, ",\n      \"vertical\": "...), int64(bx.Vertical), 10)
+		if buf, ok = appendF32Field(buf, ",\n      \"cx\": ", bx.CX); !ok {
+			return nil, false
+		}
+		if buf, ok = appendF32Field(buf, ",\n      \"cy\": ", bx.CY); !ok {
+			return nil, false
+		}
+		if buf, ok = appendF32Field(buf, ",\n      \"w\": ", bx.W); !ok {
+			return nil, false
+		}
+		if buf, ok = appendF32Field(buf, ",\n      \"h\": ", bx.H); !ok {
+			return nil, false
+		}
+		buf = strconv.AppendInt(append(buf, ",\n      \"ruby\": "...), int64(bx.Ruby), 10)
+		buf = strconv.AppendInt(append(buf, ",\n      \"rubybase\": "...), int64(bx.RubyBase), 10)
+		buf = strconv.AppendInt(append(buf, ",\n      \"emphasis\": "...), int64(bx.Emphasis), 10)
+		if bx.Folio != "" {
+			buf = appendJSONString(append(buf, ",\n      \"folio\": "...), bx.Folio)
+		}
+		buf = append(buf, "\n    }"...)
+		if i+1 < len(boxes) {
+			buf = append(buf, ',')
+		}
+		buf = append(buf, '\n')
+	}
+	return append(buf, "  ]"...), true
+}
+
+func appendLinesJSON(buf []byte, lines []LineInfo) ([]byte, bool) {
+	if lines == nil {
+		return append(buf, "null"...), true
+	}
+	if len(lines) == 0 {
+		return append(buf, "[]"...), true
+	}
+	buf = append(buf, "[\n"...)
+	var ok bool
+	for i := range lines {
+		ln := &lines[i]
+		buf = strconv.AppendInt(append(buf, "    {\n      \"blockidx\": "...), int64(ln.BlockIdx), 10)
+		buf = strconv.AppendInt(append(buf, ",\n      \"lineidx\": "...), int64(ln.LineIdx), 10)
+		buf = appendJSONString(append(buf, ",\n      \"text\": "...), ln.Text)
+		buf = strconv.AppendInt(append(buf, ",\n      \"vertical\": "...), int64(ln.Vertical), 10)
+		if buf, ok = appendF32Field(buf, ",\n      \"x1\": ", ln.X1); !ok {
+			return nil, false
+		}
+		if buf, ok = appendF32Field(buf, ",\n      \"x2\": ", ln.X2); !ok {
+			return nil, false
+		}
+		if buf, ok = appendF32Field(buf, ",\n      \"y1\": ", ln.Y1); !ok {
+			return nil, false
+		}
+		if buf, ok = appendF32Field(buf, ",\n      \"y2\": ", ln.Y2); !ok {
+			return nil, false
+		}
+		if ln.Folio != "" {
+			buf = appendJSONString(append(buf, ",\n      \"folio\": "...), ln.Folio)
+		}
+		buf = append(buf, "\n    }"...)
+		if i+1 < len(lines) {
+			buf = append(buf, ',')
+		}
+		buf = append(buf, '\n')
+	}
+	return append(buf, "  ]"...), true
+}
+
+func marshalResultPretty(res *Result) ([]byte, error) {
 	fallback := func() ([]byte, error) {
 		var b bytes.Buffer
 		enc := json.NewEncoder(&b)
@@ -109,159 +217,20 @@ func marshalResultPretty(res *Result) ([]byte, error) {
 	if res == nil {
 		return fallback()
 	}
-
+	est := 64 + len(res.Block)*96 + len(res.Box)*160 + len(res.Line)*128 + len(res.Text)
+	buf := make([]byte, 0, est)
 	var ok bool
-	buf = append(buf, "{\n  \"block\": "...)
-	switch {
-	case res.Block == nil:
-		buf = append(buf, "null"...)
-	case len(res.Block) == 0:
-		buf = append(buf, "[]"...)
-	default:
-		buf = append(buf, "[\n"...)
-		for i := range res.Block {
-			blk := &res.Block[i]
-			buf = append(buf, "    {\n      \"blockidx\": "...)
-			buf = strconv.AppendInt(buf, int64(blk.BlockIdx), 10)
-			buf = append(buf, ",\n      \"text\": "...)
-			buf = appendJSONString(buf, blk.Text)
-			buf = append(buf, ",\n      \"vertical\": "...)
-			buf = strconv.AppendInt(buf, int64(blk.Vertical), 10)
-			buf = append(buf, ",\n      \"x1\": "...)
-			if buf, ok = appendJSONFloat32(buf, blk.X1); !ok {
-				return fallback()
-			}
-			buf = append(buf, ",\n      \"x2\": "...)
-			if buf, ok = appendJSONFloat32(buf, blk.X2); !ok {
-				return fallback()
-			}
-			buf = append(buf, ",\n      \"y1\": "...)
-			if buf, ok = appendJSONFloat32(buf, blk.Y1); !ok {
-				return fallback()
-			}
-			buf = append(buf, ",\n      \"y2\": "...)
-			if buf, ok = appendJSONFloat32(buf, blk.Y2); !ok {
-				return fallback()
-			}
-			if blk.Folio != "" {
-				buf = append(buf, ",\n      \"folio\": "...)
-				buf = appendJSONString(buf, blk.Folio)
-			}
-			buf = append(buf, "\n    }"...)
-			if i+1 < len(res.Block) {
-				buf = append(buf, ',')
-			}
-			buf = append(buf, '\n')
-		}
-		buf = append(buf, "  ]"...)
+	if buf, ok = appendBlocksJSON(append(buf, "{\n  \"block\": "...), res.Block); !ok {
+		return fallback()
 	}
-
-	buf = append(buf, ",\n  \"box\": "...)
-	switch {
-	case res.Box == nil:
-		buf = append(buf, "null"...)
-	case len(res.Box) == 0:
-		buf = append(buf, "[]"...)
-	default:
-		buf = append(buf, "[\n"...)
-		for i := range res.Box {
-			bx := &res.Box[i]
-			buf = append(buf, "    {\n      \"blockidx\": "...)
-			buf = strconv.AppendInt(buf, int64(bx.BlockIdx), 10)
-			buf = append(buf, ",\n      \"lineidx\": "...)
-			buf = strconv.AppendInt(buf, int64(bx.LineIdx), 10)
-			buf = append(buf, ",\n      \"subidx\": "...)
-			buf = strconv.AppendInt(buf, int64(bx.SubIdx), 10)
-			buf = append(buf, ",\n      \"text\": "...)
-			buf = appendJSONString(buf, bx.Text)
-			buf = append(buf, ",\n      \"vertical\": "...)
-			buf = strconv.AppendInt(buf, int64(bx.Vertical), 10)
-			buf = append(buf, ",\n      \"cx\": "...)
-			if buf, ok = appendJSONFloat32(buf, bx.CX); !ok {
-				return fallback()
-			}
-			buf = append(buf, ",\n      \"cy\": "...)
-			if buf, ok = appendJSONFloat32(buf, bx.CY); !ok {
-				return fallback()
-			}
-			buf = append(buf, ",\n      \"w\": "...)
-			if buf, ok = appendJSONFloat32(buf, bx.W); !ok {
-				return fallback()
-			}
-			buf = append(buf, ",\n      \"h\": "...)
-			if buf, ok = appendJSONFloat32(buf, bx.H); !ok {
-				return fallback()
-			}
-			buf = append(buf, ",\n      \"ruby\": "...)
-			buf = strconv.AppendInt(buf, int64(bx.Ruby), 10)
-			buf = append(buf, ",\n      \"rubybase\": "...)
-			buf = strconv.AppendInt(buf, int64(bx.RubyBase), 10)
-			buf = append(buf, ",\n      \"emphasis\": "...)
-			buf = strconv.AppendInt(buf, int64(bx.Emphasis), 10)
-			if bx.Folio != "" {
-				buf = append(buf, ",\n      \"folio\": "...)
-				buf = appendJSONString(buf, bx.Folio)
-			}
-			buf = append(buf, "\n    }"...)
-			if i+1 < len(res.Box) {
-				buf = append(buf, ',')
-			}
-			buf = append(buf, '\n')
-		}
-		buf = append(buf, "  ]"...)
+	if buf, ok = appendBoxesJSON(append(buf, ",\n  \"box\": "...), res.Box); !ok {
+		return fallback()
 	}
-
-	buf = append(buf, ",\n  \"line\": "...)
-	switch {
-	case res.Line == nil:
-		buf = append(buf, "null"...)
-	case len(res.Line) == 0:
-		buf = append(buf, "[]"...)
-	default:
-		buf = append(buf, "[\n"...)
-		for i := range res.Line {
-			ln := &res.Line[i]
-			buf = append(buf, "    {\n      \"blockidx\": "...)
-			buf = strconv.AppendInt(buf, int64(ln.BlockIdx), 10)
-			buf = append(buf, ",\n      \"lineidx\": "...)
-			buf = strconv.AppendInt(buf, int64(ln.LineIdx), 10)
-			buf = append(buf, ",\n      \"text\": "...)
-			buf = appendJSONString(buf, ln.Text)
-			buf = append(buf, ",\n      \"vertical\": "...)
-			buf = strconv.AppendInt(buf, int64(ln.Vertical), 10)
-			buf = append(buf, ",\n      \"x1\": "...)
-			if buf, ok = appendJSONFloat32(buf, ln.X1); !ok {
-				return fallback()
-			}
-			buf = append(buf, ",\n      \"x2\": "...)
-			if buf, ok = appendJSONFloat32(buf, ln.X2); !ok {
-				return fallback()
-			}
-			buf = append(buf, ",\n      \"y1\": "...)
-			if buf, ok = appendJSONFloat32(buf, ln.Y1); !ok {
-				return fallback()
-			}
-			buf = append(buf, ",\n      \"y2\": "...)
-			if buf, ok = appendJSONFloat32(buf, ln.Y2); !ok {
-				return fallback()
-			}
-			if ln.Folio != "" {
-				buf = append(buf, ",\n      \"folio\": "...)
-				buf = appendJSONString(buf, ln.Folio)
-			}
-			buf = append(buf, "\n    }"...)
-			if i+1 < len(res.Line) {
-				buf = append(buf, ',')
-			}
-			buf = append(buf, '\n')
-		}
-		buf = append(buf, "  ]"...)
+	if buf, ok = appendLinesJSON(append(buf, ",\n  \"line\": "...), res.Line); !ok {
+		return fallback()
 	}
-
-	buf = append(buf, ",\n  \"text\": "...)
-	buf = appendJSONString(buf, res.Text)
-	buf = append(buf, "\n}\n"...)
-	return buf, nil
+	buf = appendJSONString(append(buf, ",\n  \"text\": "...), res.Text)
+	return append(buf, "\n}\n"...), nil
 }
 
 // WriteJSON writes res as formatted UTF-8 JSON without HTML escaping.
