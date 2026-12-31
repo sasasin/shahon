@@ -7,7 +7,7 @@ import (
 
 func TestFP8E4M3RoundTrip(t *testing.T) {
 	// Verify all finite encodings round-trip cleanly.
-	for i := 0; i < 256; i++ {
+	for i := range 256 {
 		b := uint8(i)
 		if b == 0x7F || b == 0xFF {
 			continue // NaN
@@ -40,8 +40,8 @@ func TestPackMatrixFP8PerCol(t *testing.T) {
 	if len(raw) != 16 || len(sc) != 4 {
 		t.Fatalf("unexpected lens raw=%d sc=%d", len(raw), len(sc))
 	}
-	for r := 0; r < 2; r++ {
-		for c := 0; c < 3; c++ {
+	for r := range 2 {
+		for c := range 3 {
 			got := fp8E4M3ToFloat32(raw[r*4+c]) * sc[c]
 			want := src[r*3+c]
 			if math.Abs(float64(got-want)) > math.Abs(float64(want))*0.07+1e-5 {

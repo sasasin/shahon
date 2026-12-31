@@ -66,7 +66,7 @@ func parseTIFFOrientation(tiff []byte) int {
 	}
 	count := int(bo.Uint16(tiff[ifdOff : ifdOff+2]))
 	off := ifdOff + 2
-	for i := 0; i < count; i++ {
+	for range count {
 		if off+12 > len(tiff) {
 			return 1
 		}

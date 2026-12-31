@@ -404,12 +404,13 @@ func FuseGraph(g *onnx.Graph, si *onnx.ShapeInfo) FusionStats {
 			if removed[c0] || removed[c1] || c0 <= i || c1 <= i {
 				continue
 			}
-			sigIdx, mulIdx := -1, -1
-			if g.Nodes[c0].OpType == "Sigmoid" && g.Nodes[c1].OpType == "Mul" {
+			var sigIdx, mulIdx int
+			switch {
+			case g.Nodes[c0].OpType == "Sigmoid" && g.Nodes[c1].OpType == "Mul":
 				sigIdx, mulIdx = c0, c1
-			} else if g.Nodes[c1].OpType == "Sigmoid" && g.Nodes[c0].OpType == "Mul" {
+			case g.Nodes[c1].OpType == "Sigmoid" && g.Nodes[c0].OpType == "Mul":
 				sigIdx, mulIdx = c1, c0
-			} else {
+			default:
 				continue
 			}
 			sig, mul := g.Nodes[sigIdx], g.Nodes[mulIdx]
@@ -578,7 +579,7 @@ func FuseGraph(g *onnx.Graph, si *onnx.ShapeInfo) FusionStats {
 			m2 := g.Nodes[matched[4]]
 			m2.OpType = "GELU"
 			m2.Inputs = []string{x}
-			for k := 0; k < 4; k++ {
+			for k := range 4 {
 				removed[matched[k]] = true
 			}
 			stats.StandaloneGELU++
@@ -642,7 +643,7 @@ func FuseGraph(g *onnx.Graph, si *onnx.ShapeInfo) FusionStats {
 				continue
 			}
 			sameShape := true
-			for k := 0; k < 4; k++ {
+			for k := range 4 {
 				if outVI.Shape[k] != skipVI.Shape[k] || outVI.Shape[k] != addVI.Shape[k] {
 					sameShape = false
 					break
@@ -780,11 +781,12 @@ func FuseGraph(g *onnx.Graph, si *onnx.ShapeInfo) FusionStats {
 				return s[0] == oVI.Shape[0] && s[1] == 1 && s[2] == 1 && s[3] == oVI.Shape[3]
 			}
 			var qk, mask string
-			if isFull(aVI.Shape) && isMask(bVI.Shape) {
+			switch {
+			case isFull(aVI.Shape) && isMask(bVI.Shape):
 				qk, mask = aName, bName
-			} else if isFull(bVI.Shape) && isMask(aVI.Shape) {
+			case isFull(bVI.Shape) && isMask(aVI.Shape):
 				qk, mask = bName, aName
-			} else {
+			default:
 				continue
 			}
 			n.Inputs = []string{qk, mask}
@@ -877,7 +879,7 @@ func FuseGraph(g *onnx.Graph, si *onnx.ShapeInfo) FusionStats {
 			// Pattern A: MatMul(x, W) [-> Reshape/Transpose]* -> Mul(scalar)
 			matched := false
 			cur := xName
-			for hops := 0; hops < 4; hops++ {
+			for range 4 {
 				if uses[cur] != 1 {
 					break
 				}
@@ -918,7 +920,7 @@ func FuseGraph(g *onnx.Graph, si *onnx.ShapeInfo) FusionStats {
 
 			// Pattern B: Mul(x, scalar) [-> Transpose/Reshape]* -> MatMul(h, W)
 			curOut := n.Outputs[0]
-			for hops := 0; hops < 4; hops++ {
+			for range 4 {
 				if uses[curOut] != 1 || len(consumers[curOut]) != 1 {
 					break
 				}

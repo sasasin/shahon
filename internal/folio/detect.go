@@ -243,16 +243,6 @@ func stripRubyMarkup(s string) string {
 	return b.String()
 }
 
-func countNonSpaceRunes(s string) int {
-	n := 0
-	for _, r := range stripRubyMarkup(s) {
-		if !unicode.IsSpace(r) {
-			n++
-		}
-	}
-	return n
-}
-
 func countRawNonSpaceRunes(s string) int {
 	n := 0
 	for _, r := range s {
@@ -300,11 +290,12 @@ func trimFolioDecor(tok string) string {
 	t := normalizeASCII(strings.TrimSpace(tok))
 	t = strings.Trim(t, "-・･·.,_()[]（）［］【】「」『』<>〈〉《》:：/／")
 	lower := strings.ToLower(t)
-	if strings.HasPrefix(lower, "p.") && len(t) > 2 {
+	switch {
+	case strings.HasPrefix(lower, "p.") && len(t) > 2:
 		t = strings.TrimSpace(t[2:])
-	} else if strings.HasPrefix(lower, "pp.") && len(t) > 3 {
+	case strings.HasPrefix(lower, "pp.") && len(t) > 3:
 		t = strings.TrimSpace(t[3:])
-	} else if len(t) >= 2 && (t[0] == 'p' || t[0] == 'P') && t[1] >= '0' && t[1] <= '9' {
+	case len(t) >= 2 && (t[0] == 'p' || t[0] == 'P') && t[1] >= '0' && t[1] <= '9':
 		t = t[1:]
 	}
 	return strings.Trim(t, "-・･·.,_()[]（）［］")
@@ -495,14 +486,17 @@ func parseFolioToken(raw string) (num int, exact bool, pattern string, ok bool) 
 		var pat strings.Builder
 		valid := true
 		for _, r := range runes {
-			if isASCIIDigit(r) {
+			switch {
+			case isASCIIDigit(r):
 				digitCnt++
 				pat.WriteRune(r)
-			} else if isConfusableDigitChar(r) {
+			case isConfusableDigitChar(r):
 				confCnt++
 				pat.WriteByte('.')
-			} else {
+			default:
 				valid = false
+			}
+			if !valid {
 				break
 			}
 		}
@@ -676,10 +670,7 @@ func levenshteinScratch(a, b []rune, prev, curr []int) (int, []int, []int) {
 			if ai != b[j-1] {
 				cost = 1
 			}
-			m := prev[j] + 1
-			if curr[j-1]+1 < m {
-				m = curr[j-1] + 1
-			}
+			m := min(curr[j-1]+1, prev[j]+1)
 			if prev[j-1]+cost < m {
 				m = prev[j-1] + cost
 			}
@@ -1055,7 +1046,7 @@ func computeSeqMatches(items []*candidate, isSpread bool) int {
 		return a.sub.subIdx - b.sub.subIdx
 	})
 	matches := 0
-	for i := 0; i < len(sorted); i++ {
+	for i := range sorted {
 		ai := sorted[i]
 		if ai.parsed.kind != KindFolio && ai.parsed.kind != KindFolioAndHead {
 			continue
@@ -1112,8 +1103,7 @@ func clusterCandidates(cands []*candidate, totalPages int, bodyPages []bool, min
 	for i := range parent {
 		parent[i] = i
 	}
-	var find func(int) int
-	find = func(x int) int {
+	find := func(x int) int {
 		for parent[x] != x {
 			parent[x] = parent[parent[x]]
 			x = parent[x]
@@ -1134,7 +1124,7 @@ func clusterCandidates(cands []*candidate, totalPages int, bodyPages []bool, min
 		return min(a.y2, b.y2)-max(a.y1, b.y1) > 0
 	}
 
-	for i := 0; i < n; i++ {
+	for i := range n {
 		ci := cands[i]
 		mi := ci.meta
 		for j := i + 1; j < n; j++ {
@@ -1171,7 +1161,7 @@ func clusterCandidates(cands []*candidate, totalPages int, bodyPages []bool, min
 
 	// Count body pages overall and by parity.
 	bodyCount, bodyEven, bodyOdd := 0, 0, 0
-	for pi := 0; pi < totalPages; pi++ {
+	for pi := range totalPages {
 		if bodyPages[pi] {
 			bodyCount++
 			if pi%2 == 0 {
@@ -1672,9 +1662,9 @@ func detect(pages []PageInput, opts Options) [][]Removal {
 	// 4. Multi-page clustering, mirror pairing, and zone acceptance.
 	clusters := clusterCandidates(cands, n, bodyPages, opts.MinPages)
 	type acceptedZone struct {
-		edge                   edgeKind
-		x1, y1, x2, y2         float64
-		reason                 string
+		edge           edgeKind
+		x1, y1, x2, y2 float64
+		reason         string
 	}
 	var zones []acceptedZone
 	for _, cl := range clusters {

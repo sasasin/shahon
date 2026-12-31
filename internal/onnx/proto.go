@@ -101,14 +101,6 @@ func (r *wireReader) readFloat32() (float32, error) {
 	return math.Float32frombits(u), nil
 }
 
-func (r *wireReader) readFloat64() (float64, error) {
-	u, err := r.readFixed64()
-	if err != nil {
-		return 0, err
-	}
-	return math.Float64frombits(u), nil
-}
-
 func (r *wireReader) skip(wireType uint8) error {
 	switch wireType {
 	case wireVarint:

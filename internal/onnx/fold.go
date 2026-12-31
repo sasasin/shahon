@@ -149,7 +149,7 @@ func evalConstNode(n *Node, consts map[string]*Tensor) (*Tensor, bool, error) {
 		for idx := range dst {
 			rem := int64(idx)
 			srcIdx := int64(0)
-			for d := 0; d < rank; d++ {
+			for d := range rank {
 				coord := rem / outMajor[d]
 				rem %= outMajor[d]
 				srcIdx += coord * outStrides[d]
@@ -276,7 +276,7 @@ func evalConstNode(n *Node, consts map[string]*Tensor) (*Tensor, bool, error) {
 		for i := int64(0); i < outN; i++ {
 			rem := i
 			ia, ib := int64(0), int64(0)
-			for d := 0; d < len(outDims); d++ {
+			for d := range outDims {
 				coord := rem / om[d]
 				rem %= om[d]
 				ia += coord * sa[d]
@@ -321,7 +321,7 @@ func evalConstNode(n *Node, consts map[string]*Tensor) (*Tensor, bool, error) {
 		for i := int64(0); i < outN; i++ {
 			rem := i
 			ia, ib := int64(0), int64(0)
-			for d := 0; d < len(outDims); d++ {
+			for d := range outDims {
 				coord := rem / om[d]
 				rem %= om[d]
 				ia += coord * sa[d]
@@ -356,7 +356,7 @@ func evalConstNode(n *Node, consts map[string]*Tensor) (*Tensor, bool, error) {
 		axis := normAxis(int(n.AttrInt("axis", 0)), len(data.Dims))
 		axisDim := data.Dims[axis]
 		outer := int64(1)
-		for i := 0; i < axis; i++ {
+		for i := range axis {
 			outer *= data.Dims[i]
 		}
 		inner := int64(1)
@@ -401,7 +401,7 @@ func broadcastStrides(in, out []int64) []int64 {
 	res := make([]int64, len(out))
 	inS := rowMajorStrides(in)
 	off := len(out) - len(in)
-	for i := 0; i < len(in); i++ {
+	for i := range in {
 		if in[i] == out[off+i] && in[i] > 1 {
 			res[off+i] = inS[i]
 		}

@@ -58,8 +58,8 @@ func TestFloat32ToFloat16(t *testing.T) {
 	if len(packed) != 4*8*2 {
 		t.Fatalf("packed len=%d want %d", len(packed), 4*8*2)
 	}
-	for r := 0; r < 4; r++ {
-		for c := 0; c < 8; c++ {
+	for r := range 4 {
+		for c := range 8 {
 			off := (r*8 + c) * 2
 			got := float16ToFloat32(binary.LittleEndian.Uint16(packed[off : off+2]))
 			want := float32(0)
@@ -84,9 +84,9 @@ func TestPackConv3x3WeightF16(t *testing.T) {
 	if len(packed) != cout*9*cinPad*2 {
 		t.Fatalf("packed len=%d want %d", len(packed), cout*9*cinPad*2)
 	}
-	for m := 0; m < cout; m++ {
-		for kIdx := 0; kIdx < 9; kIdx++ {
-			for ic := 0; ic < cinPad; ic++ {
+	for m := range cout {
+		for kIdx := range 9 {
+			for ic := range cinPad {
 				off := ((m*9+kIdx)*cinPad + ic) * 2
 				got := float16ToFloat32(binary.LittleEndian.Uint16(packed[off : off+2]))
 				want := float32(0)

@@ -66,10 +66,10 @@ func alignUpInt(n, a int) int {
 // little-endian bytes, zero-padding rows and columns beyond (rows, cols).
 func packMatrixF16(src []float32, rows, cols, rowsPad, colsPad int) []byte {
 	out := make([]byte, rowsPad*colsPad*2)
-	for r := 0; r < rows; r++ {
+	for r := range rows {
 		srcRow := src[r*cols : (r+1)*cols]
 		dstOff := r * colsPad * 2
-		for c := 0; c < cols; c++ {
+		for c := range cols {
 			binary.LittleEndian.PutUint16(out[dstOff+c*2:dstOff+c*2+2], float32ToFloat16(srcRow[c]))
 		}
 	}
@@ -81,10 +81,10 @@ func packMatrixF16(src []float32, rows, cols, rowsPad, colsPad int) []byte {
 // zero-padding ic in [cin, cinPad) where cinPad is a multiple of 32.
 func packConv3x3WeightF16(src []float32, cout, cin, cinPad int) []byte {
 	out := make([]byte, cout*9*cinPad*2)
-	for m := 0; m < cout; m++ {
-		for kIdx := 0; kIdx < 9; kIdx++ {
+	for m := range cout {
+		for kIdx := range 9 {
 			dstBase := (m*9 + kIdx) * cinPad * 2
-			for ic := 0; ic < cin; ic++ {
+			for ic := range cin {
 				srcIdx := (m*cin+ic)*9 + kIdx
 				binary.LittleEndian.PutUint16(out[dstBase+ic*2:dstBase+ic*2+2], float32ToFloat16(src[srcIdx]))
 			}
@@ -98,11 +98,11 @@ func packConv3x3WeightF16(src []float32, cout, cin, cinPad int) []byte {
 func packConv3x3WinogradF16(src []float32, cout, cin, cinPad int) []byte {
 	out := make([]byte, 16*cout*cinPad*2)
 	freqStride := cout * cinPad * 2
-	for m := 0; m < cout; m++ {
-		for ic := 0; ic < cin; ic++ {
+	for m := range cout {
+		for ic := range cin {
 			g := src[(m*cin+ic)*9 : (m*cin+ic)*9+9]
 			var t [4][3]float32
-			for c := 0; c < 3; c++ {
+			for c := range 3 {
 				g0, g1, g2 := g[c], g[3+c], g[6+c]
 				t[0][c] = g0
 				t[1][c] = 0.5 * (g0 + g1 + g2)
@@ -110,7 +110,7 @@ func packConv3x3WinogradF16(src []float32, cout, cin, cinPad int) []byte {
 				t[3][c] = g2
 			}
 			colBase := (m*cinPad + ic) * 2
-			for r := 0; r < 4; r++ {
+			for r := range 4 {
 				t0, t1, t2 := t[r][0], t[r][1], t[r][2]
 				u0 := t0
 				u1 := 0.5 * (t0 + t1 + t2)
@@ -132,18 +132,18 @@ func packConv3x3WinogradF4x4F16(src []float32, cout, cin, cinPad int) []byte {
 	out := make([]byte, 36*cout*cinPad*2)
 	freqStride := cout * cinPad * 2
 	G := spirv.WinogradF4x4G
-	for m := 0; m < cout; m++ {
-		for ic := 0; ic < cin; ic++ {
+	for m := range cout {
+		for ic := range cin {
 			g := src[(m*cin+ic)*9 : (m*cin+ic)*9+9]
 			var t [6][3]float32
-			for r := 0; r < 6; r++ {
-				for c := 0; c < 3; c++ {
+			for r := range 6 {
+				for c := range 3 {
 					t[r][c] = G[r][0]*g[c] + G[r][1]*g[3+c] + G[r][2]*g[6+c]
 				}
 			}
 			colBase := (m*cinPad + ic) * 2
-			for r := 0; r < 6; r++ {
-				for c := 0; c < 6; c++ {
+			for r := range 6 {
+				for c := range 6 {
 					u := t[r][0]*G[c][0] + t[r][1]*G[c][1] + t[r][2]*G[c][2]
 					binary.LittleEndian.PutUint16(out[(r*6+c)*freqStride+colBase:], float32ToFloat16(u))
 				}

@@ -196,12 +196,13 @@ func (d *detector) splitDoubleLine3(boxes []charbox, lineBoxChain *[][]int) {
 			var sumCY1, sumCY2 float64
 			var cntCY1, cntCY2 int
 			for _, boxid := range chain {
-				if boxes[boxid].doubleLine == 1 {
+				switch boxes[boxid].doubleLine {
+				case 1:
 					sumH += float64(boxes[boxid].h)
 					cntH++
 					sumCY1 += float64(boxes[boxid].cy)
 					cntCY1++
-				} else if boxes[boxid].doubleLine == 2 {
+				case 2:
 					sumH += float64(boxes[boxid].h)
 					cntH++
 					sumCY2 += float64(boxes[boxid].cy)
@@ -227,11 +228,12 @@ func (d *detector) splitDoubleLine3(boxes []charbox, lineBoxChain *[][]int) {
 						splitCount++
 					}
 					if splitCount > 1 && boxes[boxid].doubleLine == 0 {
-						if float32(math.Abs(float64(boxes[boxid].cy-cy1S))) < hS/5 {
+						switch {
+						case float32(math.Abs(float64(boxes[boxid].cy-cy1S))) < hS/5:
 							boxes[boxid].doubleLine = 1
-						} else if float32(math.Abs(float64(boxes[boxid].cy-cy2S))) < hS/5 {
+						case float32(math.Abs(float64(boxes[boxid].cy-cy2S))) < hS/5:
 							boxes[boxid].doubleLine = 2
-						} else {
+						default:
 							splitCount = 0
 						}
 					}
@@ -275,13 +277,14 @@ func (d *detector) splitDoubleLine3(boxes []charbox, lineBoxChain *[][]int) {
 			var sumCX1, sumCX2 float64
 			var cntCX1, cntCX2 int
 			for _, boxid := range chain {
-				if boxes[boxid].doubleLine == 1 {
+				switch boxes[boxid].doubleLine {
+				case 1:
 					sumW += float64(boxes[boxid].w)
 					sumS += float64(max(boxes[boxid].h, boxes[boxid].w))
 					cntW++
 					sumCX1 += float64(boxes[boxid].cx)
 					cntCX1++
-				} else if boxes[boxid].doubleLine == 2 {
+				case 2:
 					sumW += float64(boxes[boxid].w)
 					sumS += float64(max(boxes[boxid].h, boxes[boxid].w))
 					cntW++
@@ -312,11 +315,12 @@ func (d *detector) splitDoubleLine3(boxes []charbox, lineBoxChain *[][]int) {
 							splitCount = 0
 							continue
 						}
-						if boxes[boxid].cx-boxes[boxid].w/2*0.75 > cx2S+wS/2*0.75 {
+						switch {
+						case boxes[boxid].cx-boxes[boxid].w/2*0.75 > cx2S+wS/2*0.75:
 							boxes[boxid].doubleLine = 1
-						} else if boxes[boxid].cx+boxes[boxid].w/2*0.75 < cx1S-wS/2*0.75 {
+						case boxes[boxid].cx+boxes[boxid].w/2*0.75 < cx1S-wS/2*0.75:
 							boxes[boxid].doubleLine = 2
-						} else {
+						default:
 							splitCount = 0
 						}
 					}

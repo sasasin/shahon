@@ -617,7 +617,7 @@ func processMerge(lineBoxChain *[][]int, mergeChain []int) {
 	}
 	newID := len(chains)
 	var loopCheck []int
-	for i := 0; i < len(mergeChain); i++ {
+	for i := range mergeChain {
 		if mergeChain[i] == -1 {
 			continue
 		}
@@ -707,11 +707,11 @@ func (d *detector) combineChains(lineBlocker []bool, boxes []charbox, lineBoxCha
 			if math.Abs(boxes[boxid1].direction) < math.Pi/4 {
 				// Horizontal
 				startCY0 := float64(boxes[ch[len(ch)-1]].cy)
-				for i := len(ch) - 1; i >= 0; i-- {
-					startCY0 = 0.25*startCY0 + 0.75*float64(boxes[ch[i]].cy)
+				for _, c := range slices.Backward(ch) {
+					startCY0 = 0.25*startCY0 + 0.75*float64(boxes[c].cy)
 				}
 				endCY0 := float64(boxes[ch[0]].cy)
-				for i := 0; i < len(ch); i++ {
+				for i := range ch {
 					endCY0 = 0.25*endCY0 + 0.75*float64(boxes[ch[i]].cy)
 				}
 				var spaceSum float64
@@ -763,7 +763,7 @@ func (d *detector) combineChains(lineBlocker []bool, boxes []charbox, lineBoxCha
 								}
 								// Preserve C++ quirk: uses end_cy0 on RHS (search_loop.cpp:676).
 								endCY1 := float64(boxes[och[0]].cy)
-								for i := 0; i < len(och); i++ {
+								for i := range och {
 									endCY1 = 0.25*endCY0 + 0.75*float64(boxes[och[i]].cy)
 								}
 								if math.Abs(startCY0-endCY1) < max(h, h1) {
@@ -817,8 +817,8 @@ func (d *detector) combineChains(lineBlocker []bool, boxes []charbox, lineBoxCha
 									}
 								}
 								startCY1 := float64(boxes[och[0]].cy)
-								for i := len(och) - 1; i >= 0; i-- {
-									startCY1 = 0.25*startCY1 + 0.75*float64(boxes[och[i]].cy)
+								for _, o := range slices.Backward(och) {
+									startCY1 = 0.25*startCY1 + 0.75*float64(boxes[o].cy)
 								}
 								if math.Abs(endCY0-startCY1) < max(h, h1) {
 									other2 = append(other2, otherCID)
@@ -839,11 +839,11 @@ func (d *detector) combineChains(lineBlocker []bool, boxes []charbox, lineBoxCha
 			} else {
 				// Vertical
 				startCX0 := float64(boxes[ch[len(ch)-1]].cx)
-				for i := len(ch) - 1; i >= 0; i-- {
-					startCX0 = 0.25*startCX0 + 0.75*float64(boxes[ch[i]].cx)
+				for _, c := range slices.Backward(ch) {
+					startCX0 = 0.25*startCX0 + 0.75*float64(boxes[c].cx)
 				}
 				endCX0 := float64(boxes[ch[0]].cx)
-				for i := 0; i < len(ch); i++ {
+				for i := range ch {
 					endCX0 = 0.25*endCX0 + 0.75*float64(boxes[ch[i]].cx)
 				}
 				var spaceSum float64
@@ -896,7 +896,7 @@ func (d *detector) combineChains(lineBlocker []bool, boxes []charbox, lineBoxCha
 								}
 								// Preserve C++ quirk: uses end_cx0 on RHS (search_loop.cpp:785).
 								endCX1 := float64(boxes[och[0]].cx)
-								for i := 0; i < len(och); i++ {
+								for i := range och {
 									endCX1 = 0.25*endCX0 + 0.75*float64(boxes[och[i]].cx)
 								}
 								if math.Abs(startCX0-endCX1) < max(w, w1) {
@@ -950,8 +950,8 @@ func (d *detector) combineChains(lineBlocker []bool, boxes []charbox, lineBoxCha
 									}
 								}
 								startCX1 := float64(boxes[och[0]].cx)
-								for i := len(och) - 1; i >= 0; i-- {
-									startCX1 = 0.25*startCX1 + 0.75*float64(boxes[och[i]].cx)
+								for _, o := range slices.Backward(och) {
+									startCX1 = 0.25*startCX1 + 0.75*float64(boxes[o].cx)
 								}
 								if math.Abs(endCX0-startCX1) < max(w, w1) {
 									other2 = append(other2, otherCID)
@@ -1017,7 +1017,7 @@ func (d *detector) fixUnbined(lineBlocker []bool, boxes []charbox, lineBoxChain 
 			}
 		}
 		unbined = unbined[:0]
-		for i := 0; i < nBoxes; i++ {
+		for i := range nBoxes {
 			if !bound[i] && (boxes[i].subtype&(2+4)) != (2+4) {
 				unbined = append(unbined, i)
 			}
@@ -1050,7 +1050,7 @@ func (d *detector) fixUnbined(lineBlocker []bool, boxes []charbox, lineBoxChain 
 			x0[8], y0[8] = int(cx+qw)/boxScale, int(cy+qh)/boxScale
 
 			attached := false
-			for i := 0; i < 9; i++ {
+			for i := range 9 {
 				sx, sy := x0[i], y0[i]
 				if sx < 0 || sx >= bw || sy < 0 || sy >= bh {
 					continue
@@ -1231,7 +1231,7 @@ func (d *detector) chainSpace(boxes []charbox, lineBoxChain *[][]int, lineBlocke
 		}
 	}
 
-	for i := 0; i < nBoxes; i++ {
+	for i := range nBoxes {
 		if bound[i] {
 			continue
 		}

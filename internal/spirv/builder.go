@@ -54,18 +54,18 @@ const (
 	OpCooperativeMatrixMulAddKHR uint16 = 4459
 
 	// Capabilities
-	CapShader                        uint32 = 1
-	CapFloat16                       uint32 = 9
-	CapInt64                         uint32 = 11
-	CapInt16                         uint32 = 22
-	CapInt8                          uint32 = 39
-	CapFloat8EXT                     uint32 = 4212
-	CapFloat8CooperativeMatrixEXT    uint32 = 4213
-	CapStorageBuffer16BitAccess      uint32 = 4433
+	CapShader                         uint32 = 1
+	CapFloat16                        uint32 = 9
+	CapInt64                          uint32 = 11
+	CapInt16                          uint32 = 22
+	CapInt8                           uint32 = 39
+	CapFloat8EXT                      uint32 = 4212
+	CapFloat8CooperativeMatrixEXT     uint32 = 4213
+	CapStorageBuffer16BitAccess       uint32 = 4433
 	CapStorageBuffer8BitAccess        uint32 = 4448
 	CapVulkanMemoryModel              uint32 = 5345
 	CapPhysicalStorageBufferAddresses uint32 = 5347
-	CapCooperativeMatrixKHR          uint32 = 6022
+	CapCooperativeMatrixKHR           uint32 = 6022
 
 	// Addressing & Memory Models
 	AddressingPhysicalStorageBuffer64 uint32 = 5348
@@ -120,17 +120,17 @@ const (
 
 // Module builds a valid SPIR-V 1.6 binary module section by section.
 type Module struct {
-	nextID       uint32
-	caps         []uint32
-	exts         []uint32
-	extImports   []uint32
-	memModel     []uint32
-	entryPoints  []uint32
-	execModes    []uint32
-	decorations  []uint32
-	typesConsts  []uint32
-	globals      []uint32
-	functions    []uint32
+	nextID      uint32
+	caps        []uint32
+	exts        []uint32
+	extImports  []uint32
+	memModel    []uint32
+	entryPoints []uint32
+	execModes   []uint32
+	decorations []uint32
+	typesConsts []uint32
+	globals     []uint32
+	functions   []uint32
 }
 
 func NewModule() *Module {

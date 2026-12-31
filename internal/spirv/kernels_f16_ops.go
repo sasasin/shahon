@@ -22,7 +22,7 @@ func BuildChannelMulVec4F16() []uint32 {
 		xv := kb.LoadVec4U32(xV4, idx)
 		s := kb.LoadF32(sBuf, c)
 		var out [4]uint32
-		for i := uint32(0); i < 4; i++ {
+		for i := range uint32(4) {
 			a, b := kb.unpackHalf2(kb.Extract(kb.TU32, xv, i))
 			out[i] = kb.PackHalf2x16(kb.FMul(a, s), kb.FMul(b, s))
 		}
@@ -58,7 +58,7 @@ func BuildChannelAffineVec4F16() []uint32 {
 		s := kb.LoadF32(sBuf, c)
 		b := kb.LoadF32(bBuf, c)
 		var out [4]uint32
-		for i := uint32(0); i < 4; i++ {
+		for i := range uint32(4) {
 			a, d := kb.unpackHalf2(kb.Extract(kb.TU32, xv, i))
 			r0 := kb.applyActivation(kb.FMA(a, s, b), actMode)
 			r1 := kb.applyActivation(kb.FMA(d, s, b), actMode)
@@ -130,7 +130,7 @@ func BuildReduceMeanHWVec4InF16() []uint32 {
 	sum := kb.ForU32Accum(lane, hw8, c32, kb.CF0, func(i, acc uint32) uint32 {
 		v := kb.LoadVec4U32(xV4, kb.IAdd(base, i))
 		cur := acc
-		for k := uint32(0); k < 4; k++ {
+		for k := range uint32(4) {
 			a, b := kb.unpackHalf2(kb.Extract(kb.TU32, v, k))
 			cur = kb.FAdd(cur, kb.FAdd(a, b))
 		}

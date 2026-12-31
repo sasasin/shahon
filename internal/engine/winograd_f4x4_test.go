@@ -103,12 +103,12 @@ func TestWinogradF4x4GPU(t *testing.T) {
 						for x0 := 0; x0 < tc.w; x0++ {
 							sum := float64(bias[oc])
 							for ic := 0; ic < tc.cin; ic++ {
-								for ky := 0; ky < 3; ky++ {
+								for ky := range 3 {
 									iy := y + ky - 1
 									if iy < 0 || iy >= tc.h {
 										continue
 									}
-									for kx := 0; kx < 3; kx++ {
+									for kx := range 3 {
 										ix := x0 + kx - 1
 										if ix < 0 || ix >= tc.w {
 											continue
@@ -185,7 +185,7 @@ func TestWinogradF4x4GPU(t *testing.T) {
 			defer ctx.DestroyBuffer(vBuf)
 			mBuf, _ := allocZero(mBytes)
 			defer ctx.DestroyBuffer(mBuf)
-			yBuf, yPtr := allocZero(uint64(len(xBytes)/tc.cin*tc.cout))
+			yBuf, yPtr := allocZero(uint64(len(xBytes) / tc.cin * tc.cout))
 			defer ctx.DestroyBuffer(yBuf)
 
 			pool, err := ctx.CreateCommandPool()

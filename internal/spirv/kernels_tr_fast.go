@@ -110,22 +110,22 @@ func BuildLayerNormVec4D512Wave32() []uint32 {
 
 	var xs [4][4]uint32
 	sum := kb.CF0
-	for k := uint32(0); k < 4; k++ {
+	for k := range uint32(4) {
 		off4 := kb.IAdd(lane, kb.M.ConstantU32(kb.TU32, k*32))
 		idx4 := kb.IAdd(base4, off4)
 		xv := kb.LoadVec4F32(xV4, idx4)
 		var vars [4]uint32
-		for c := uint32(0); c < 4; c++ {
+		for c := range uint32(4) {
 			vars[c] = kb.DeclareLocal(kb.TF32)
 			kb.StoreLocal(vars[c], kb.Extract(kb.TF32, xv, c))
 		}
 		kb.If(hasAdd, func() {
 			av := kb.LoadVec4F32(addV4, idx4)
-			for c := uint32(0); c < 4; c++ {
+			for c := range uint32(4) {
 				kb.StoreLocal(vars[c], kb.FAdd(kb.LoadLocal(kb.TF32, vars[c]), kb.Extract(kb.TF32, av, c)))
 			}
 		})
-		for c := uint32(0); c < 4; c++ {
+		for c := range uint32(4) {
 			v := kb.LoadLocal(kb.TF32, vars[c])
 			xs[k][c] = v
 			sum = kb.FAdd(sum, v)
@@ -134,8 +134,8 @@ func BuildLayerNormVec4D512Wave32() []uint32 {
 	mean := kb.FMul(kb.SubgroupFAdd(sum), inv512)
 
 	varSum := kb.CF0
-	for k := uint32(0); k < 4; k++ {
-		for c := uint32(0); c < 4; c++ {
+	for k := range uint32(4) {
+		for c := range uint32(4) {
 			d := kb.FSub(xs[k][c], mean)
 			xs[k][c] = d
 			varSum = kb.FMA(d, d, varSum)
@@ -143,13 +143,13 @@ func BuildLayerNormVec4D512Wave32() []uint32 {
 	}
 	invStd := kb.FDiv(kb.CF1, kb.Sqrt(kb.FAdd(kb.FMul(kb.SubgroupFAdd(varSum), inv512), eps)))
 
-	for k := uint32(0); k < 4; k++ {
+	for k := range uint32(4) {
 		off4 := kb.IAdd(lane, kb.M.ConstantU32(kb.TU32, k*32))
 		idx4 := kb.IAdd(base4, off4)
 		gv := kb.LoadVec4F32(gV4, off4)
 		bv := kb.LoadVec4F32(bV4, off4)
 		var r [4]uint32
-		for c := uint32(0); c < 4; c++ {
+		for c := range uint32(4) {
 			norm := kb.FMul(xs[k][c], invStd)
 			r[c] = kb.FMA(norm, kb.Extract(kb.TF32, gv, c), kb.Extract(kb.TF32, bv, c))
 		}
@@ -198,7 +198,7 @@ func BuildSoftmaxLastAxisD128Wave32() []uint32 {
 	var vals [4]uint32
 	var valid [4]uint32
 	lMax := negInf
-	for k := uint32(0); k < 4; k++ {
+	for k := range uint32(4) {
 		i := kb.IAdd(lane, kb.M.ConstantU32(kb.TU32, k*32))
 		ok := kb.ULt(i, D)
 		valid[k] = ok
@@ -222,7 +222,7 @@ func BuildSoftmaxLastAxisD128Wave32() []uint32 {
 
 	var exps [4]uint32
 	lSum := kb.CF0
-	for k := uint32(0); k < 4; k++ {
+	for k := range uint32(4) {
 		keep := kb.LogAnd(valid[k], kb.LogNot(allNegInf))
 		sv := kb.Select(kb.TF32, keep, vals[k], safeMax)
 		ev := kb.Select(kb.TF32, keep, kb.Exp(kb.FSub(sv, safeMax)), kb.CF0)
@@ -232,7 +232,7 @@ func BuildSoftmaxLastAxisD128Wave32() []uint32 {
 	rowSum := kb.SubgroupFAdd(lSum)
 	invSum := kb.Select(kb.TF32, kb.FGt(rowSum, kb.CF0), kb.FDiv(kb.CF1, rowSum), kb.CF0)
 
-	for k := uint32(0); k < 4; k++ {
+	for k := range uint32(4) {
 		i := kb.IAdd(lane, kb.M.ConstantU32(kb.TU32, k*32))
 		kb.If(valid[k], func() {
 			kb.StoreF32(yBuf, kb.IAdd(base, i), kb.FMul(exps[k], invSum))

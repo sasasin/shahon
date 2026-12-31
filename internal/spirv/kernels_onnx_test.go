@@ -210,11 +210,11 @@ func TestONNXKernelsGPU(t *testing.T) {
 			bias[i] = float32(i) * 0.05
 		}
 		want := make([]float32, batch*M*N)
-		for ba := 0; ba < batch; ba++ {
-			for m := 0; m < M; m++ {
-				for n := 0; n < N; n++ {
+		for ba := range batch {
+			for m := range M {
+				for n := range N {
 					sum := bias[m]
-					for k := 0; k < K; k++ {
+					for k := range K {
 						sum += a[ba*M*K+m*K+k] * b[ba*K*N+k*N+n]
 					}
 					want[ba*M*N+m*N+n] = sum
@@ -265,12 +265,12 @@ func TestONNXKernelsGPU(t *testing.T) {
 		}
 		runKernelTest(t, ctx, BuildDepthwiseConv3x3(), unsafe.Pointer(&dwPC), uint32(unsafe.Sizeof(dwPC)), (C*oH*oW+255)/256, 1, 1)
 		want := make([]float32, C*oH*oW)
-		for c := 0; c < C; c++ {
-			for oh := 0; oh < oH; oh++ {
-				for ow := 0; ow < oW; ow++ {
+		for c := range C {
+			for oh := range oH {
+				for ow := range oW {
 					s := bias[c]
-					for kh := 0; kh < 3; kh++ {
-						for kw := 0; kw < 3; kw++ {
+					for kh := range 3 {
+						for kw := range 3 {
 							ih := oh*stride + kh - pad
 							iw := ow*stride + kw - pad
 							if ih >= 0 && ih < iH && iw >= 0 && iw < iW {
@@ -289,12 +289,12 @@ func TestONNXKernelsGPU(t *testing.T) {
 		colPC := Im2Col3x3PC{AddrX: xB.BDA, AddrCol: colB.BDA, Cin: C, IH: iH, IW: iW, OH: oH, OW: oW, Stride: stride, Pad: pad}
 		runKernelTest(t, ctx, BuildIm2Col3x3(), unsafe.Pointer(&colPC), uint32(unsafe.Sizeof(colPC)), (C*9*oH*oW+255)/256, 1, 1)
 		wantCol := make([]float32, C*9*oH*oW)
-		for c := 0; c < C; c++ {
-			for kh := 0; kh < 3; kh++ {
-				for kw := 0; kw < 3; kw++ {
+		for c := range C {
+			for kh := range 3 {
+				for kw := range 3 {
 					row := c*9 + kh*3 + kw
-					for oh := 0; oh < oH; oh++ {
-						for ow := 0; ow < oW; ow++ {
+					for oh := range oH {
+						for ow := range oW {
 							ih := oh*stride + kh - pad
 							iw := ow*stride + kw - pad
 							if ih >= 0 && ih < iH && iw >= 0 && iw < iW {
@@ -333,26 +333,26 @@ func TestONNXKernelsGPU(t *testing.T) {
 		lnPC := LayerNormPC{AddrX: xB.BDA, AddrGamma: gB.BDA, AddrBeta: bB.BDA, AddrY: yB.BDA, Rows: rows, D: D, Eps: eps}
 		runKernelTestSubgroup(t, ctx, BuildLayerNormWave32(), unsafe.Pointer(&lnPC), uint32(unsafe.Sizeof(lnPC)), 32, rows, 1, 1)
 		wantLN := make([]float32, rows*D)
-		for r := 0; r < rows; r++ {
+		for r := range rows {
 			mean := 0.0
-			for d := 0; d < D; d++ {
+			for d := range D {
 				mean += float64(x[r*D+d])
 			}
 			mean /= D
 			v := 0.0
-			for d := 0; d < D; d++ {
+			for d := range D {
 				diff := float64(x[r*D+d]) - mean
 				v += diff * diff
 			}
 			inv := 1.0 / math.Sqrt(v/D+float64(eps))
-			for d := 0; d < D; d++ {
+			for d := range D {
 				wantLN[r*D+d] = float32((float64(x[r*D+d])-mean)*inv*float64(g[d]) + float64(b[d]))
 			}
 		}
 		assertClose(t, "layernorm", yS, wantLN, 1e-5)
 
 		// Put all -inf in last row to test softmax zero-guard.
-		for d := 0; d < D; d++ {
+		for d := range D {
 			x[2*D+d] = float32(math.Inf(-1))
 		}
 		x2B, _ := allocHostF32(t, ctx, x)
@@ -360,16 +360,16 @@ func TestONNXKernelsGPU(t *testing.T) {
 		smPC := SoftmaxPC{AddrX: x2B.BDA, AddrY: yB.BDA, Rows: rows, D: D}
 		runKernelTest(t, ctx, BuildSoftmaxLastAxis(), unsafe.Pointer(&smPC), uint32(unsafe.Sizeof(smPC)), rows, 1, 1)
 		wantSM := make([]float32, rows*D)
-		for r := 0; r < 2; r++ {
+		for r := range 2 {
 			mx := math.Inf(-1)
-			for d := 0; d < D; d++ {
+			for d := range D {
 				mx = math.Max(mx, float64(x[r*D+d]))
 			}
 			s := 0.0
-			for d := 0; d < D; d++ {
+			for d := range D {
 				s += math.Exp(float64(x[r*D+d]) - mx)
 			}
-			for d := 0; d < D; d++ {
+			for d := range D {
 				wantSM[r*D+d] = float32(math.Exp(float64(x[r*D+d])-mx) / s)
 			}
 		}
@@ -568,9 +568,10 @@ func TestCoopGEMMAndGEMVGPU(t *testing.T) {
 							for k := uint32(0); k < tc.K; k++ {
 								acc += float64(a[bi*tc.M*tc.K+m*tc.K+k]) * float64(b[bi*tc.K*tc.N+k*tc.N+n])
 							}
-							if tc.biasMode == 1 {
+							switch tc.biasMode {
+							case 1:
 								acc += float64(bias[m])
-							} else if tc.biasMode == 2 {
+							case 2:
 								acc += float64(bias[n])
 							}
 							want[bi*tc.M*tc.N+m*tc.N+n] = float32(refAct(acc, tc.actMode))
@@ -627,9 +628,9 @@ func TestCoopGEMMAndGEMVGPU(t *testing.T) {
 				b[i] = float32((i%17)-8) * 0.05
 			}
 			want := make([]float32, nReal)
-			for n := 0; n < nReal; n++ {
+			for n := range nReal {
 				acc := float64(bias[0])
-				for k := 0; k < kReal; k++ {
+				for k := range kReal {
 					acc += float64(a[k]) * float64(b[k*nReal+n])
 				}
 				want[n] = float32(refAct(acc, 1))
@@ -795,8 +796,8 @@ func TestFusedKernelsGPU(t *testing.T) {
 		pc := ChannelMulPC{AddrX: xB.BDA, AddrScale: sB.BDA, AddrY: yB.BDA, C: C, HW: HW}
 		runKernelTest(t, ctx, BuildChannelMul(), unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), (HW+255)/256, C, 1)
 		want := make([]float32, C*HW)
-		for c := 0; c < C; c++ {
-			for hw := 0; hw < HW; hw++ {
+		for c := range C {
+			for hw := range HW {
 				want[c*HW+hw] = x[c*HW+hw] * s[c]
 			}
 		}
@@ -840,12 +841,12 @@ func TestFusedKernelsGPU(t *testing.T) {
 			}
 			runKernelTest(t, ctx, dwSPV, unsafe.Pointer(&dwPC), uint32(unsafe.Sizeof(dwPC)), (C*oH*oW+255)/256, 1, 1)
 			want := make([]float32, C*oH*oW)
-			for c := 0; c < C; c++ {
-				for oh := 0; oh < oH; oh++ {
-					for ow := 0; ow < oW; ow++ {
+			for c := range C {
+				for oh := range oH {
+					for ow := range oW {
 						s := float64(b[c])
-						for kh := 0; kh < 3; kh++ {
-							for kw := 0; kw < 3; kw++ {
+						for kh := range 3 {
+							for kw := range 3 {
 								ih := oh + kh - 1
 								iw := ow + kw - 1
 								if ih >= 0 && ih < iH && iw >= 0 && iw < iW {
@@ -869,8 +870,8 @@ func TestFusedKernelsGPU(t *testing.T) {
 			}
 			runKernelTest(t, ctx, caSPV, unsafe.Pointer(&caPC), uint32(unsafe.Sizeof(caPC)), (C*iH*iW+255)/256, 1, 1)
 			want := make([]float32, C*iH*iW)
-			for c := 0; c < C; c++ {
-				for hw := 0; hw < iH*iW; hw++ {
+			for c := range C {
+				for hw := range iH * iW {
 					want[c*iH*iW+hw] = float32(refAct(float64(x[c*iH*iW+hw])*float64(b[c])+float64(b[c]), act))
 				}
 			}
@@ -907,10 +908,10 @@ func TestFusedKernelsGPU(t *testing.T) {
 			}
 			runKernelTest(t, ctx, gmSPV, unsafe.Pointer(&gmPC), uint32(unsafe.Sizeof(gmPC)), 1, 1, 1)
 			want := make([]float32, M*N)
-			for m := 0; m < M; m++ {
-				for n := 0; n < N; n++ {
+			for m := range M {
+				for n := range N {
 					s := float64(bn[n])
-					for k := 0; k < K; k++ {
+					for k := range K {
 						s += float64(a[m*K+k]) * float64(matB[k*N+n])
 					}
 					want[m*N+n] = float32(refAct(s, act))
@@ -938,9 +939,9 @@ func TestFusedKernelsGPU(t *testing.T) {
 		gvPC := GEMVPC{AddrA: aB.BDA, AddrX: xvB.BDA, AddrBias: bmB.BDA, AddrY: gvOutB.BDA, M: M, K: K, HasBias: 1, ActMode: ActSigmoid}
 		runKernelTestSubgroup(t, ctx, gvSPV, unsafe.Pointer(&gvPC), uint32(unsafe.Sizeof(gvPC)), 32, M, 1, 1)
 		wantGV := make([]float32, M)
-		for m := 0; m < M; m++ {
+		for m := range M {
 			s := float64(bm[m])
-			for k := 0; k < K; k++ {
+			for k := range K {
 				s += float64(a[m*K+k]) * float64(xVec[k])
 			}
 			wantGV[m] = float32(refAct(s, ActSigmoid))
@@ -988,8 +989,8 @@ func TestConv3x3OptimizedGPU(t *testing.T) {
 				for oh := uint32(0); oh < tc.H; oh++ {
 					for ow := uint32(0); ow < tc.W; ow++ {
 						s := float64(b[c])
-						for kh := 0; kh < 3; kh++ {
-							for kw := 0; kw < 3; kw++ {
+						for kh := range 3 {
+							for kw := range 3 {
 								ih := int(oh) + kh - 1
 								iw := int(ow) + kw - 1
 								if ih >= 0 && ih < int(tc.H) && iw >= 0 && iw < int(tc.W) {
@@ -1061,9 +1062,9 @@ func TestConv3x3OptimizedGPU(t *testing.T) {
 			}
 			return sign | uint16(exp<<10) | uint16(val)
 		}
-		for m := 0; m < cout; m++ {
-			for kIdx := 0; kIdx < 9; kIdx++ {
-				for ic := 0; ic < cin; ic++ {
+		for m := range cout {
+			for kIdx := range 9 {
+				for ic := range cin {
 					u16[(m*9+kIdx)*cinPad+ic] = f32ToF16(src[(m*cin+ic)*9+kIdx])
 				}
 			}
@@ -1120,16 +1121,16 @@ func TestConv3x3OptimizedGPU(t *testing.T) {
 
 			want := make([]float32, tc.cout*oh*ow)
 			for m := uint32(0); m < tc.cout; m++ {
-				for oy := uint32(0); oy < oh; oy++ {
-					for ox := uint32(0); ox < ow; ox++ {
+				for oy := range oh {
+					for ox := range ow {
 						acc := float64(b[m])
 						for ic := uint32(0); ic < tc.cin; ic++ {
-							for kh := uint32(0); kh < 3; kh++ {
+							for kh := range uint32(3) {
 								ih := int(oy*tc.stride+kh) - int(tc.pad)
 								if ih < 0 || ih >= int(tc.ih) {
 									continue
 								}
-								for kw := uint32(0); kw < 3; kw++ {
+								for kw := range uint32(3) {
 									iw := int(ox*tc.stride+kw) - int(tc.pad)
 									if iw < 0 || iw >= int(tc.iw) {
 										continue
@@ -1214,16 +1215,16 @@ func TestConv3x3OptimizedGPU(t *testing.T) {
 			}
 			want := make([]float32, tc.cout*oHW)
 			for m := uint32(0); m < tc.cout; m++ {
-				for oy := uint32(0); oy < oh; oy++ {
-					for ox := uint32(0); ox < ow; ox++ {
+				for oy := range oh {
+					for ox := range ow {
 						acc := float64(b[m])
 						for ic := uint32(0); ic < tc.cin; ic++ {
-							for kh := uint32(0); kh < 3; kh++ {
+							for kh := range uint32(3) {
 								ih := int(oy*tc.stride+kh) - int(tc.pad)
 								if ih < 0 || ih >= int(tc.ih) {
 									continue
 								}
-								for kw := uint32(0); kw < 3; kw++ {
+								for kw := range uint32(3) {
 									iw := int(ox*tc.stride+kw) - int(tc.pad)
 									if iw < 0 || iw >= int(tc.iw) {
 										continue
@@ -1286,35 +1287,32 @@ func TestSoftmaxTopK5GPU(t *testing.T) {
 	for _, D := range []int{1091, 1097} {
 		const rows = 100
 		logits := make([]float32, rows*D)
-		for r := 0; r < rows; r++ {
-			for j := 0; j < D; j++ {
+		for r := range rows {
+			for j := range D {
 				logits[r*D+j] = float32(((r*37+j*13)%97)-48) * 0.25
 			}
 		}
 		// Row 1: exact ties at indices 5, 19, 100, 500, 1000, 1050.
-		for j := 0; j < D; j++ {
+		for j := range D {
 			logits[1*D+j] = -50.0
 		}
 		for _, idx := range []int{5, 19, 100, 500, 1000, 1050} {
 			logits[1*D+idx] = 7.5
 		}
 		// Row 2: large negative logits.
-		for j := 0; j < D; j++ {
+		for j := range D {
 			logits[2*D+j] = -1000.0
 		}
 		logits[2*D+42] = -120.0
 		logits[2*D+7] = -121.0
 		// Row 3: all -Inf.
-		for j := 0; j < D; j++ {
+		for j := range D {
 			logits[3*D+j] = float32(math.Inf(-1))
 		}
 
 		inB, _ := allocHostF32(t, ctx, logits)
-		defer ctx.DestroyBuffer(inB)
 		idxB, idxS := allocHostU32(t, ctx, make([]uint32, rows*5))
-		defer ctx.DestroyBuffer(idxB)
 		probB, probS := allocHostF32(t, ctx, make([]float32, rows*5))
-		defer ctx.DestroyBuffer(probB)
 
 		pc := SoftmaxTopK5PC{
 			AddrIn: inB.BDA, AddrOutIdx: idxB.BDA, AddrOutProb: probB.BDA,
@@ -1322,7 +1320,7 @@ func TestSoftmaxTopK5GPU(t *testing.T) {
 		}
 		runKernelTestSubgroup(t, ctx, spv, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), 32, rows, 1, 1)
 
-		for r := 0; r < rows; r++ {
+		for r := range rows {
 			row := logits[r*D : (r+1)*D]
 			mx := float32(math.Inf(-1))
 			for _, v := range row {
@@ -1342,7 +1340,7 @@ func TestSoftmaxTopK5GPU(t *testing.T) {
 				}
 				inv := 1.0 / sum
 				var used [5]int
-				for k := 0; k < 5; k++ {
+				for k := range 5 {
 					bestV := float32(math.Inf(-1))
 					bestJ := -1
 					for j, v := range row {
@@ -1363,20 +1361,32 @@ func TestSoftmaxTopK5GPU(t *testing.T) {
 					wantProb[k] = float32(math.Exp(float64(bestV-mx)) * inv)
 				}
 			}
-			for k := 0; k < 5; k++ {
+			for k := range 5 {
 				gp := probS[r*5+k]
 				wp := wantProb[k]
 				if math.Abs(float64(gp-wp)) > 1e-6 {
+					ctx.DestroyBuffer(probB)
+					ctx.DestroyBuffer(idxB)
+					ctx.DestroyBuffer(inB)
 					t.Fatalf("D=%d row=%d k=%d prob: got=%g want=%g", D, r, k, gp, wp)
 				}
 				if wp > 1e-7 && int(idxS[r*5+k]) != wantIdx[k] {
+					ctx.DestroyBuffer(probB)
+					ctx.DestroyBuffer(idxB)
+					ctx.DestroyBuffer(inB)
 					t.Fatalf("D=%d row=%d k=%d idx: got=%d want=%d (wp=%g)", D, r, k, idxS[r*5+k], wantIdx[k], wp)
 				}
 				if r == 3 && (idxS[r*5+k] != 0 || gp != 0) {
+					ctx.DestroyBuffer(probB)
+					ctx.DestroyBuffer(idxB)
+					ctx.DestroyBuffer(inB)
 					t.Fatalf("D=%d all-neg-inf row k=%d: got idx=%d prob=%g", D, k, idxS[r*5+k], gp)
 				}
 			}
 		}
+		ctx.DestroyBuffer(probB)
+		ctx.DestroyBuffer(idxB)
+		ctx.DestroyBuffer(inB)
 	}
 }
 
@@ -1419,8 +1429,8 @@ func TestDetectorCompactKernelsGPU(t *testing.T) {
 			AddrSrcU8: srcB.BDA, AddrDstF32: dstB.BDA, AddrLUT: lutB.BDA, NumPix: numPix,
 		}
 		runKernelTest(t, ctx, BuildUnpackBGRU8ToCHWF32(), unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), (numPix+255)/256, 1, 1)
-		for pix := 0; pix < numPix; pix++ {
-			for c := 0; c < 3; c++ {
+		for pix := range numPix {
+			for c := range 3 {
 				want := float32(rawBytes[pix*3+c]) / 255.0
 				got := dstS[c*numPix+pix]
 				if math.Float32bits(got) != math.Float32bits(want) {
@@ -1490,7 +1500,7 @@ func TestDetectorCompactKernelsGPU(t *testing.T) {
 			if int(metaS[0]) != len(wantIdx) || int(metaS[1]) != wantStored {
 				t.Fatalf("meta: got=(total=%d,stored=%d) want=(%d,%d)", metaS[0], metaS[1], len(wantIdx), wantStored)
 			}
-			for p := 0; p < wantStored; p++ {
+			for p := range wantStored {
 				if idxS[p] != wantIdx[p] {
 					t.Fatalf("idx[%d]: got=%d want=%d", p, idxS[p], wantIdx[p])
 				}
@@ -1502,7 +1512,7 @@ func TestDetectorCompactKernelsGPU(t *testing.T) {
 						t.Fatalf("feat[p=%d,c=%d]: got=%g want=%g", p, c, got, want)
 					}
 				}
-				for c := 0; c < 10; c++ {
+				for c := range 10 {
 					want := hm[c*tc.mapPlane+j]
 					got := outRegS[p*10+c]
 					if math.Float32bits(got) != math.Float32bits(want) {

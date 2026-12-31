@@ -1,12 +1,15 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -38,10 +41,6 @@ var allowedProdEnvVars = map[string]string{
 }
 
 var reLocalPath = regexp.MustCompile(`(?:/home/[A-Za-z0-9_.-]+|/Users/[A-Za-z0-9_.-]+|/mnt/[A-Za-z0-9_.-]+)`)
-
-func shouldSkipDir(name string) bool {
-	return name == ".git" || name == "verifylogs" || name == "models"
-}
 
 func findHardcodedLocalPaths(root string) ([]string, error) {
 	var violations []string
@@ -404,6 +403,58 @@ func TestHygieneDocCLISync(t *testing.T) {
 	}
 }
 
+func findGofmtViolations(root string) ([]string, error) {
+	var files []string
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			if shouldSkipDir(d.Name()) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if filepath.Ext(d.Name()) == ".go" {
+			files = append(files, path)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if len(files) == 0 {
+		return nil, nil
+	}
+	sort.Strings(files)
+
+	const chunkSize = 128
+	var violations []string
+	for start := 0; start < len(files); start += chunkSize {
+		end := min(start+chunkSize, len(files))
+		args := append([]string{"-s", "-l"}, files[start:end]...)
+		cmd := exec.CommandContext(context.Background(), "gofmt", args...)
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		if err := cmd.Run(); err != nil {
+			return nil, fmt.Errorf("gofmt -s -l failed: %w: %s", err, strings.TrimSpace(stderr.String()))
+		}
+		for line := range strings.SplitSeq(strings.TrimSpace(stdout.String()), "\n") {
+			if line == "" {
+				continue
+			}
+			rel, err := filepath.Rel(root, line)
+			if err != nil {
+				rel = line
+			}
+			violations = append(violations, filepath.ToSlash(rel))
+		}
+	}
+	sort.Strings(violations)
+	return violations, nil
+}
+
 func TestHygieneProdEnvVarsRegistered(t *testing.T) {
 	violations, err := findUnregisteredProdEnvVars(filepath.Join("..", ".."), allowedProdEnvVars)
 	if err != nil {
@@ -411,5 +462,15 @@ func TestHygieneProdEnvVarsRegistered(t *testing.T) {
 	}
 	for _, v := range violations {
 		t.Errorf("%s", v)
+	}
+}
+
+func TestHygieneGofmt(t *testing.T) {
+	violations, err := findGofmtViolations(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range violations {
+		t.Errorf("%s: not formatted with gofmt -s", v)
 	}
 }

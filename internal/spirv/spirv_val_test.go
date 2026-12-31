@@ -161,7 +161,7 @@ func TestAllKernelsPassSpirvVal(t *testing.T) {
 			if err := os.WriteFile(spvPath, buf, 0o600); err != nil {
 				t.Fatalf("write %s: %v", spvPath, err)
 			}
-			cmd := exec.Command(spirvVal,
+			cmd := exec.CommandContext(t.Context(), spirvVal,
 				"--relax-block-layout",
 				"--workgroup-scalar-block-layout",
 				"--target-env", "vulkan1.4",

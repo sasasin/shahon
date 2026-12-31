@@ -10,7 +10,7 @@
 - Subgroup Size 32（Wave32 / Warp 32）および Buffer Device Address / Vulkan Memory Model / Synchronization2 等に対応した GPU（非対応環境では起動時に不足機能を表示して終了）
   - `VK_KHR_cooperative_matrix`（FP16 `16×16×16 → FP32`）対応 GPU では FP16 経路を自動選択し、非対応 GPU では自動で FP32 経路へフォールバック
   - 一次検証環境：AMD Radeon AI PRO R9700（RDNA 4）＋ Mesa RADV
-- ビルド時：Go 1.22 以上、C コンパイラ（`gcc` 等、`libvulkan.so.1` 動的ロード用の CGo に使用）
+- ビルド時：Go 1.24 以上、C コンパイラ（`gcc` 等、`libvulkan.so.1` 動的ロード用の CGo に使用）
 - モデル取得時：`uv`（`uvx hf download` を使用する場合）
 
 対応する入力画像形式は JPEG / PNG / GIF（JPEG の EXIF Orientation に対応）です。

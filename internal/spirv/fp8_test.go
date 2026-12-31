@@ -91,8 +91,8 @@ func TestFP8CoopGEMMGPU(t *testing.T) {
 	// 1. Test BuildCastF32ToFP8PerRow (aligned K=512 and unaligned K=106).
 	castSPV := BuildCastF32ToFP8PerRow()
 	for _, tc := range []struct {
-		name           string
-		M, K, KPad     int
+		name       string
+		M, K, KPad int
 	}{
 		{"aligned_512", 16, 512, 512},
 		{"unaligned_106", 8, 106, 128},
@@ -145,11 +145,11 @@ func TestFP8CoopGEMMGPU(t *testing.T) {
 
 	// 2. Test all 3 FP8 CoopMat GEMM tiles with per-row A scale + per-col B scale + bias + SiLU + Res.
 	for _, tile := range []struct {
-		name     string
-		build    func() []uint32
-		tileM    int
-		tileN    int
-		M, N, K  int
+		name    string
+		build   func() []uint32
+		tileM   int
+		tileN   int
+		M, N, K int
 	}{
 		{"64x64", BuildCoopGEMMFP8xFP8_64x64, 64, 64, 100, 130, 128},
 		{"128x64", BuildCoopGEMMFP8xFP8_128x64, 128, 64, 132, 70, 128},

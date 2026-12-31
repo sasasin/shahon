@@ -83,7 +83,7 @@ func TestVecAddSmokeGPU(t *testing.T) {
 	a := unsafe.Slice((*float32)(ptrA), n)
 	b := unsafe.Slice((*float32)(ptrB), n)
 	c := unsafe.Slice((*float32)(ptrC), n)
-	for i := 0; i < n; i++ {
+	for i := range n {
 		a[i] = float32(i)*0.5 - 10.0
 		b[i] = float32(n-i) * 0.25
 		c[i] = -999
@@ -124,7 +124,7 @@ func TestVecAddSmokeGPU(t *testing.T) {
 		t.Fatalf("SubmitAndWait: %v", err)
 	}
 
-	for i := 0; i < n; i++ {
+	for i := range n {
 		want := a[i] + b[i]
 		if math.Abs(float64(c[i]-want)) > 1e-6 {
 			t.Fatalf("mismatch at %d: got %g, want %g", i, c[i], want)

@@ -6,6 +6,8 @@ import (
 	"image"
 	"image/color"
 	"image/draw"
+
+	// Register standard-library image decoders for image.DecodeConfig.
 	_ "image/gif"
 	_ "image/jpeg"
 	_ "image/png"
@@ -32,10 +34,10 @@ func LoadBGRWithOrigSize(path string, resize float64) ([]byte, int, int, int, in
 
 func grayToBGR(pix []uint8, stride, w, h int) []byte {
 	bgr := make([]byte, w*h*3)
-	for y := 0; y < h; y++ {
+	for y := range h {
 		srcRow := y * stride
 		dstRow := y * w * 3
-		for x := 0; x < w; x++ {
+		for x := range w {
 			v := pix[srcRow+x]
 			bgr[dstRow+x*3] = v
 			bgr[dstRow+x*3+1] = v
@@ -52,7 +54,7 @@ func resizeGrayToBGR(pix []uint8, stride, w, h, newW, newH int) []byte {
 	x0s := make([]int, newW)
 	x1s := make([]int, newW)
 	dxs := make([]int32, newW)
-	for x := 0; x < newW; x++ {
+	for x := range newW {
 		sx := (float64(x)+0.5)*scaleX - 0.5
 		if sx < 0 {
 			sx = 0
@@ -64,7 +66,7 @@ func resizeGrayToBGR(pix []uint8, stride, w, h, newW, newH int) []byte {
 		x1s[x] = min(x0+1, w-1)
 		dxs[x] = int32(math.Round((sx - float64(x0)) * 256.0))
 	}
-	for y := 0; y < newH; y++ {
+	for y := range newH {
 		sy := (float64(y)+0.5)*scaleY - 0.5
 		if sy < 0 {
 			sy = 0
@@ -78,7 +80,7 @@ func resizeGrayToBGR(pix []uint8, stride, w, h, newW, newH int) []byte {
 		r0 := y0 * stride
 		r1 := y1 * stride
 		dstRow := y * newW * 3
-		for x := 0; x < newW; x++ {
+		for x := range newW {
 			dx := dxs[x]
 			idx := 256 - dx
 			x0, x1 := x0s[x], x1s[x]
@@ -98,11 +100,11 @@ func ycbcrToBGR(yc *image.YCbCr) []byte {
 	b := yc.Bounds()
 	w, h := b.Dx(), b.Dy()
 	bgr := make([]byte, w*h*3)
-	for y := 0; y < h; y++ {
+	for y := range h {
 		sy := b.Min.Y + y
 		yi := yc.YOffset(b.Min.X, sy)
 		dstRow := y * w * 3
-		for x := 0; x < w; x++ {
+		for x := range w {
 			ci := yc.COffset(b.Min.X+x, sy)
 			r, g, bl := color.YCbCrToRGB(yc.Y[yi+x], yc.Cb[ci], yc.Cr[ci])
 			di := dstRow + x*3
@@ -122,10 +124,10 @@ func rgbaToBGR(src *image.RGBA) []byte {
 	bgr := make([]byte, w*h*3)
 	pix := src.Pix
 	stride := src.Stride
-	for y := 0; y < h; y++ {
+	for y := range h {
 		srcOff := (oy+y)*stride + ox
 		dstOff := y * w * 3
-		for x := 0; x < w; x++ {
+		for x := range w {
 			si := srcOff + x*4
 			di := dstOff + x*3
 			bgr[di] = pix[si+2]
@@ -276,7 +278,7 @@ func ReadImageSize(path string) (int, int, error) {
 	if err != nil {
 		return 0, 0, err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	cfg, format, err := image.DecodeConfig(f)
 	if err != nil {
@@ -317,8 +319,8 @@ func ApplyOrientation(img image.Image, orient int) *image.RGBA {
 	ox := (b.Min.X - src.Rect.Min.X) * 4
 	oy := b.Min.Y - src.Rect.Min.Y
 	dst := image.NewRGBA(image.Rect(0, 0, outW, outH))
-	for y := 0; y < h; y++ {
-		for x := 0; x < w; x++ {
+	for y := range h {
+		for x := range w {
 			var dx, dy int
 			switch orient {
 			case 2: // flip X
@@ -357,7 +359,7 @@ func ResizeBilinear(src *image.RGBA, newW, newH int) *image.RGBA {
 	x0s := make([]int, newW)
 	x1s := make([]int, newW)
 	dxs := make([]int32, newW)
-	for x := 0; x < newW; x++ {
+	for x := range newW {
 		sx := (float64(x)+0.5)*scaleX - 0.5
 		if sx < 0 {
 			sx = 0
@@ -372,7 +374,7 @@ func ResizeBilinear(src *image.RGBA, newW, newH int) *image.RGBA {
 
 	srcPix := src.Pix
 	dstPix := dst.Pix
-	for y := 0; y < newH; y++ {
+	for y := range newH {
 		sy := (float64(y)+0.5)*scaleY - 0.5
 		if sy < 0 {
 			sy = 0
@@ -386,7 +388,7 @@ func ResizeBilinear(src *image.RGBA, newW, newH int) *image.RGBA {
 		r0 := (oy + y0) * src.Stride
 		r1 := (oy + y1) * src.Stride
 		dstRow := y * dst.Stride
-		for x := 0; x < newW; x++ {
+		for x := range newW {
 			dx := dxs[x]
 			idx := 256 - dx
 			i00 := r0 + x0s[x]
@@ -394,7 +396,7 @@ func ResizeBilinear(src *image.RGBA, newW, newH int) *image.RGBA {
 			i10 := r1 + x0s[x]
 			i11 := r1 + x1s[x]
 			di := dstRow + x*4
-			for c := 0; c < 4; c++ {
+			for c := range 4 {
 				top := int32(srcPix[i00+c])*idx + int32(srcPix[i01+c])*dx
 				bot := int32(srcPix[i10+c])*idx + int32(srcPix[i11+c])*dx
 				dstPix[di+c] = uint8((top*idy + bot*dy + 32768) >> 16)

@@ -442,7 +442,7 @@ func TestDetectorRepeatDeterminism(t *testing.T) {
 
 	var baseText string
 	var baseRaw, baseLine int
-	for iter := 0; iter < 10; iter++ {
+	for iter := range 10 {
 		res, tm, err := pipe.ProcessImage(imgPath, params, rubyCfg, false)
 		if err != nil {
 			t.Fatalf("iter %d ProcessImage: %v", iter, err)

@@ -104,7 +104,7 @@ func finalizeBlocks(res *ocr.Result) {
 func makeVerticalBodyPage(idx int, name string, folioLine string, folioLeft bool) PageInput {
 	const w, h = 1160.0, 1760.0
 	res := &ocr.Result{ImageWidth: w, ImageHeight: h}
-	for l := 0; l < 6; l++ {
+	for l := range 6 {
 		x2 := float32(1050 - l*140)
 		x1 := x2 - 36
 		addLine(res, 0, l, fmt.Sprintf("本文の文章が続きます。ページ%dの%d行目です。", idx+1, l+1), x1, 180, x2, 1480, 1)
@@ -123,7 +123,7 @@ func makeVerticalBodyPage(idx int, name string, folioLine string, folioLeft bool
 func makeTOCPage(idx int, name string) PageInput {
 	const w, h = 1160.0, 1760.0
 	res := &ocr.Result{ImageWidth: w, ImageHeight: h}
-	for l := 0; l < 12; l++ {
+	for l := range 12 {
 		y1 := float32(180 + l*110)
 		addLine(res, 0, l, fmt.Sprintf("%d 項目についての見出し", l+1), 150, y1, 880, y1+32, 0)
 		addLine(res, 1, l, fmt.Sprintf("%d", 10+l*7), 930, y1, 1010, y1+32, 0)
@@ -162,10 +162,10 @@ func TestParseMarginSpec(t *testing.T) {
 
 func TestVerticalBookWithTOCAndModes(t *testing.T) {
 	var pages []PageInput
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		pages = append(pages, makeTOCPage(i, fmt.Sprintf("toc-%03d.jpg", i)))
 	}
-	for i := 0; i < 12; i++ {
+	for i := range 12 {
 		num := 17 + i
 		folioText := fmt.Sprintf("%03d", num)
 		left := i%2 == 0
@@ -181,7 +181,7 @@ func TestVerticalBookWithTOCAndModes(t *testing.T) {
 
 	// ModeBoth
 	outBoth, repBoth := ProcessPages(pages, Options{Mode: ModeBoth, JSONMode: JSONRemove})
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		if len(repBoth[i].Removals) != 0 {
 			t.Fatalf("TOC page %d had unexpected removals: %+v", i, repBoth[i].Removals)
 		}
@@ -260,7 +260,7 @@ func TestVerticalBookWithTOCAndModes(t *testing.T) {
 
 func TestTwentyPageLeadingFrontMatterMirrorPair(t *testing.T) {
 	var pages []PageInput
-	for i := 0; i < 17; i++ {
+	for i := range 17 {
 		if i < 3 {
 			pages = append(pages, makeVerticalBodyPage(i, fmt.Sprintf("front-%03d.jpg", i), "", false))
 			// Make them sparse front matter.
@@ -290,14 +290,14 @@ func TestTwentyPageLeadingFrontMatterMirrorPair(t *testing.T) {
 func TestHorizontalHeadersAndFootersChangingChapter(t *testing.T) {
 	const w, h = 1200.0, 1700.0
 	var pages []PageInput
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		res := &ocr.Result{ImageWidth: w, ImageHeight: h}
 		head := "第一章 はじめに"
 		if i >= 5 {
 			head = "第二章 本論の展開"
 		}
 		addLine(res, 0, 0, head, 120, 70, 420, 102, 0)
-		for l := 0; l < 8; l++ {
+		for l := range 8 {
 			y1 := float32(220 + l*140)
 			addLine(res, 1, l, fmt.Sprintf("これは横書き本文の%dページ目の%d行目のテキストです。", i+1, l+1), 120, y1, 1080, y1+34, 0)
 		}
@@ -319,18 +319,18 @@ func TestHorizontalHeadersAndFootersChangingChapter(t *testing.T) {
 func TestSpreadScanRemoval(t *testing.T) {
 	const w, h = 2400.0, 1700.0
 	var pages []PageInput
-	for i := 0; i < 6; i++ {
+	for i := range 6 {
 		res := &ocr.Result{ImageWidth: w, ImageHeight: h}
 		leftNum := 10 + i*2
 		rightNum := leftNum + 1
 		// Left half body (vertical)
-		for l := 0; l < 4; l++ {
+		for l := range 4 {
 			x2 := float32(1050 - l*220)
 			addLine(res, 0, l, "左ページの本文がここに縦書きで並びます。", x2-36, 180, x2, 1450, 1)
 		}
 		addLine(res, 1, 0, fmt.Sprintf("%d 序章", leftNum), 100, 1560, 260, 1595, 0)
 		// Right half body (vertical)
-		for l := 0; l < 4; l++ {
+		for l := range 4 {
 			x2 := float32(2250 - l*220)
 			addLine(res, 2, l, "右ページの本文がここに縦書きで並びます。", x2-36, 180, x2, 1450, 1)
 		}
@@ -379,7 +379,7 @@ func TestForcedMarginMode(t *testing.T) {
 
 func BenchmarkProcessPages(b *testing.B) {
 	var pages []PageInput
-	for i := 0; i < 100; i++ {
+	for i := range 100 {
 		num := 1 + i
 		folioText := fmt.Sprintf("%03d", num)
 		left := i%2 == 0

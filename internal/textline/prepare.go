@@ -15,9 +15,9 @@ func (d *detector) searchConnection(immap []bool, idmap []int32) int {
 	stack := d.dfsStack[:0]
 
 	clusterIdx := 0
-	for y := 0; y < h; y++ {
+	for y := range h {
 		row := y * w
-		for x := 0; x < w; x++ {
+		for x := range w {
 			idx := row + x
 			if visit[idx] != 0 {
 				continue
@@ -134,7 +134,7 @@ func (d *detector) makeLineBlocker(sepImage []float32) []bool {
 	lineBlocker := make([]bool, total)
 	th := d.params.SepValueTh
 	hasAny := false
-	for i := 0; i < total; i++ {
+	for i := range total {
 		if sepImage[i] > th {
 			lineBlocker[i] = true
 			hasAny = true
@@ -146,7 +146,7 @@ func (d *detector) makeLineBlocker(sepImage []float32) []bool {
 	blockerCluster := d.chainIDMap[:total]
 	clusterCount := d.searchConnection(lineBlocker, blockerCluster)
 	clusterWeight := make([]float64, clusterCount)
-	for i := 0; i < total; i++ {
+	for i := range total {
 		id := blockerCluster[i]
 		if id < 0 {
 			continue
@@ -154,7 +154,7 @@ func (d *detector) makeLineBlocker(sepImage []float32) []bool {
 		clusterWeight[id] += float64(sepImage[i])
 	}
 	limit := float64(sepClusterTh)
-	for i := 0; i < total; i++ {
+	for i := range total {
 		id := blockerCluster[i]
 		if id < 0 {
 			continue

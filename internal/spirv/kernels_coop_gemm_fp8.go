@@ -221,7 +221,7 @@ func buildCoopGEMMFP8xFP8(tileMode int, splitK, outF16Epi bool) []uint32 {
 	if tileNSize == 128 {
 		bShift, bMask, bStepRows = kb.C3, 7, 32 // 8 uvec4/row -> 256/8 = 32 rows/step
 	} else {
-		bShift, bMask, bStepRows = kb.C2, 3, localX / 4 // 4 uvec4/row -> 32 (64x64) or 64 (128x64) rows/step
+		bShift, bMask, bStepRows = kb.C2, 3, localX/4 // 4 uvec4/row -> 32 (64x64) or 64 (128x64) rows/step
 	}
 	ldBRow0 := kb.Shr(lid, bShift)
 	ldBColV4 := kb.BitAnd(lid, kb.M.ConstantU32(kb.TU32, bMask))
@@ -241,7 +241,7 @@ func buildCoopGEMMFP8xFP8(tileMode int, splitK, outF16Epi bool) []uint32 {
 	ptrA := make([][4]uint32, hmCount)
 	for hm := uint32(0); hm < hmCount; hm++ {
 		mOff := kb.IMul(kb.IAdd(subMInWG, kb.M.ConstantU32(kb.TU32, hm*16)), c20)
-		for ks := uint32(0); ks < 4; ks++ {
+		for ks := range uint32(4) {
 			ptrA[hm][ks] = kb.M.NewID()
 			kb.M.Op(OpAccessChain, ptrS, ptrA[hm][ks], smem, kb.IAdd(mOff, kb.M.ConstantU32(kb.TU32, ks*4)))
 		}
@@ -249,7 +249,7 @@ func buildCoopGEMMFP8xFP8(tileMode int, splitK, outF16Epi bool) []uint32 {
 	ptrB := make([][4]uint32, hnCount)
 	for hn := uint32(0); hn < hnCount; hn++ {
 		nColU32 := kb.IAdd(kb.Shr(subNInWG, kb.C2), kb.M.ConstantU32(kb.TU32, hn*4)) // 16 fp8 = 4 u32
-		for ks := uint32(0); ks < 4; ks++ {
+		for ks := range uint32(4) {
 			ptrB[hn][ks] = kb.M.NewID()
 			kb.M.Op(OpAccessChain, ptrS, ptrB[hn][ks], smem, kb.IAdd(smBOff, kb.IAdd(kb.IMul(kb.M.ConstantU32(kb.TU32, ks*16), cSmBStride), nColU32)))
 		}
@@ -261,7 +261,7 @@ func buildCoopGEMMFP8xFP8(tileMode int, splitK, outF16Epi bool) []uint32 {
 			cReg[i] = kb.M.NewID()
 			kb.M.Op(OpLoad, tMatC, cReg[i], vC[i])
 		}
-		for ks := uint32(0); ks < 4; ks++ {
+		for ks := range uint32(4) {
 			b0 := kb.M.NewID()
 			kb.M.Op(OpCooperativeMatrixLoadKHR, tMatB, b0, ptrB[0][ks], cRowMajor, cSmBStride, MemAccessNonPrivatePointer)
 			b1 := kb.M.NewID()
@@ -357,9 +357,9 @@ func buildCoopGEMMFP8xFP8(tileMode int, splitK, outF16Epi bool) []uint32 {
 				}
 				kb.ForU32DontUnroll(kb.C0, kb.M.ConstantU32(kb.TU32, 4), kb.C1, func(e uint32) {
 					pairIdx := kb.IAdd(kb.Shl(e, kb.C5), lane)
-					lr := kb.Shr(pairIdx, kb.C3)                // 0..15
+					lr := kb.Shr(pairIdx, kb.C3)                               // 0..15
 					lcPair := kb.BitAnd(pairIdx, kb.M.ConstantU32(kb.TU32, 7)) // 0..7
-					lc0 := kb.Shl(lcPair, kb.C1)                // 0,2,...,14
+					lc0 := kb.Shl(lcPair, kb.C1)                               // 0,2,...,14
 					mGlob := kb.IAdd(tileM, kb.IAdd(subMInWG, kb.IAdd(kb.M.ConstantU32(kb.TU32, hm*16), lr)))
 					nGlob0 := kb.IAdd(tileN, kb.IAdd(subNInWG, kb.IAdd(kb.M.ConstantU32(kb.TU32, hn*16), lc0)))
 					nGlob1 := kb.IAdd(nGlob0, kb.C1)

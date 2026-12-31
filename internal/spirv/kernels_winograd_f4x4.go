@@ -140,7 +140,7 @@ func buildWinogradInF4x4(inF16 bool) []uint32 {
 
 			var yValid [6]uint32
 			var yBase [6]uint32
-			for r := 0; r < 6; r++ {
+			for r := range 6 {
 				iy := oy0
 				if r > 0 {
 					iy = kb.SAdd(oy0, kb.M.ConstantS32(kb.TS32, int32(r)))
@@ -150,7 +150,7 @@ func buildWinogradInF4x4(inF16 bool) []uint32 {
 			}
 			var xValid [6]uint32
 			var xSafe [6]uint32
-			for c := 0; c < 6; c++ {
+			for c := range 6 {
 				ix := ox0
 				if c > 0 {
 					ix = kb.SAdd(ox0, kb.M.ConstantS32(kb.TS32, int32(c)))
@@ -161,9 +161,9 @@ func buildWinogradInF4x4(inF16 bool) []uint32 {
 
 			// Compute t = B^T d column-by-column to minimize live registers.
 			var t [6][6]uint32
-			for c := 0; c < 6; c++ {
+			for c := range 6 {
 				var col [6]uint32
-				for r := 0; r < 6; r++ {
+				for r := range 6 {
 					ok := kb.LogAnd(yValid[r], xValid[c])
 					var val uint32
 					if inF16 {
@@ -174,15 +174,15 @@ func buildWinogradInF4x4(inF16 bool) []uint32 {
 					col[r] = kb.Select(kb.TF32, ok, val, kb.CF0)
 				}
 				tc := kb.winogradF4x4BT1D(col)
-				for r := 0; r < 6; r++ {
+				for r := range 6 {
 					t[r][c] = tc[r]
 				}
 			}
 
 			// Compute V = t * B row-by-row and emit FP16 immediately.
-			for r := 0; r < 6; r++ {
+			for r := range 6 {
 				vr := kb.winogradF4x4BT1D(t[r])
-				for c := 0; c < 6; c++ {
+				for c := range 6 {
 					p := uint32(r*6 + c)
 					dstIdx := kb.IAdd(kb.IMul(kb.M.ConstantU32(kb.TU32, p), freqStride), dstCol)
 					kb.StoreU16(vBufU16, dstIdx, kb.f32ToF16U16(vr[c]))
@@ -192,7 +192,7 @@ func buildWinogradInF4x4(inF16 bool) []uint32 {
 		kb.If(kb.LogNot(active), func() {
 			zero16 := kb.M.NewID()
 			kb.M.Op(OpUConvert, kb.TU16, zero16, kb.C0)
-			for p := uint32(0); p < 36; p++ {
+			for p := range uint32(36) {
 				dstIdx := kb.IAdd(kb.IMul(kb.M.ConstantU32(kb.TU32, p), freqStride), dstCol)
 				kb.StoreU16(vBufU16, dstIdx, zero16)
 			}
@@ -263,15 +263,15 @@ func buildWinogradOutF4x4(outF16 bool) []uint32 {
 
 			// Compute t = A^T M column-by-column (6 columns -> [4][6]).
 			var t [4][6]uint32
-			for c := 0; c < 6; c++ {
+			for c := range 6 {
 				var col [6]uint32
-				for r := 0; r < 6; r++ {
+				for r := range 6 {
 					p := uint32(r*6 + c)
 					idx := kb.IAdd(kb.IMul(kb.M.ConstantU32(kb.TU32, p), freqStride), srcCol)
 					col[r] = kb.UnpackFP16Low(kb.LoadU16AsU32(mBufU16, idx))
 				}
 				tc := kb.winogradF4x4AT1D(col)
-				for r := 0; r < 4; r++ {
+				for r := range 4 {
 					t[r][c] = tc[r]
 				}
 			}
@@ -292,7 +292,7 @@ func buildWinogradOutF4x4(outF16 bool) []uint32 {
 				wHalf := kb.Shr(w, kb.C1)
 				chanBaseHalf := kb.IMul(oc, kb.IMul(h, wHalf))
 				owHalf0 := kb.Shr(ow0, kb.C1)
-				for r := uint32(0); r < 4; r++ {
+				for r := range uint32(4) {
 					yr := kb.winogradF4x4AT1D(t[r])
 					oh := oh0
 					if r > 0 {
@@ -300,7 +300,7 @@ func buildWinogradOutF4x4(outF16 bool) []uint32 {
 					}
 					inH := kb.ULt(oh, h)
 					rowBaseHalf := kb.IAdd(chanBaseHalf, kb.IMul(oh, wHalf))
-					for pair := uint32(0); pair < 2; pair++ {
+					for pair := range uint32(2) {
 						owH := owHalf0
 						if pair == 1 {
 							owH = kb.IAdd(owHalf0, kb.C1)
@@ -322,7 +322,7 @@ func buildWinogradOutF4x4(outF16 bool) []uint32 {
 				}
 			} else {
 				chanBase := kb.IMul(oc, kb.IMul(h, w))
-				for r := uint32(0); r < 4; r++ {
+				for r := range uint32(4) {
 					yr := kb.winogradF4x4AT1D(t[r])
 					oh := oh0
 					if r > 0 {
@@ -330,7 +330,7 @@ func buildWinogradOutF4x4(outF16 bool) []uint32 {
 					}
 					inH := kb.ULt(oh, h)
 					rowBase := kb.IAdd(chanBase, kb.IMul(oh, w))
-					for c := uint32(0); c < 4; c++ {
+					for c := range uint32(4) {
 						ow := ow0
 						if c > 0 {
 							ow = kb.IAdd(ow0, kb.M.ConstantU32(kb.TU32, c))

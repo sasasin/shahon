@@ -4,12 +4,13 @@ import "math"
 
 // FlashDiffAttnPC is the push-constant layout for BuildFlashDiffAttn (88 bytes).
 // Computes fused Differential Multi-Head Attention + subln LayerNorm + head-merge layout:
-//   Q, K, V: [B, S, H*32] FP32 (H*32 == C, D_qk = 16 per half-head, D_v = 32 per head),
-//            or strided column slices with row strides QStride/KStride/VStride (0 = H*32).
-//   Mask:    optional [B, S] FP32 broadcast mask (0 = disabled)
-//   Gamma:   [32] FP32 subln weight
-//   Beta:    [32] FP32 subln bias
-//   Out:     [B, S, H*32] FP32
+//
+//	Q, K, V: [B, S, H*32] FP32 (H*32 == C, D_qk = 16 per half-head, D_v = 32 per head),
+//	         or strided column slices with row strides QStride/KStride/VStride (0 = H*32).
+//	Mask:    optional [B, S] FP32 broadcast mask (0 = disabled)
+//	Gamma:   [32] FP32 subln weight
+//	Beta:    [32] FP32 subln bias
+//	Out:     [B, S, H*32] FP32
 type FlashDiffAttnPC struct {
 	AddrQ     uint64
 	AddrK     uint64
@@ -128,7 +129,7 @@ func BuildFlashDiffAttn() []uint32 {
 	var validK [4]uint32
 	max1 := negInf
 	max2 := negInf
-	for j := uint32(0); j < 4; j++ {
+	for j := range uint32(4) {
 		k := kb.IAdd(lane, kb.M.ConstantU32(kb.TU32, j*32))
 		vk := kb.ULt(k, S)
 		validK[j] = vk
@@ -141,7 +142,7 @@ func BuildFlashDiffAttn() []uint32 {
 			kBase := kb.IMul(k, c33)
 			acc1 := mVal
 			acc2 := mVal
-			for d := uint32(0); d < 16; d++ {
+			for d := range uint32(16) {
 				cd := kb.M.ConstantU32(kb.TU32, d)
 				cd16 := kb.M.ConstantU32(kb.TU32, d+16)
 				acc1 = kb.FMA(kb.LoadSharedF32(qLDS, ptrQ, kb.IAdd(qBase, cd)),
@@ -167,7 +168,7 @@ func BuildFlashDiffAttn() []uint32 {
 	var e1, e2 [4]uint32
 	sum1 := kb.CF0
 	sum2 := kb.CF0
-	for j := uint32(0); j < 4; j++ {
+	for j := range uint32(4) {
 		kp1 := kb.LogAnd(validK[j], kb.LogNot(allNI1))
 		kp2 := kb.LogAnd(validK[j], kb.LogNot(allNI2))
 		x1 := kb.Select(kb.TF32, kp1, s1[j], safeM1)
@@ -183,7 +184,7 @@ func BuildFlashDiffAttn() []uint32 {
 	rSum2 := kb.SubgroupFAdd(sum2)
 	inv1 := kb.Select(kb.TF32, kb.FGt(rSum1, kb.CF0), kb.FDiv(kb.CF1, rSum1), kb.CF0)
 	inv2 := kb.Select(kb.TF32, kb.FGt(rSum2, kb.CF0), kb.FDiv(kb.CF1, rSum2), kb.CF0)
-	for j := uint32(0); j < 4; j++ {
+	for j := range uint32(4) {
 		k := kb.IAdd(lane, kb.M.ConstantU32(kb.TU32, j*32))
 		w := kb.FSub(kb.FMul(e1[j], inv1), kb.FMul(lambda, kb.FMul(e2[j], inv2)))
 		kb.If(validK[j], func() {

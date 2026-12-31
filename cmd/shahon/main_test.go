@@ -128,9 +128,9 @@ func TestParseFolioArgs(t *testing.T) {
 func writeSyntheticBookJSONs(t *testing.T, dir string, count int) []string {
 	t.Helper()
 	var paths []string
-	for i := 0; i < count; i++ {
+	for i := range count {
 		res := &ocr.Result{}
-		for l := 0; l < 5; l++ {
+		for l := range 5 {
 			x2 := float32(1050 - l*160)
 			txt := fmt.Sprintf("本文の文章です。ページ%dの%d行目。", i+1, l+1)
 			res.Line = append(res.Line, ocr.LineInfo{

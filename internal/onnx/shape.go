@@ -354,7 +354,7 @@ func inferNode(n *Node, si *ShapeInfo) error {
 			return fmt.Errorf("Pad len(pads)=%d != 2*rank(%d)", len(pads), rank)
 		}
 		out := slices.Clone(a.Shape)
-		for i := 0; i < rank; i++ {
+		for i := range rank {
 			out[i] += pads[i] + pads[i+rank]
 		}
 		set(0, a.DataType, out)
@@ -464,7 +464,8 @@ func inferNode(n *Node, si *ShapeInfo) error {
 		if err != nil {
 			return err
 		}
-		if len(n.Inputs) >= 4 && n.Inputs[3] != "" {
+		switch {
+		case len(n.Inputs) >= 4 && n.Inputs[3] != "":
 			szT, ok := si.Constants[n.Inputs[3]]
 			if !ok {
 				return fmt.Errorf("Resize sizes %q is not constant", n.Inputs[3])
@@ -474,7 +475,7 @@ func inferNode(n *Node, si *ShapeInfo) error {
 				return err
 			}
 			set(0, x.DataType, sz)
-		} else if len(n.Inputs) >= 3 && n.Inputs[2] != "" {
+		case len(n.Inputs) >= 3 && n.Inputs[2] != "":
 			scT, ok := si.Constants[n.Inputs[2]]
 			if !ok {
 				return fmt.Errorf("Resize scales %q is not constant", n.Inputs[2])
@@ -491,7 +492,7 @@ func inferNode(n *Node, si *ShapeInfo) error {
 				out[i] = int64(math.Floor(float64(d) * float64(sc[i])))
 			}
 			set(0, x.DataType, out)
-		} else {
+		default:
 			return fmt.Errorf("Resize has neither scales nor sizes")
 		}
 
@@ -527,7 +528,7 @@ func broadcastShape(a, b []int64) ([]int64, error) {
 	ra, rb := len(a), len(b)
 	r := max(ra, rb)
 	out := make([]int64, r)
-	for i := 0; i < r; i++ {
+	for i := range r {
 		da := int64(1)
 		if idx := ra - r + i; idx >= 0 {
 			da = a[idx]
@@ -536,13 +537,14 @@ func broadcastShape(a, b []int64) ([]int64, error) {
 		if idx := rb - r + i; idx >= 0 {
 			db = b[idx]
 		}
-		if da == db {
+		switch {
+		case da == db:
 			out[i] = da
-		} else if da == 1 {
+		case da == 1:
 			out[i] = db
-		} else if db == 1 {
+		case db == 1:
 			out[i] = da
-		} else {
+		default:
 			return nil, fmt.Errorf("incompatible broadcast shapes %v and %v", a, b)
 		}
 	}
@@ -761,10 +763,10 @@ func FoldBatchNorm(g *Graph) (int, error) {
 
 					newW := make([]float32, len(wData))
 					newB := make([]float32, outC)
-					for c := 0; c < outC; c++ {
+					for c := range outC {
 						factor := float64(scale[c]) / math.Sqrt(float64(variance[c])+eps)
 						base := c * inner
-						for i := 0; i < inner; i++ {
+						for i := range inner {
 							newW[base+i] = float32(float64(wData[base+i]) * factor)
 						}
 						newB[c] = float32((float64(convBias[c])-float64(mean[c]))*factor + float64(biasBN[c]))
