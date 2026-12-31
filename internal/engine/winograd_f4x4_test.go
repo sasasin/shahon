@@ -215,7 +215,7 @@ func TestWinogradF4x4GPU(t *testing.T) {
 					TilesH: uint32(tilesH), TilesW: uint32(tilesW), NumTilesPad: uint32(ntPad),
 					TileYStart: 0, ColStrideU32: uint32(ntPadTotal), BaseColU32: uint32(bi * ntPad),
 				}
-				ctx.CmdBindDispatch(cb, inPipe, unsafe.Pointer(&inPC), uint32(unsafe.Sizeof(inPC)), uint32((cinPad*ntPad+255)/256), 1, 1)
+				ctx.CmdBindDispatch(cb, inPipe, unsafe.Pointer(&inPC), uint32(unsafe.Sizeof(inPC)), [3]uint32{uint32((cinPad*ntPad + 255) / 256), 1, 1})
 			}
 			ctx.CmdBarrierAll(cb)
 			gpc := spirv.CoopGEMMF16PC{
@@ -224,9 +224,9 @@ func TestWinogradF4x4GPU(t *testing.T) {
 				StrideA: uint32(tc.cout * cinPad), StrideB: uint32(cinPad * ntPadTotal), StrideC: uint32(tc.cout * ntPadTotal),
 			}
 			if ntPadTotal >= 128 {
-				ctx.CmdBindDispatch(cb, pipes.gemmCoopF16_64x128_F16, unsafe.Pointer(&gpc), uint32(unsafe.Sizeof(gpc)), uint32((ntPadTotal+127)/128), uint32((tc.cout+63)/64), 36)
+				ctx.CmdBindDispatch(cb, pipes.gemmCoopF16_64x128_F16, unsafe.Pointer(&gpc), uint32(unsafe.Sizeof(gpc)), [3]uint32{uint32((ntPadTotal + 127) / 128), uint32((tc.cout + 63) / 64), 36})
 			} else {
-				ctx.CmdBindDispatch(cb, pipes.gemmCoopF16_64_F16, unsafe.Pointer(&gpc), uint32(unsafe.Sizeof(gpc)), uint32((ntPadTotal+63)/64), uint32((tc.cout+63)/64), 36)
+				ctx.CmdBindDispatch(cb, pipes.gemmCoopF16_64_F16, unsafe.Pointer(&gpc), uint32(unsafe.Sizeof(gpc)), [3]uint32{uint32((ntPadTotal + 63) / 64), uint32((tc.cout + 63) / 64), 36})
 			}
 			ctx.CmdBarrierAll(cb)
 			for bi := 0; bi < tc.B; bi++ {
@@ -241,7 +241,7 @@ func TestWinogradF4x4GPU(t *testing.T) {
 					HasBias: 1, ActMode: tc.actMode, TileYStart: 0,
 					AddrRes: resAddr, ColStrideU32: uint32(ntPadTotal), BaseColU32: uint32(bi * ntPad),
 				}
-				ctx.CmdBindDispatch(cb, outPipe, unsafe.Pointer(&outPC), uint32(unsafe.Sizeof(outPC)), uint32((tc.cout*ntPad+255)/256), 1, 1)
+				ctx.CmdBindDispatch(cb, outPipe, unsafe.Pointer(&outPC), uint32(unsafe.Sizeof(outPC)), [3]uint32{uint32((tc.cout*ntPad + 255) / 256), 1, 1})
 			}
 			ctx.CmdBarrierAll(cb)
 			if err := ctx.EndCmd(cb); err != nil {

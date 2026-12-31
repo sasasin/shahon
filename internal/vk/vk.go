@@ -651,7 +651,8 @@ func (ctx *Context) EndCmd(cb *CommandBuffer) error {
 	return nil
 }
 
-func (ctx *Context) CmdBindDispatch(cb *CommandBuffer, pipe *ComputePipeline, pushData unsafe.Pointer, pushSize uint32, gx, gy, gz uint32) {
+func (ctx *Context) CmdBindDispatch(cb *CommandBuffer, pipe *ComputePipeline, pushData unsafe.Pointer, pushSize uint32, grid [3]uint32) {
+	gx, gy, gz := grid[0], grid[1], grid[2]
 	if ctx.Hook != nil {
 		ctx.Hook.BeforeDispatch(cb, pipe, gx, gy, gz)
 	}

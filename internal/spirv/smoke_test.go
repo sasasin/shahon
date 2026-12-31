@@ -116,7 +116,7 @@ func TestVecAddSmokeGPU(t *testing.T) {
 	if err := ctx.BeginCmd(cb, vk.CmdUsageOneTime); err != nil {
 		t.Fatalf("BeginCmd: %v", err)
 	}
-	ctx.CmdBindDispatch(cb, pipe, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), (n+63)/64, 1, 1)
+	ctx.CmdBindDispatch(cb, pipe, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), [3]uint32{(n + 63) / 64, 1, 1})
 	if err := ctx.EndCmd(cb); err != nil {
 		t.Fatalf("EndCmd: %v", err)
 	}

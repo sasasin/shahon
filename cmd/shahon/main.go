@@ -4,19 +4,15 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
-	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/sasasin/shahon/internal/config"
-	"github.com/sasasin/shahon/internal/engine"
 	"github.com/sasasin/shahon/internal/folio"
 	"github.com/sasasin/shahon/internal/imgutil"
 	"github.com/sasasin/shahon/internal/ocr"
-	"github.com/sasasin/shahon/internal/vk"
 )
 
 // version is optionally set at link time via -ldflags "-X main.version=v0.1.0".
@@ -80,45 +76,6 @@ func defaultModelDir() string {
 	return filepath.Dir(exe)
 }
 
-func formatVersion(explicit string, bi *debug.BuildInfo, goos, goarch string) string {
-	goVer := runtime.Version()
-	if bi != nil && bi.GoVersion != "" {
-		goVer = bi.GoVersion
-	}
-	if v := strings.TrimSpace(explicit); v != "" {
-		return fmt.Sprintf("shahon %s (%s %s/%s)", v, goVer, goos, goarch)
-	}
-	if bi != nil && bi.Main.Version != "" && bi.Main.Version != "(devel)" {
-		return fmt.Sprintf("shahon %s (%s %s/%s)", bi.Main.Version, goVer, goos, goarch)
-	}
-	if bi != nil {
-		var rev, modified string
-		for _, s := range bi.Settings {
-			switch s.Key {
-			case "vcs.revision":
-				rev = s.Value
-			case "vcs.modified":
-				modified = s.Value
-			}
-		}
-		if rev != "" {
-			if len(rev) > 7 {
-				rev = rev[:7]
-			}
-			if modified == "true" {
-				rev += "+dirty"
-			}
-			return fmt.Sprintf("shahon dev (%s, %s %s/%s)", rev, goVer, goos, goarch)
-		}
-	}
-	return fmt.Sprintf("shahon dev (%s %s/%s)", goVer, goos, goarch)
-}
-
-func versionString() string {
-	bi, _ := debug.ReadBuildInfo()
-	return formatVersion(version, bi, runtime.GOOS, runtime.GOARCH)
-}
-
 func printUsage() {
 	fmt.Fprintf(os.Stderr, `使い方: shahon [オプション] [IMAGE ...]
 
@@ -164,21 +121,159 @@ func printUsage() {
 `)
 }
 
+func parseNonNegInt(v, label string) (int, error) {
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 0 {
+		return 0, fmt.Errorf("不正な %s 値: %s", label, v)
+	}
+	return n, nil
+}
+
+func parseFloatOpt(v, label string) (float64, error) {
+	f, err := strconv.ParseFloat(v, 64)
+	if err != nil {
+		return 0, fmt.Errorf("不正な %s 値: %s", label, v)
+	}
+	return f, nil
+}
+
+func applyFolioOption(opts *cliOpts, name, v string) error {
+	switch name {
+	case "--strip-folio-mode":
+		m, err := folio.ParseMode(v)
+		if err != nil {
+			return err
+		}
+		opts.stripFolioMode, opts.stripFolioModeSet, opts.stripFolio = m, true, true
+	case "--strip-margin":
+		ms, err := folio.ParseMarginSpec(v)
+		if err != nil {
+			return err
+		}
+		opts.stripMargin, opts.stripMarginSet = ms, true
+	case "--folio-json":
+		jm, err := folio.ParseJSONMode(v)
+		if err != nil {
+			return err
+		}
+		opts.folioJSON, opts.folioJSONSet = jm, true
+	case "--folio-suffix":
+		opts.folioSuffix = v
+	case "--folio-min-pages":
+		n, err := parseNonNegInt(v, "folio-min-pages")
+		if err != nil {
+			return err
+		}
+		opts.folioMinPages = n
+	case "--folio-report":
+		opts.folioReport = v
+	case "--merge-text":
+		opts.mergeText = v
+	case "--page-sep":
+		opts.pageSep, opts.pageSepSet = v, true
+	}
+	return nil
+}
+
+func applyNumericOption(opts *cliOpts, name, v string) error {
+	switch name {
+	case "-j", "--workers":
+		n, err := parseNonNegInt(v, "workers")
+		if err != nil {
+			return err
+		}
+		opts.workers = n
+	case "--restart-after":
+		n, err := parseNonNegInt(v, "restart-after")
+		if err != nil {
+			return err
+		}
+		opts.restartAfter = n
+	case "--resize":
+		f, err := parseFloatOpt(v, "resize")
+		if err != nil || f <= 0 {
+			return fmt.Errorf("不正な resize 値: %s", v)
+		}
+		opts.resize, opts.resizeSet = f, true
+	case "--detect-cut-off":
+		f, err := parseFloatOpt(v, "detect-cut-off")
+		if err != nil {
+			return err
+		}
+		opts.detectCutOff, opts.detectCutSet = f, true
+	case "--blank-cutoff":
+		f, err := parseFloatOpt(v, "blank-cutoff")
+		if err != nil {
+			return err
+		}
+		opts.blankCutoff, opts.blankCutSet = f, true
+	case "--deskew-max-angle":
+		f, err := parseFloatOpt(v, "deskew-max-angle")
+		if err != nil || f < 0.5 || f > 25.0 {
+			return fmt.Errorf("不正な deskew-max-angle 値: %s (0.5〜25.0)", v)
+		}
+		opts.deskewMaxAngle, opts.deskewMaxAngleSet, opts.deskew = f, true, true
+	}
+	return nil
+}
+
+func applyFlag(opts *cliOpts, name string, getVal func() (string, error)) error {
+	var err error
+	switch name {
+	case "--model-dir", "--engine-dir":
+		opts.modelDir, err = getVal()
+	case "--config-dir":
+		opts.configDir, err = getVal()
+	case "--gpu":
+		opts.gpu, err = getVal()
+	case "--output-dir":
+		opts.outputDir, err = getVal()
+		opts.outputDirSet = err == nil
+	case "--override":
+		opts.override = true
+	case "-v", "--verbose":
+		opts.verbose = true
+	case "--doctor":
+		opts.doctor = true
+	case "--version":
+		opts.version = true
+	case "--no-ruby":
+		opts.noRuby = true
+	case "--raw-output":
+		opts.rawOutput = true
+	case "--no-text":
+		opts.noText = true
+	case "--deskew":
+		opts.deskew = true
+	case "--strip-folio":
+		opts.stripFolio = true
+	case "--dry-run":
+		opts.dryRun = true
+	case "-j", "--workers", "--restart-after", "--resize", "--detect-cut-off", "--blank-cutoff", "--deskew-max-angle":
+		if v, gErr := getVal(); gErr != nil {
+			err = gErr
+		} else {
+			err = applyNumericOption(opts, name, v)
+		}
+	case "--strip-folio-mode", "--strip-margin", "--folio-json", "--folio-suffix", "--folio-min-pages", "--folio-report", "--merge-text", "--page-sep":
+		if v, gErr := getVal(); gErr != nil {
+			err = gErr
+		} else {
+			err = applyFolioOption(opts, name, v)
+		}
+	default:
+		return fmt.Errorf("不明なオプション: %s", name)
+	}
+	return err
+}
+
 // parseArgs parses flags and positional arguments in any order (like Python argparse).
 func parseArgs(args []string) (cliOpts, bool, error) {
 	opts := cliOpts{workers: 0}
 	endOfFlags := false
-
-	needVal := func(i int, name string) (string, int, error) {
-		if i+1 >= len(args) {
-			return "", i, fmt.Errorf("オプション %s には値が必要です", name)
-		}
-		return args[i+1], i + 1, nil
-	}
-
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
-		if endOfFlags {
+		if endOfFlags || !strings.HasPrefix(arg, "-") || arg == "-" {
 			opts.images = append(opts.images, arg)
 			continue
 		}
@@ -189,468 +284,340 @@ func parseArgs(args []string) (cliOpts, bool, error) {
 		if arg == "-h" || arg == "--help" {
 			return opts, true, nil
 		}
-		if !strings.HasPrefix(arg, "-") || arg == "-" {
-			opts.images = append(opts.images, arg)
-			continue
-		}
-
 		name, val, hasEq := strings.Cut(arg, "=")
 		getVal := func() (string, error) {
 			if hasEq {
 				return val, nil
 			}
-			v, ni, err := needVal(i, name)
-			i = ni
-			return v, err
+			if i+1 >= len(args) {
+				return "", fmt.Errorf("オプション %s には値が必要です", name)
+			}
+			i++
+			return args[i], nil
 		}
-
-		switch name {
-		case "--model-dir", "--engine-dir":
-			v, err := getVal()
-			if err != nil {
-				return opts, false, err
-			}
-			opts.modelDir = v
-		case "--config-dir":
-			v, err := getVal()
-			if err != nil {
-				return opts, false, err
-			}
-			opts.configDir = v
-		case "--gpu":
-			v, err := getVal()
-			if err != nil {
-				return opts, false, err
-			}
-			opts.gpu = v
-		case "--output-dir":
-			v, err := getVal()
-			if err != nil {
-				return opts, false, err
-			}
-			opts.outputDir = v
-			opts.outputDirSet = true
-		case "--override":
-			opts.override = true
-		case "-v", "--verbose":
-			opts.verbose = true
-		case "--doctor":
-			opts.doctor = true
-		case "--version":
-			opts.version = true
-		case "--no-ruby":
-			opts.noRuby = true
-		case "--raw-output":
-			opts.rawOutput = true
-		case "--no-text":
-			opts.noText = true
-		case "-j", "--workers":
-			v, err := getVal()
-			if err != nil {
-				return opts, false, err
-			}
-			n, err := strconv.Atoi(v)
-			if err != nil || n < 0 {
-				return opts, false, fmt.Errorf("不正な workers 値: %s", v)
-			}
-			opts.workers = n
-		case "--restart-after":
-			v, err := getVal()
-			if err != nil {
-				return opts, false, err
-			}
-			n, err := strconv.Atoi(v)
-			if err != nil {
-				return opts, false, fmt.Errorf("不正な restart-after 値: %s", v)
-			}
-			opts.restartAfter = n
-		case "--resize":
-			v, err := getVal()
-			if err != nil {
-				return opts, false, err
-			}
-			f, err := strconv.ParseFloat(v, 64)
-			if err != nil || f <= 0 {
-				return opts, false, fmt.Errorf("不正な resize 値: %s", v)
-			}
-			opts.resize = f
-			opts.resizeSet = true
-		case "--detect-cut-off":
-			v, err := getVal()
-			if err != nil {
-				return opts, false, err
-			}
-			f, err := strconv.ParseFloat(v, 64)
-			if err != nil {
-				return opts, false, fmt.Errorf("不正な detect-cut-off 値: %s", v)
-			}
-			opts.detectCutOff = f
-			opts.detectCutSet = true
-		case "--blank-cutoff":
-			v, err := getVal()
-			if err != nil {
-				return opts, false, err
-			}
-			f, err := strconv.ParseFloat(v, 64)
-			if err != nil {
-				return opts, false, fmt.Errorf("不正な blank-cutoff 値: %s", v)
-			}
-			opts.blankCutoff = f
-			opts.blankCutSet = true
-		case "--deskew":
-			opts.deskew = true
-		case "--deskew-max-angle":
-			v, err := getVal()
-			if err != nil {
-				return opts, false, err
-			}
-			f, err := strconv.ParseFloat(v, 64)
-			if err != nil || f < 0.5 || f > 25.0 {
-				return opts, false, fmt.Errorf("不正な deskew-max-angle 値: %s (0.5〜25.0)", v)
-			}
-			opts.deskewMaxAngle = f
-			opts.deskewMaxAngleSet = true
-			opts.deskew = true
-		case "--strip-folio":
-			opts.stripFolio = true
-		case "--strip-folio-mode":
-			v, err := getVal()
-			if err != nil {
-				return opts, false, err
-			}
-			m, err := folio.ParseMode(v)
-			if err != nil {
-				return opts, false, err
-			}
-			opts.stripFolioMode = m
-			opts.stripFolioModeSet = true
-			opts.stripFolio = true
-		case "--strip-margin":
-			v, err := getVal()
-			if err != nil {
-				return opts, false, err
-			}
-			ms, err := folio.ParseMarginSpec(v)
-			if err != nil {
-				return opts, false, err
-			}
-			opts.stripMargin = ms
-			opts.stripMarginSet = true
-		case "--folio-json":
-			v, err := getVal()
-			if err != nil {
-				return opts, false, err
-			}
-			jm, err := folio.ParseJSONMode(v)
-			if err != nil {
-				return opts, false, err
-			}
-			opts.folioJSON = jm
-			opts.folioJSONSet = true
-		case "--folio-suffix":
-			v, err := getVal()
-			if err != nil {
-				return opts, false, err
-			}
-			opts.folioSuffix = v
-		case "--folio-min-pages":
-			v, err := getVal()
-			if err != nil {
-				return opts, false, err
-			}
-			n, err := strconv.Atoi(v)
-			if err != nil || n < 0 {
-				return opts, false, fmt.Errorf("不正な folio-min-pages 値: %s", v)
-			}
-			opts.folioMinPages = n
-		case "--folio-report":
-			v, err := getVal()
-			if err != nil {
-				return opts, false, err
-			}
-			opts.folioReport = v
-		case "--merge-text":
-			v, err := getVal()
-			if err != nil {
-				return opts, false, err
-			}
-			opts.mergeText = v
-		case "--page-sep":
-			v, err := getVal()
-			if err != nil {
-				return opts, false, err
-			}
-			opts.pageSep = v
-			opts.pageSepSet = true
-		case "--dry-run":
-			opts.dryRun = true
-		default:
-			return opts, false, fmt.Errorf("不明なオプション: %s", name)
+		if err := applyFlag(&opts, name, getVal); err != nil {
+			return opts, false, err
 		}
 	}
 	return opts, false, nil
 }
 
-func runDoctor(modelDir, configDir, gpuSpec string) int {
-	fmt.Println("[doctor] 環境チェック")
-	missing := 0
-
-	fmt.Println("\nvulkan:")
-	devs, listErr := vk.ListDevices()
-	ctx, err := vk.NewContextWithGPU(gpuSpec)
-	if listErr == nil && len(devs) > 0 {
-		fmt.Println("  devices:")
-		for _, d := range devs {
-			tag := ""
-			if ctx != nil && d.Index == ctx.Info.DeviceIndex {
-				tag = " *selected"
-			} else if !d.Supported {
-				tag = fmt.Sprintf(" (unsupported: %s)", d.Reason)
-			}
-			fmt.Printf("    [%d] %s [%s, Vulkan %s]%s\n",
-				d.Index, d.Name, vk.DeviceTypeName(d.DeviceType), vk.FormatAPIVersion(d.APIVersion), tag)
-		}
-	}
-	if err != nil {
-		fmt.Printf("  [NG]      libvulkan.so.1 / GPU 初期化失敗: %v\n", err)
-		missing++
-	} else {
-		fmt.Printf("  [OK]      %s (Vulkan %s)\n", ctx.Info.Name, vk.FormatAPIVersion(ctx.Info.APIVersion))
-		fmt.Printf("            subgroup:  native=%d (sizeControl32=%v, range=%d..%d)\n",
-			ctx.Info.SubgroupSize, ctx.Info.HasSubgroupSizeControl,
-			ctx.Info.MinSubgroupSize, ctx.Info.MaxSubgroupSize)
-		precMode, precErr := engine.ResolvePrecisionMode(ctx)
-		if precErr != nil {
-			fmt.Printf("  [NG]      precision: %v\n", precErr)
-			missing++
-		} else {
-			fmt.Printf("            precision: %s (CoopMat F16=%v, FP8=%v)\n",
-				precMode, engine.SupportsCoopF16(ctx), engine.SupportsCoopFP8E4M3(ctx))
-		}
-		ctx.Close()
-	}
-
-	fmt.Printf("\nmodel-dir: %s\n", modelDir)
-	for _, f := range requiredModels {
-		p := filepath.Join(modelDir, f)
-		if _, err := os.Stat(p); err == nil {
-			fmt.Printf("  [OK]      %s\n", f)
-		} else {
-			fmt.Printf("  [MISSING] %s\n", f)
-			missing++
-		}
-	}
-	if _, err := os.Stat(filepath.Join(modelDir, "CodeDecoder.onnx")); err == nil {
-		fmt.Println("  [--]      CodeDecoder.onnx  (未使用・省略可)")
-	}
-
-	fmt.Printf("\nconfig-dir: %s\n", configDir)
-	for _, f := range []string{"param.config", "ruby.config", "path.config"} {
-		if _, err := os.Stat(filepath.Join(configDir, f)); err == nil {
-			fmt.Printf("  [OK]      %s\n", f)
-		} else {
-			fmt.Printf("  [--]      %s  (任意: なければデフォルト値を使用)\n", f)
-		}
-	}
-
-	fmt.Println()
-	if missing == 0 {
-		fmt.Println("結果: OK (必須環境・ファイルはすべて揃っています)")
-		return 0
-	}
-	fmt.Printf("結果: NG (問題が %d 件あります)\n", missing)
-	return 1
+type runContext struct {
+	opts         cliOpts
+	modelDir     string
+	configDir    string
+	gpuSpec      string
+	folioEnabled bool
+	folioOpts    folio.Options
+	params       config.ParamConfig
+	rubyCfg      config.RubyConfig
+	outputDir    string
+	override     bool
+	validInputs  []string
+	jsonMode     bool
 }
 
-func isJSONPath(p string) bool {
-	return strings.HasSuffix(strings.ToLower(p), ".json")
+func buildRunContext(opts cliOpts) (runContext, int) {
+	rc := runContext{opts: opts}
+	rc.modelDir = opts.modelDir
+	if rc.modelDir == "" {
+		rc.modelDir = defaultModelDir()
+	}
+	rc.configDir = opts.configDir
+	if rc.configDir == "" {
+		rc.configDir = rc.modelDir
+	}
+	rc.gpuSpec = opts.gpu
+	if rc.gpuSpec == "" {
+		rc.gpuSpec = os.Getenv("SHAHON_GPU")
+	}
+	if opts.doctor {
+		return rc, 0
+	}
+	if len(opts.images) == 0 {
+		fmt.Fprintln(os.Stderr, "ERROR: 処理する IMAGE を 1 つ以上指定してください（または --doctor で環境チェック）")
+		printUsage()
+		return rc, 2
+	}
+	rc.folioEnabled = opts.stripFolio || opts.stripFolioModeSet || opts.stripMarginSet
+	rc.folioOpts = folio.Options{
+		Mode:     folio.ModeBoth,
+		Margin:   opts.stripMargin,
+		JSONMode: folio.JSONRemove,
+		MinPages: opts.folioMinPages,
+	}
+	if opts.stripFolioModeSet {
+		rc.folioOpts.Mode = opts.stripFolioMode
+	}
+	if opts.folioJSONSet {
+		rc.folioOpts.JSONMode = opts.folioJSON
+	}
+	if opts.stripFolioMode == folio.ModeMargin && opts.stripMargin.IsZero() {
+		fmt.Fprintln(os.Stderr, "ERROR: --strip-folio-mode=margin には --strip-margin の指定が必要です")
+		return rc, 2
+	}
+	jsonCount := 0
+	for _, p := range opts.images {
+		if isJSONPath(p) {
+			jsonCount++
+		}
+	}
+	if jsonCount > 0 && jsonCount < len(opts.images) {
+		fmt.Fprintln(os.Stderr, "ERROR: 画像ファイルと .json ファイルを混在して指定することはできません")
+		return rc, 2
+	}
+	rc.jsonMode = jsonCount == len(opts.images)
+	rc.loadConfigs()
+	rc.validInputs = resolveValidInputs(opts.images)
+	if len(rc.validInputs) == 0 {
+		fmt.Fprintln(os.Stderr, "処理対象のファイルがありません。")
+		return rc, 1
+	}
+	return rc, -1
 }
 
-func unescapeSep(s string) string {
-	var b strings.Builder
-	b.Grow(len(s))
-	for i := 0; i < len(s); i++ {
-		if s[i] == '\\' && i+1 < len(s) {
-			switch s[i+1] {
-			case 'n':
-				b.WriteByte('\n')
-				i++
-				continue
-			case 'r':
-				b.WriteByte('\r')
-				i++
-				continue
-			case 't':
-				b.WriteByte('\t')
-				i++
-				continue
-			case 'f':
-				b.WriteByte('\f')
-				i++
-				continue
-			case '\\':
-				b.WriteByte('\\')
-				i++
-				continue
-			}
-		}
-		b.WriteByte(s[i])
+func (rc *runContext) loadConfigs() {
+	if rc.opts.verbose && rc.opts.restartAfter != 0 {
+		fmt.Fprintf(os.Stderr, "[config] --restart-after=%d は無視されます\n", rc.opts.restartAfter)
 	}
-	return b.String()
+	rc.params = config.LoadParamConfig(rc.configDir)
+	if rc.opts.verbose && len(rc.params.IgnoredKeys) > 0 {
+		fmt.Fprintf(os.Stderr, "[config] Windows 専用キーを無視: %s\n", strings.Join(rc.params.IgnoredKeys, ", "))
+	}
+	if rc.opts.resizeSet {
+		rc.params.Resize = rc.opts.resize
+	}
+	if rc.opts.detectCutSet {
+		rc.params.DetectCutOff = float32(rc.opts.detectCutOff)
+	}
+	if rc.opts.blankCutSet {
+		rc.params.BlankCutoff = rc.opts.blankCutoff
+	}
+	if rc.opts.deskew {
+		rc.params.Deskew = true
+	}
+	if rc.opts.deskewMaxAngleSet {
+		rc.params.DeskewMaxAngle = rc.opts.deskewMaxAngle
+	}
+	rc.rubyCfg = config.LoadRubyConfig(rc.configDir)
+	if rc.opts.noRuby {
+		rc.rubyCfg.OutputRuby = false
+	}
+	if rc.opts.rawOutput {
+		rc.rubyCfg.RawOutput = true
+	}
+	if rc.opts.noText {
+		rc.rubyCfg.OutputText = false
+	}
+	pathCfg := config.LoadPathConfig(rc.configDir)
+	rc.outputDir = pathCfg.OutputDir
+	if rc.opts.outputDirSet {
+		rc.outputDir = rc.opts.outputDir
+	}
+	rc.override = pathCfg.Override || rc.opts.override
 }
 
-func writeReport(reportPath string, text string, showOnStderr bool) error {
-	if reportPath == "-" {
-		_, err := fmt.Fprint(os.Stdout, text)
-		return err
-	}
-	if reportPath != "" {
-		if dir := filepath.Dir(reportPath); dir != "" && dir != "." {
-			if err := os.MkdirAll(dir, 0o755); err != nil {
-				return err
-			}
+func resolveValidInputs(inputs []string) []string {
+	var valid []string
+	for _, inp := range inputs {
+		abs, err := filepath.Abs(inp)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "WARNING: パス解決に失敗しました、スキップします: %s (%v)\n", inp, err)
+			continue
 		}
-		if err := os.WriteFile(reportPath, []byte(text), 0o644); err != nil {
-			return err
+		if _, err := os.Stat(abs); err != nil {
+			fmt.Fprintf(os.Stderr, "WARNING: ファイルが見つかりません、スキップします: %s\n", inp)
+			continue
 		}
-		if showOnStderr {
-			fmt.Fprint(os.Stderr, text)
-		}
-		return nil
+		valid = append(valid, abs)
 	}
-	if showOnStderr {
-		fmt.Fprint(os.Stderr, text)
-	}
-	return nil
+	return valid
 }
 
-func writeBatchOutputs(
-	inputPaths []string,
-	results []*ocr.Result,
-	reports []folio.PageReport,
-	folioEnabled bool,
-	folioOpts folio.Options,
-	opts cliOpts,
-	outputDir string,
-	override bool,
-	rubyCfg config.RubyConfig,
-) int {
+func (rc runContext) applyFolioOrPassthrough(pages []folio.PageInput, raw []*ocr.Result) ([]*ocr.Result, []folio.PageReport) {
+	if rc.folioEnabled {
+		return folio.ProcessPages(pages, rc.folioOpts)
+	}
+	reports := make([]folio.PageReport, len(pages))
+	for i, pg := range pages {
+		ct := ""
+		if pg.Result != nil {
+			ct = pg.Result.Text
+		}
+		reports[i] = folio.PageReport{PageIndex: pg.Index, PageName: pg.Name, CleanText: ct}
+	}
+	return raw, reports
+}
+
+func (rc runContext) runJSONMode() int {
+	pages := make([]folio.PageInput, 0, len(rc.validInputs))
+	keptPaths := make([]string, 0, len(rc.validInputs))
+	rawResults := make([]*ocr.Result, 0, len(rc.validInputs))
 	errCount := 0
-	if folioEnabled {
-		repText := folio.FormatReport(reports)
-		if err := writeReport(opts.folioReport, repText, opts.dryRun || opts.verbose); err != nil {
-			fmt.Fprintf(os.Stderr, "ERROR: レポート書き込み失敗: %v\n", err)
-			return 1
+	for _, jp := range rc.validInputs {
+		res, err := ocr.ReadJSON(jp)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "ERROR: JSON 読み込み失敗 (%s): %v\n", jp, err)
+			errCount++
+			continue
 		}
+		var w, h float32
+		if st, err := os.Stat(jp[:len(jp)-5]); err == nil && !st.IsDir() {
+			if iw, ih, err := imgutil.ReadImageSize(jp[:len(jp)-5]); err == nil {
+				w, h = float32(iw), float32(ih)
+			}
+		}
+		pages = append(pages, folio.PageInput{Index: len(pages), Name: filepath.Base(jp), Width: w, Height: h, Result: res})
+		rawResults = append(rawResults, res)
+		keptPaths = append(keptPaths, jp)
 	}
+	if len(pages) == 0 {
+		return 1
+	}
+	outResults, reports := rc.applyFolioOrPassthrough(pages, rawResults)
+	wErr := writeBatchOutputs(batchOutputReq{
+		inputPaths: keptPaths, results: outResults, reports: reports,
+		folioEnabled: rc.folioEnabled, folioOpts: rc.folioOpts, opts: rc.opts,
+		outputDir: rc.outputDir, override: rc.override, rubyCfg: rc.rubyCfg,
+	})
+	errCount += wErr
+	okCount := max(len(keptPaths)-wErr, 0)
+	fmt.Fprintf(os.Stderr, "完了: %d 件成功、%d 件失敗\n", okCount, errCount)
+	if errCount > 0 {
+		return 1
+	}
+	return 0
+}
 
-	if !opts.dryRun {
-		total := len(inputPaths)
-		type outLog struct {
-			errMsg string
-			okMsg  string
-			failed bool
-		}
-		logs := make([]outLog, total)
-		writeOne := func(i int) {
-			srcPath := inputPaths[i]
-			res := results[i]
-			if res == nil {
-				logs[i].failed = true
-				return
-			}
-			outJSON, err := config.ResolveOutputPathWithSuffix(srcPath, outputDir, opts.folioSuffix, override)
-			if err != nil {
-				logs[i] = outLog{errMsg: fmt.Sprintf("[%d/%d] ERROR: 出力先作成に失敗 (%s): %v\n", i+1, total, srcPath, err), failed: true}
-				return
-			}
-			if err := ocr.WriteJSON(outJSON, res); err != nil {
-				logs[i] = outLog{errMsg: fmt.Sprintf("[%d/%d] ERROR: JSON 書き込み失敗 (%s): %v\n", i+1, total, outJSON, err), failed: true}
-				return
-			}
-			var sb strings.Builder
-			fmt.Fprintf(&sb, "[%d/%d] 完了: %s\n", i+1, total, srcPath)
-			if rubyCfg.OutputText {
-				txt := res.Text
-				if folioEnabled && folioOpts.JSONMode == folio.JSONKeep {
-					txt = reports[i].CleanText
-				}
-				outTXT := strings.TrimSuffix(outJSON, ".json") + ".txt"
-				if txtErr := os.WriteFile(outTXT, []byte(txt), 0o644); txtErr != nil {
-					fmt.Fprintf(&sb, "WARNING: TXT 書き込み失敗 (%s): %v\n", outTXT, txtErr)
-				} else {
-					fmt.Fprintf(&sb, "  → %s\n", outTXT)
-				}
-			}
-			fmt.Fprintf(&sb, "  → %s\n", outJSON)
-			logs[i].okMsg = sb.String()
-		}
-		if total >= 4 {
-			nw := min(runtime.GOMAXPROCS(0), total)
-			jobs := make(chan int, total)
-			for i := range total {
-				jobs <- i
-			}
-			close(jobs)
-			var wg sync.WaitGroup
-			for range nw {
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
-					for i := range jobs {
-						writeOne(i)
-					}
-				}()
-			}
-			wg.Wait()
+type pageRunner struct {
+	rc           runContext
+	batchPost    bool
+	batchResults []*ocr.Result
+	outMu, cntMu sync.Mutex
+	okCount      int
+	errCount     int
+}
+
+func (pr *pageRunner) handleDone(i int, imgPath string, res *ocr.Result, tm ocr.Timing, err error) {
+	total := len(pr.rc.validInputs)
+	if err != nil {
+		pr.recordError(fmt.Sprintf("[%d/%d] ERROR: %s: %v\n", i+1, total, imgPath, err))
+		return
+	}
+	if pr.batchPost {
+		pr.batchResults[i] = res
+		pr.outMu.Lock()
+		fmt.Fprintf(os.Stderr, "[%d/%d] OCR完了: %s\n%s", i+1, total, imgPath, formatPageMeta(tm, pr.rc.params, pr.rc.opts.verbose))
+		pr.outMu.Unlock()
+		pr.addOK()
+		return
+	}
+	outJSON, pathErr := config.ResolveOutputPathWithSuffix(imgPath, pr.rc.outputDir, pr.rc.opts.folioSuffix, pr.rc.override)
+	if pathErr != nil {
+		pr.recordError(fmt.Sprintf("[%d/%d] ERROR: 出力先作成に失敗 (%s): %v\n", i+1, total, imgPath, pathErr))
+		return
+	}
+	if wErr := ocr.WriteJSON(outJSON, res); wErr != nil {
+		pr.recordError(fmt.Sprintf("[%d/%d] ERROR: JSON 書き込み失敗 (%s): %v\n", i+1, total, outJSON, wErr))
+		return
+	}
+	var txtErr error
+	outTXT := ""
+	if pr.rc.rubyCfg.OutputText {
+		outTXT = strings.TrimSuffix(outJSON, ".json") + ".txt"
+		txtErr = os.WriteFile(outTXT, []byte(res.Text), 0o644)
+	}
+	pr.outMu.Lock()
+	fmt.Fprintf(os.Stderr, "[%d/%d] 完了: %s\n%s", i+1, total, imgPath, formatPageMeta(tm, pr.rc.params, pr.rc.opts.verbose))
+	if pr.rc.rubyCfg.OutputText {
+		if txtErr != nil {
+			fmt.Fprintf(os.Stderr, "WARNING: TXT 書き込み失敗 (%s): %v\n", outTXT, txtErr)
 		} else {
-			for i := range total {
-				writeOne(i)
-			}
-		}
-		for i := range logs {
-			if logs[i].failed {
-				errCount++
-			}
-			if logs[i].errMsg != "" {
-				fmt.Fprint(os.Stderr, logs[i].errMsg)
-			}
-			if logs[i].okMsg != "" {
-				fmt.Fprint(os.Stderr, logs[i].okMsg)
-			}
-		}
-
-		if opts.mergeText != "" {
-			sep := "\n\n"
-			if opts.pageSepSet {
-				sep = unescapeSep(opts.pageSep)
-			}
-			texts := make([]string, len(inputPaths))
-			for i := range inputPaths {
-				if results[i] == nil {
-					continue
-				}
-				if folioEnabled && folioOpts.JSONMode == folio.JSONKeep {
-					texts[i] = reports[i].CleanText
-				} else {
-					texts[i] = results[i].Text
-				}
-			}
-			merged := folio.MergeTexts(texts, sep)
-			if dir := filepath.Dir(opts.mergeText); dir != "" && dir != "." {
-				if err := os.MkdirAll(dir, 0o755); err != nil {
-					fmt.Fprintf(os.Stderr, "ERROR: 連結テキスト出力先作成失敗 (%s): %v\n", opts.mergeText, err)
-					return errCount + 1
-				}
-			}
-			if err := os.WriteFile(opts.mergeText, []byte(merged), 0o644); err != nil {
-				fmt.Fprintf(os.Stderr, "ERROR: 連結テキスト書き込み失敗 (%s): %v\n", opts.mergeText, err)
-				return errCount + 1
-			}
-			fmt.Fprintf(os.Stderr, "連結テキスト → %s\n", opts.mergeText)
+			fmt.Fprintf(os.Stderr, "  → %s\n", outTXT)
 		}
 	}
-	return errCount
+	fmt.Fprintf(os.Stderr, "  → %s\n", outJSON)
+	pr.outMu.Unlock()
+	pr.addOK()
+}
+
+func (pr *pageRunner) recordError(msg string) {
+	pr.outMu.Lock()
+	fmt.Fprint(os.Stderr, msg)
+	pr.outMu.Unlock()
+	pr.cntMu.Lock()
+	pr.errCount++
+	pr.cntMu.Unlock()
+}
+
+func (pr *pageRunner) addOK() {
+	pr.cntMu.Lock()
+	pr.okCount++
+	pr.cntMu.Unlock()
+}
+
+func (rc runContext) runImageMode() int {
+	fmt.Fprintln(os.Stderr, "OCR エンジンを初期化しています...")
+	tInit := time.Now()
+	pipe, err := ocr.NewPipelineWithGPU(rc.modelDir, rc.gpuSpec, false)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "ERROR: エンジン初期化に失敗しました: %v\n", err)
+		return 1
+	}
+	defer pipe.Close()
+	if rc.opts.verbose {
+		fmt.Fprintf(os.Stderr, "[engine] GPU: %s (初期化 %.2fs)\n", pipe.GPUName(), time.Since(tInit).Seconds())
+	}
+
+	total := len(rc.validInputs)
+	batchPost := rc.folioEnabled || rc.opts.mergeText != "" || rc.opts.dryRun
+	pr := &pageRunner{rc: rc, batchPost: batchPost}
+	if batchPost {
+		pr.batchResults = make([]*ocr.Result, total)
+	}
+	if rc.params.SleepWait > 0 || rc.opts.workers == 1 || total == 1 {
+		for i, imgPath := range rc.validInputs {
+			res, tm, err := pipe.ProcessImage(imgPath, rc.params, rc.rubyCfg, rc.opts.verbose)
+			pr.handleDone(i, imgPath, res, tm, err)
+			if rc.params.SleepWait > 0 && i < total-1 {
+				time.Sleep(time.Duration(rc.params.SleepWait * float64(time.Second)))
+			}
+		}
+	} else {
+		if rc.opts.verbose {
+			mode := "auto"
+			if rc.opts.workers > 1 {
+				mode = fmt.Sprintf("workers=%d", rc.opts.workers)
+			}
+			fmt.Fprintf(os.Stderr, "[engine] ストリーミング並列実行: %s (hardware queues=%d)\n", mode, pipe.QueueCount())
+		}
+		pipe.ProcessBatch(rc.validInputs, rc.params, rc.rubyCfg, ocr.BatchOptions{
+			Workers: rc.opts.workers, Verbose: rc.opts.verbose, OnPageDone: pr.handleDone,
+		})
+	}
+	if batchPost {
+		pages := make([]folio.PageInput, total)
+		for i, imgPath := range rc.validInputs {
+			var w, h float32
+			if pr.batchResults[i] != nil {
+				w, h = float32(pr.batchResults[i].ImageWidth), float32(pr.batchResults[i].ImageHeight)
+			}
+			pages[i] = folio.PageInput{Index: i, Name: filepath.Base(imgPath), Width: w, Height: h, Result: pr.batchResults[i]}
+		}
+		outResults, reports := rc.applyFolioOrPassthrough(pages, pr.batchResults)
+		wErr := writeBatchOutputs(batchOutputReq{
+			inputPaths: rc.validInputs, results: outResults, reports: reports,
+			folioEnabled: rc.folioEnabled, folioOpts: rc.folioOpts, opts: rc.opts,
+			outputDir: rc.outputDir, override: rc.override, rubyCfg: rc.rubyCfg,
+		})
+		pr.errCount += wErr
+		pr.okCount = max(total-pr.errCount, 0)
+	}
+	fmt.Fprintf(os.Stderr, "完了: %d 件成功、%d 件失敗\n", pr.okCount, pr.errCount)
+	if pr.errCount > 0 {
+		return 1
+	}
+	return 0
 }
 
 func run(args []string) int {
@@ -668,353 +635,17 @@ func run(args []string) int {
 		fmt.Println(versionString())
 		return 0
 	}
-
-	modelDir := opts.modelDir
-	if modelDir == "" {
-		modelDir = defaultModelDir()
-	}
-	configDir := opts.configDir
-	if configDir == "" {
-		configDir = modelDir
-	}
-
-	gpuSpec := opts.gpu
-	if gpuSpec == "" {
-		gpuSpec = os.Getenv("SHAHON_GPU")
-	}
-
+	rc, exitCode := buildRunContext(opts)
 	if opts.doctor {
-		return runDoctor(modelDir, configDir, gpuSpec)
+		return runDoctor(rc.modelDir, rc.configDir, rc.gpuSpec)
 	}
-	if len(opts.images) == 0 {
-		fmt.Fprintln(os.Stderr, "ERROR: 処理する IMAGE を 1 つ以上指定してください（または --doctor で環境チェック）")
-		printUsage()
-		return 2
+	if exitCode >= 0 {
+		return exitCode
 	}
-
-	folioEnabled := opts.stripFolio || opts.stripFolioModeSet || opts.stripMarginSet
-	folioOpts := folio.Options{
-		Mode:     folio.ModeBoth,
-		Margin:   opts.stripMargin,
-		JSONMode: folio.JSONRemove,
-		MinPages: opts.folioMinPages,
+	if rc.jsonMode {
+		return rc.runJSONMode()
 	}
-	if opts.stripFolioModeSet {
-		folioOpts.Mode = opts.stripFolioMode
-	}
-	if opts.folioJSONSet {
-		folioOpts.JSONMode = opts.folioJSON
-	}
-	if opts.stripFolioMode == folio.ModeMargin && opts.stripMargin.IsZero() {
-		fmt.Fprintln(os.Stderr, "ERROR: --strip-folio-mode=margin には --strip-margin の指定が必要です")
-		return 2
-	}
-
-	jsonCount := 0
-	for _, p := range opts.images {
-		if isJSONPath(p) {
-			jsonCount++
-		}
-	}
-	if jsonCount > 0 && jsonCount < len(opts.images) {
-		fmt.Fprintln(os.Stderr, "ERROR: 画像ファイルと .json ファイルを混在して指定することはできません")
-		return 2
-	}
-	jsonInputMode := jsonCount == len(opts.images)
-
-	if opts.verbose && opts.restartAfter != 0 {
-		fmt.Fprintf(os.Stderr, "[config] --restart-after=%d は無視されます\n", opts.restartAfter)
-	}
-
-	params := config.LoadParamConfig(configDir)
-	if opts.verbose && len(params.IgnoredKeys) > 0 {
-		fmt.Fprintf(os.Stderr, "[config] Windows 専用キーを無視: %s\n", strings.Join(params.IgnoredKeys, ", "))
-	}
-	if opts.resizeSet {
-		params.Resize = opts.resize
-	}
-	if opts.detectCutSet {
-		params.DetectCutOff = float32(opts.detectCutOff)
-	}
-	if opts.blankCutSet {
-		params.BlankCutoff = opts.blankCutoff
-	}
-	if opts.deskew {
-		params.Deskew = true
-	}
-	if opts.deskewMaxAngleSet {
-		params.DeskewMaxAngle = opts.deskewMaxAngle
-	}
-
-	rubyCfg := config.LoadRubyConfig(configDir)
-	if opts.noRuby {
-		rubyCfg.OutputRuby = false
-	}
-	if opts.rawOutput {
-		rubyCfg.RawOutput = true
-	}
-	if opts.noText {
-		rubyCfg.OutputText = false
-	}
-
-	pathCfg := config.LoadPathConfig(configDir)
-	outputDir := pathCfg.OutputDir
-	if opts.outputDirSet {
-		outputDir = opts.outputDir
-	}
-	override := pathCfg.Override || opts.override
-
-	var validInputs []string
-	for _, inp := range opts.images {
-		abs, err := filepath.Abs(inp)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "WARNING: パス解決に失敗しました、スキップします: %s (%v)\n", inp, err)
-			continue
-		}
-		if _, err := os.Stat(abs); err != nil {
-			fmt.Fprintf(os.Stderr, "WARNING: ファイルが見つかりません、スキップします: %s\n", inp)
-			continue
-		}
-		validInputs = append(validInputs, abs)
-	}
-	if len(validInputs) == 0 {
-		fmt.Fprintln(os.Stderr, "処理対象のファイルがありません。")
-		return 1
-	}
-
-	// JSON direct reprocessing path (no GPU / ONNX initialization).
-	if jsonInputMode {
-		pages := make([]folio.PageInput, 0, len(validInputs))
-		keptPaths := make([]string, 0, len(validInputs))
-		errCount := 0
-		for _, jp := range validInputs {
-			res, err := ocr.ReadJSON(jp)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "ERROR: JSON 読み込み失敗 (%s): %v\n", jp, err)
-				errCount++
-				continue
-			}
-			var w, h float32
-			imgCand := jp[:len(jp)-5] // strip trailing ".json"
-			if st, err := os.Stat(imgCand); err == nil && !st.IsDir() {
-				if iw, ih, err := imgutil.ReadImageSize(imgCand); err == nil {
-					w, h = float32(iw), float32(ih)
-				}
-			}
-			pages = append(pages, folio.PageInput{
-				Index:  len(pages),
-				Name:   filepath.Base(jp),
-				Width:  w,
-				Height: h,
-				Result: res,
-			})
-			keptPaths = append(keptPaths, jp)
-		}
-		if len(pages) == 0 {
-			return 1
-		}
-		var outResults []*ocr.Result
-		var reports []folio.PageReport
-		if folioEnabled {
-			outResults, reports = folio.ProcessPages(pages, folioOpts)
-		} else {
-			outResults = make([]*ocr.Result, len(pages))
-			reports = make([]folio.PageReport, len(pages))
-			for i, pg := range pages {
-				outResults[i] = pg.Result
-				reports[i] = folio.PageReport{PageIndex: pg.Index, PageName: pg.Name, CleanText: pg.Result.Text}
-			}
-		}
-		wErr := writeBatchOutputs(keptPaths, outResults, reports, folioEnabled, folioOpts, opts, outputDir, override, rubyCfg)
-		errCount += wErr
-		okCount := max(len(keptPaths)-wErr, 0)
-		fmt.Fprintf(os.Stderr, "完了: %d 件成功、%d 件失敗\n", okCount, errCount)
-		if errCount > 0 {
-			return 1
-		}
-		return 0
-	}
-
-	batchPost := folioEnabled || opts.mergeText != "" || opts.dryRun
-
-	fmt.Fprintln(os.Stderr, "OCR エンジンを初期化しています...")
-	tInit := time.Now()
-	pipe, err := ocr.NewPipelineWithGPU(modelDir, gpuSpec, false)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "ERROR: エンジン初期化に失敗しました: %v\n", err)
-		return 1
-	}
-	defer pipe.Close()
-	if opts.verbose {
-		fmt.Fprintf(os.Stderr, "[engine] GPU: %s (初期化 %.2fs)\n", pipe.GPUName(), time.Since(tInit).Seconds())
-	}
-
-	okCount, errCount := 0, 0
-	total := len(validInputs)
-	var batchResults []*ocr.Result
-	if batchPost {
-		batchResults = make([]*ocr.Result, total)
-	}
-
-	var outMu, cntMu sync.Mutex
-	handleDone := func(i int, imgPath string, res *ocr.Result, tm ocr.Timing, err error) {
-		if err != nil {
-			outMu.Lock()
-			fmt.Fprintf(os.Stderr, "[%d/%d] ERROR: %s: %v\n", i+1, total, imgPath, err)
-			outMu.Unlock()
-			cntMu.Lock()
-			errCount++
-			cntMu.Unlock()
-			return
-		}
-		if batchPost {
-			batchResults[i] = res
-			outMu.Lock()
-			fmt.Fprintf(os.Stderr, "[%d/%d] OCR完了: %s\n", i+1, total, imgPath)
-			if opts.verbose {
-				fmt.Fprintf(os.Stderr, "  timing: total=%.1fms (load=%.1f det=%.1f line=%.1f tr=%.1f) boxes=%d->%d\n",
-					float64(tm.Total.Microseconds())/1000,
-					float64(tm.Load.Microseconds())/1000,
-					float64(tm.Detect.Microseconds())/1000,
-					float64(tm.LineDetect.Microseconds())/1000,
-					float64(tm.Transformer.Microseconds())/1000,
-					tm.BoxesRaw, tm.BoxesLine)
-			}
-			if params.Deskew || (opts.verbose && tm.DeskewConf > 0) {
-				if tm.DeskewApplied {
-					fmt.Fprintf(os.Stderr, "  deskew=%+.2fdeg (conf=%.2f)\n", tm.DeskewAngle, tm.DeskewConf)
-				} else {
-					fmt.Fprintf(os.Stderr, "  deskew=%+.2fdeg(skip, conf=%.2f)\n", tm.DeskewAngle, tm.DeskewConf)
-				}
-			}
-			outMu.Unlock()
-			cntMu.Lock()
-			okCount++
-			cntMu.Unlock()
-			return
-		}
-
-		outJSON, pathErr := config.ResolveOutputPathWithSuffix(imgPath, outputDir, opts.folioSuffix, override)
-		if pathErr != nil {
-			outMu.Lock()
-			fmt.Fprintf(os.Stderr, "[%d/%d] ERROR: 出力先作成に失敗 (%s): %v\n", i+1, total, imgPath, pathErr)
-			outMu.Unlock()
-			cntMu.Lock()
-			errCount++
-			cntMu.Unlock()
-			return
-		}
-		if wErr := ocr.WriteJSON(outJSON, res); wErr != nil {
-			outMu.Lock()
-			fmt.Fprintf(os.Stderr, "[%d/%d] ERROR: JSON 書き込み失敗 (%s): %v\n", i+1, total, outJSON, wErr)
-			outMu.Unlock()
-			cntMu.Lock()
-			errCount++
-			cntMu.Unlock()
-			return
-		}
-		var txtErr error
-		outTXT := ""
-		if rubyCfg.OutputText {
-			outTXT = strings.TrimSuffix(outJSON, ".json") + ".txt"
-			txtErr = os.WriteFile(outTXT, []byte(res.Text), 0o644)
-		}
-		outMu.Lock()
-		fmt.Fprintf(os.Stderr, "[%d/%d] 完了: %s\n", i+1, total, imgPath)
-		if opts.verbose {
-			fmt.Fprintf(os.Stderr, "  timing: total=%.1fms (load=%.1f det=%.1f line=%.1f tr=%.1f) boxes=%d->%d\n",
-				float64(tm.Total.Microseconds())/1000,
-				float64(tm.Load.Microseconds())/1000,
-				float64(tm.Detect.Microseconds())/1000,
-				float64(tm.LineDetect.Microseconds())/1000,
-				float64(tm.Transformer.Microseconds())/1000,
-				tm.BoxesRaw, tm.BoxesLine)
-		}
-		if params.Deskew || (opts.verbose && tm.DeskewConf > 0) {
-			if tm.DeskewApplied {
-				fmt.Fprintf(os.Stderr, "  deskew=%+.2fdeg (conf=%.2f)\n", tm.DeskewAngle, tm.DeskewConf)
-			} else {
-				fmt.Fprintf(os.Stderr, "  deskew=%+.2fdeg(skip, conf=%.2f)\n", tm.DeskewAngle, tm.DeskewConf)
-			}
-		}
-		if rubyCfg.OutputText {
-			if txtErr != nil {
-				fmt.Fprintf(os.Stderr, "WARNING: TXT 書き込み失敗 (%s): %v\n", outTXT, txtErr)
-			} else {
-				fmt.Fprintf(os.Stderr, "  → %s\n", outTXT)
-			}
-		}
-		fmt.Fprintf(os.Stderr, "  → %s\n", outJSON)
-		outMu.Unlock()
-		cntMu.Lock()
-		okCount++
-		cntMu.Unlock()
-	}
-
-	if params.SleepWait > 0 || opts.workers == 1 || total == 1 {
-		for i, imgPath := range validInputs {
-			res, tm, err := pipe.ProcessImage(imgPath, params, rubyCfg, opts.verbose)
-			handleDone(i, imgPath, res, tm, err)
-			if params.SleepWait > 0 && i < total-1 {
-				time.Sleep(time.Duration(params.SleepWait * float64(time.Second)))
-			}
-		}
-	} else {
-		if opts.verbose {
-			mode := "auto"
-			if opts.workers > 1 {
-				mode = fmt.Sprintf("workers=%d", opts.workers)
-			}
-			fmt.Fprintf(os.Stderr, "[engine] ストリーミング並列実行: %s (hardware queues=%d)\n", mode, pipe.QueueCount())
-		}
-		pipe.ProcessBatch(validInputs, params, rubyCfg, ocr.BatchOptions{
-			Workers:    opts.workers,
-			Verbose:    opts.verbose,
-			OnPageDone: handleDone,
-		})
-	}
-
-	if batchPost {
-		pages := make([]folio.PageInput, total)
-		for i, imgPath := range validInputs {
-			var w, h float32
-			if batchResults[i] != nil {
-				w = float32(batchResults[i].ImageWidth)
-				h = float32(batchResults[i].ImageHeight)
-			}
-			pages[i] = folio.PageInput{
-				Index:  i,
-				Name:   filepath.Base(imgPath),
-				Width:  w,
-				Height: h,
-				Result: batchResults[i],
-			}
-		}
-		var outResults []*ocr.Result
-		var reports []folio.PageReport
-		if folioEnabled {
-			outResults, reports = folio.ProcessPages(pages, folioOpts)
-		} else {
-			outResults = batchResults
-			reports = make([]folio.PageReport, total)
-			for i, pg := range pages {
-				ct := ""
-				if pg.Result != nil {
-					ct = pg.Result.Text
-				}
-				reports[i] = folio.PageReport{PageIndex: i, PageName: pg.Name, CleanText: ct}
-			}
-		}
-		wErr := writeBatchOutputs(validInputs, outResults, reports, folioEnabled, folioOpts, opts, outputDir, override, rubyCfg)
-		errCount += wErr
-		okCount = max(total-errCount, 0)
-	}
-
-	fmt.Fprintf(os.Stderr, "完了: %d 件成功、%d 件失敗\n", okCount, errCount)
-	if errCount > 0 {
-		return 1
-	}
-	return 0
+	return rc.runImageMode()
 }
 
 func main() {

@@ -166,7 +166,7 @@ func TestWinogradConv3x3MatchesDirect(t *testing.T) {
 				H: uint32(tc.h), W: uint32(tc.w),
 				TilesH: uint32(tilesH), TilesW: uint32(tilesW), NumTilesPad: uint32(ntPad),
 			}
-			ctx.CmdBindDispatch(cb, pipes.winogradInF2x2, unsafe.Pointer(&inPC), uint32(unsafe.Sizeof(inPC)), uint32((cinPad*(ntPad/2)+255)/256), 1, 1)
+			ctx.CmdBindDispatch(cb, pipes.winogradInF2x2, unsafe.Pointer(&inPC), uint32(unsafe.Sizeof(inPC)), [3]uint32{uint32((cinPad*(ntPad/2) + 255) / 256), 1, 1})
 			ctx.CmdBarrierCompute(cb)
 
 			gpc := spirv.CoopGEMMF16PC{
@@ -174,7 +174,7 @@ func TestWinogradConv3x3MatchesDirect(t *testing.T) {
 				M: uint32(tc.cout), N: uint32(numTiles), KPad: uint32(cinPad), NPad: uint32(ntPad),
 				StrideA: uint32(tc.cout * cinPad), StrideB: uint32(cinPad * ntPad), StrideC: uint32(tc.cout * ntPad),
 			}
-			ctx.CmdBindDispatch(cb, pipes.gemmCoopF16_64_F16, unsafe.Pointer(&gpc), uint32(unsafe.Sizeof(gpc)), uint32((numTiles+63)/64), uint32((tc.cout+63)/64), 16)
+			ctx.CmdBindDispatch(cb, pipes.gemmCoopF16_64_F16, unsafe.Pointer(&gpc), uint32(unsafe.Sizeof(gpc)), [3]uint32{uint32((numTiles + 63) / 64), uint32((tc.cout + 63) / 64), 16})
 			ctx.CmdBarrierCompute(cb)
 
 			hasB := uint32(0)
@@ -187,7 +187,7 @@ func TestWinogradConv3x3MatchesDirect(t *testing.T) {
 				TilesH: uint32(tilesH), TilesW: uint32(tilesW), NumTilesPad: uint32(ntPad),
 				HasBias: hasB, ActMode: tc.act,
 			}
-			ctx.CmdBindDispatch(cb, pipes.winogradOutF2x2, unsafe.Pointer(&outPC), uint32(unsafe.Sizeof(outPC)), uint32((tc.cout*(ntPad/2)+255)/256), 1, 1)
+			ctx.CmdBindDispatch(cb, pipes.winogradOutF2x2, unsafe.Pointer(&outPC), uint32(unsafe.Sizeof(outPC)), [3]uint32{uint32((tc.cout*(ntPad/2) + 255) / 256), 1, 1})
 			ctx.CmdBarrierAll(cb)
 			if err := ctx.EndCmd(cb); err != nil {
 				t.Fatal(err)
