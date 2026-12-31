@@ -29,54 +29,38 @@ func makeConstFloatTensor(name string, shape []int64, data []float32) *onnx.Tens
 	for i, v := range data {
 		binary.LittleEndian.PutUint32(raw[i*4:], math.Float32bits(v))
 	}
-	return &onnx.Tensor{
-		Name:     name,
-		DataType: onnx.DTypeFloat,
-		Dims:     append([]int64(nil), shape...),
-		RawData:  raw,
-	}
+	return &onnx.Tensor{Name: name, DataType: onnx.DTypeFloat, Dims: append([]int64(nil), shape...), RawData: raw}
 }
 
-// fuseTransformerSiblingMatMuls fuses multiple MatMul nodes sharing the exact same
-// activation input A whose outputs feed FlashDiffAttn Q/K/V inputs exclusively
-// (e.g. self_attn Q+K -> [M, 1024] and all 16 cross_attn V -> [M, 8192]).
-// Zero copies are needed because FlashDiffAttn reads strided column slices directly.
-func fuseTransformerSiblingMatMuls(g *onnx.Graph, si *onnx.ShapeInfo) int {
-	uses := buildUseCounts(g)
-	type slotRef struct {
-		mmIdx    int
-		attnIdx  int
-		slot     int // 0=Q, 1=K, 2=V
-		nDim     int64
-		wName    string
-		biasName string
-	}
-	attnByInput := make(map[string]slotRef)
+type siblingMMRef struct {
+	mmIdx    int
+	attnIdx  int
+	slot     int
+	nDim     int64
+	wName    string
+	biasName string
+}
+
+func indexAttnInputs(g *onnx.Graph, uses map[string]int) map[string]siblingMMRef {
+	attnByInput := make(map[string]siblingMMRef)
+	strideAttrs := [3]string{attrDiffQStride, attrDiffKStride, attrDiffVStride}
 	for i, n := range g.Nodes {
 		if n.OpType != "FlashDiffAttn" || len(n.Inputs) < 3 {
 			continue
 		}
 		for slot := range 3 {
 			inp := n.Inputs[slot]
-			if inp == "" || uses[inp] != 1 {
-				continue
+			if inp != "" && uses[inp] == 1 && n.AttrInt(strideAttrs[slot], 0) == 0 {
+				attnByInput[inp] = siblingMMRef{attnIdx: i, slot: slot}
 			}
-			// Do not double-rewrite an already strided input.
-			if slot == 0 && n.AttrInt(attrDiffQStride, 0) != 0 {
-				continue
-			}
-			if slot == 1 && n.AttrInt(attrDiffKStride, 0) != 0 {
-				continue
-			}
-			if slot == 2 && n.AttrInt(attrDiffVStride, 0) != 0 {
-				continue
-			}
-			attnByInput[inp] = slotRef{attnIdx: i, slot: slot}
 		}
 	}
+	return attnByInput
+}
 
-	groups := make(map[string][]slotRef)
-	var groupOrder []string
+func collectSiblingMMGroups(g *onnx.Graph, si *onnx.ShapeInfo, attnByInput map[string]siblingMMRef) (map[string][]siblingMMRef, []string) {
+	groups := make(map[string][]siblingMMRef)
+	var order []string
 	for i, n := range g.Nodes {
 		if n.OpType != "MatMul" || len(n.Inputs) < 2 || len(n.Outputs) != 1 {
 			continue
@@ -84,14 +68,12 @@ func fuseTransformerSiblingMatMuls(g *onnx.Graph, si *onnx.ShapeInfo) int {
 		if n.AttrInt(attrFusedAct, 0) != 0 || n.AttrInt(attrFusedRes, 0) != 0 {
 			continue
 		}
-		out := n.Outputs[0]
-		ref, ok := attnByInput[out]
+		ref, ok := attnByInput[n.Outputs[0]]
 		if !ok {
 			continue
 		}
-		wName := n.Inputs[1]
-		wConst, isConst := si.Constants[wName]
-		if !isConst || wConst.DataType != onnx.DTypeFloat || len(wConst.Dims) != 2 {
+		wConst, isConst := si.Constants[n.Inputs[1]]
+		if !isConst || wConst.DataType != onnx.DTypeFloat || len(wConst.Dims) != 2 || wConst.Dims[1]%64 != 0 {
 			continue
 		}
 		bName := ""
@@ -101,133 +83,101 @@ func fuseTransformerSiblingMatMuls(g *onnx.Graph, si *onnx.ShapeInfo) int {
 			}
 			bName = n.Inputs[2]
 		}
-		aVI, okA := si.Values[n.Inputs[0]]
-		if !okA || aVI.DataType != onnx.DTypeFloat || len(aVI.Shape) < 2 {
+		if aVI, okA := si.Values[n.Inputs[0]]; !okA || aVI.DataType != onnx.DTypeFloat || len(aVI.Shape) < 2 {
 			continue
 		}
-		nDim := wConst.Dims[1]
-		if nDim%64 != 0 {
-			continue
+		ref.mmIdx, ref.nDim, ref.wName, ref.biasName = i, wConst.Dims[1], n.Inputs[1], bName
+		if _, seen := groups[n.Inputs[0]]; !seen {
+			order = append(order, n.Inputs[0])
 		}
-		ref.mmIdx = i
-		ref.nDim = nDim
-		ref.wName = wName
-		ref.biasName = bName
-		in0 := n.Inputs[0]
-		if _, seen := groups[in0]; !seen {
-			groupOrder = append(groupOrder, in0)
-		}
-		groups[in0] = append(groups[in0], ref)
+		groups[n.Inputs[0]] = append(groups[n.Inputs[0]], ref)
 	}
+	return groups, order
+}
 
+func packSiblingWeights(si *onnx.ShapeInfo, refs []siblingMMRef) (kDim, totalN int64, wCat, bCat []float32, anyBias, ok bool) {
+	kDim = si.Constants[refs[0].wName].Dims[0]
+	for _, r := range refs {
+		if si.Constants[r.wName].Dims[0] != kDim {
+			return 0, 0, nil, nil, false, false
+		}
+		if r.biasName != "" {
+			if si.Constants[r.biasName].NumElements() != r.nDim {
+				return 0, 0, nil, nil, false, false
+			}
+			anyBias = true
+		}
+		totalN += r.nDim
+	}
+	wCat = make([]float32, int(kDim*totalN))
+	if anyBias {
+		bCat = make([]float32, int(totalN))
+	}
+	colOff := int64(0)
+	for _, r := range refs {
+		ws, err := si.Constants[r.wName].AsFloat32()
+		if err != nil {
+			return 0, 0, nil, nil, false, false
+		}
+		for k := range kDim {
+			copy(wCat[k*totalN+colOff:k*totalN+colOff+r.nDim], ws[k*r.nDim:(k+1)*r.nDim])
+		}
+		if r.biasName != "" {
+			bs, err := si.Constants[r.biasName].AsFloat32()
+			if err != nil {
+				return 0, 0, nil, nil, false, false
+			}
+			copy(bCat[colOff:colOff+r.nDim], bs)
+		}
+		colOff += r.nDim
+	}
+	return kDim, totalN, wCat, bCat, anyBias, true
+}
+
+func registerConstInit(g *onnx.Graph, si *onnx.ShapeInfo, name string, dims []int64, data []float32) {
+	t := makeConstFloatTensor(name, dims, data)
+	g.Initializers = append(g.Initializers, t)
+	si.Constants[name] = t
+	si.Values[name] = onnx.ValueInfo{Name: name, DataType: onnx.DTypeFloat, Shape: dims}
+}
+
+func fuseTransformerSiblingMatMuls(g *onnx.Graph, si *onnx.ShapeInfo) int {
+	groups, order := collectSiblingMMGroups(g, si, indexAttnInputs(g, buildUseCounts(g)))
 	removed := make([]bool, len(g.Nodes))
+	colAttrs := [3]string{attrDiffQCol, attrDiffKCol, attrDiffVCol}
+	strideAttrs := [3]string{attrDiffQStride, attrDiffKStride, attrDiffVStride}
 	fusedCount := 0
-	for _, in0 := range groupOrder {
+	for _, in0 := range order {
 		refs := groups[in0]
 		if len(refs) < 2 {
 			continue
 		}
-		// Ensure all weights share the same K and all siblings either have bias or not (mixed ok via zero-fill).
-		w0 := si.Constants[refs[0].wName]
-		kDim := w0.Dims[0]
-		anyBias := false
-		okGroup := true
-		totalN := int64(0)
-		for _, r := range refs {
-			wc := si.Constants[r.wName]
-			if wc.Dims[0] != kDim {
-				okGroup = false
-				break
-			}
-			if r.biasName != "" {
-				bc := si.Constants[r.biasName]
-				if bc.NumElements() != r.nDim {
-					okGroup = false
-					break
-				}
-				anyBias = true
-			}
-			totalN += r.nDim
-		}
-		if !okGroup {
+		kDim, totalN, wCat, bCat, anyBias, ok := packSiblingWeights(si, refs)
+		if !ok {
 			continue
 		}
-		// Pack concatenated [K, totalN] FP32 weights.
-		wCat := make([]float32, int(kDim*totalN))
-		bCat := []float32(nil)
-		if anyBias {
-			bCat = make([]float32, int(totalN))
-		}
-		colOff := int64(0)
-		for _, r := range refs {
-			ws, err := si.Constants[r.wName].AsFloat32()
-			if err != nil {
-				okGroup = false
-				break
-			}
-			for k := range kDim {
-				copy(wCat[k*totalN+colOff:k*totalN+colOff+r.nDim], ws[k*r.nDim:(k+1)*r.nDim])
-			}
-			if r.biasName != "" {
-				bs, err := si.Constants[r.biasName].AsFloat32()
-				if err != nil {
-					okGroup = false
-					break
-				}
-				copy(bCat[colOff:colOff+r.nDim], bs)
-			}
-			colOff += r.nDim
-		}
-		if !okGroup {
-			continue
-		}
-
-		// Register fused weight, optional bias, and output shape.
-		id := fusedCount
-		wNewName := fmt.Sprintf("shahon_fused_qkv_w_%d", id)
-		wTensor := makeConstFloatTensor(wNewName, []int64{kDim, totalN}, wCat)
-		g.Initializers = append(g.Initializers, wTensor)
-		si.Constants[wNewName] = wTensor
-		si.Values[wNewName] = onnx.ValueInfo{Name: wNewName, DataType: onnx.DTypeFloat, Shape: []int64{kDim, totalN}}
-
-		aShape := si.Values[in0].Shape
-		outShape := append([]int64(nil), aShape[:len(aShape)-1]...)
-		outShape = append(outShape, totalN)
-		outNewName := fmt.Sprintf("shahon_fused_qkv_out_%d", id)
+		wNewName := fmt.Sprintf("shahon_fused_qkv_w_%d", fusedCount)
+		registerConstInit(g, si, wNewName, []int64{kDim, totalN}, wCat)
+		outShape := append(append([]int64(nil), si.Values[in0].Shape[:len(si.Values[in0].Shape)-1]...), totalN)
+		outNewName := fmt.Sprintf("shahon_fused_qkv_out_%d", fusedCount)
 		si.Values[outNewName] = onnx.ValueInfo{Name: outNewName, DataType: onnx.DTypeFloat, Shape: outShape}
-
 		mmInputs := []string{in0, wNewName}
 		if anyBias {
-			bNewName := fmt.Sprintf("shahon_fused_qkv_b_%d", id)
-			bTensor := makeConstFloatTensor(bNewName, []int64{totalN}, bCat)
-			g.Initializers = append(g.Initializers, bTensor)
-			si.Constants[bNewName] = bTensor
-			si.Values[bNewName] = onnx.ValueInfo{Name: bNewName, DataType: onnx.DTypeFloat, Shape: []int64{totalN}}
+			bNewName := fmt.Sprintf("shahon_fused_qkv_b_%d", fusedCount)
+			registerConstInit(g, si, bNewName, []int64{totalN}, bCat)
 			mmInputs = append(mmInputs, bNewName)
 		}
-
-		// Place fused MatMul in the first sibling's slot and remove the rest.
-		firstIdx := refs[0].mmIdx
-		g.Nodes[firstIdx].Inputs = mmInputs
-		g.Nodes[firstIdx].Outputs = []string{outNewName}
-		colOff = 0
+		g.Nodes[refs[0].mmIdx].Inputs = mmInputs
+		g.Nodes[refs[0].mmIdx].Outputs = []string{outNewName}
+		colOff := int64(0)
 		for ri, r := range refs {
 			if ri > 0 {
 				removed[r.mmIdx] = true
 			}
 			attn := g.Nodes[r.attnIdx]
 			attn.Inputs[r.slot] = outNewName
-			switch r.slot {
-			case 0:
-				setNodeIntAttr(attn, attrDiffQCol, colOff)
-				setNodeIntAttr(attn, attrDiffQStride, totalN)
-			case 1:
-				setNodeIntAttr(attn, attrDiffKCol, colOff)
-				setNodeIntAttr(attn, attrDiffKStride, totalN)
-			case 2:
-				setNodeIntAttr(attn, attrDiffVCol, colOff)
-				setNodeIntAttr(attn, attrDiffVStride, totalN)
-			}
+			setNodeIntAttr(attn, colAttrs[r.slot], colOff)
+			setNodeIntAttr(attn, strideAttrs[r.slot], totalN)
 			colOff += r.nDim
 		}
 		fusedCount++
@@ -238,13 +188,106 @@ func fuseTransformerSiblingMatMuls(g *onnx.Graph, si *onnx.ShapeInfo) int {
 	return fusedCount
 }
 
-// fuseTransformerSwiGLUFFN fuses Transformer SwiGLU FFN pairs:
-//
-//	u = MatMul(x, W1[K, N], b1)          (attrFusedAct == 0)
-//	g = SiLU(MatMul(x, Wg[K, N], bg))    (attrFusedAct == ActSiLU)
-//	h = Mul(u, g)                        (either operand order)
-//
-// into one MatMul(x, [W1 | Wg], [b1 | bg]) -> ug + SwiGLUSplit(ug) -> h.
+type swiGLUPair struct {
+	uIdx, gIdx     int
+	nU, nG         *onnx.Node
+	kDim, nDim     int64
+	bUName, bGName string
+}
+
+func validSwiGLUWeights(si *onnx.ShapeInfo, nU, nG *onnx.Node) (kDim, nDim int64, ok bool) {
+	wU, okWU := si.Constants[nU.Inputs[1]]
+	wG, okWG := si.Constants[nG.Inputs[1]]
+	if !okWU || !okWG || wU.DataType != onnx.DTypeFloat || wG.DataType != onnx.DTypeFloat {
+		return 0, 0, false
+	}
+	if len(wU.Dims) != 2 || len(wG.Dims) != 2 || wU.Dims[0] != wG.Dims[0] || wU.Dims[1] != wG.Dims[1] || wU.Dims[1] <= 0 || wU.Dims[1]%4 != 0 {
+		return 0, 0, false
+	}
+	return wU.Dims[0], wU.Dims[1], true
+}
+
+func orientSwiGLUPair(na, nb *onnx.Node, ia, ib int) (swiGLUPair, bool) {
+	if na.OpType != "MatMul" || nb.OpType != "MatMul" || len(na.Inputs) < 2 || len(nb.Inputs) < 2 || na.Inputs[0] != nb.Inputs[0] {
+		return swiGLUPair{}, false
+	}
+	if na.AttrInt(attrFusedRes, 0) != 0 || nb.AttrInt(attrFusedRes, 0) != 0 {
+		return swiGLUPair{}, false
+	}
+	p := swiGLUPair{uIdx: ia, gIdx: ib, nU: na, nG: nb}
+	if p.nU.AttrInt(attrFusedAct, 0) == 1 && p.nG.AttrInt(attrFusedAct, 0) == 0 {
+		p.uIdx, p.gIdx, p.nU, p.nG = ib, ia, nb, na
+	}
+	return p, p.nU.AttrInt(attrFusedAct, 0) == 0 && p.nG.AttrInt(attrFusedAct, 0) == 1
+}
+
+func matchSwiGLUPair(g *onnx.Graph, si *onnx.ShapeInfo, uses map[string]int, byOut map[string]int, removed []bool, mul *onnx.Node) (swiGLUPair, bool) {
+	if mul.OpType != "Mul" || len(mul.Inputs) != 2 || len(mul.Outputs) != 1 || mul.AttrInt(attrFusedAct, 0) != 0 {
+		return swiGLUPair{}, false
+	}
+	aName, bName := mul.Inputs[0], mul.Inputs[1]
+	ia, okA := byOut[aName]
+	ib, okB := byOut[bName]
+	if uses[aName] != 1 || uses[bName] != 1 || !okA || !okB || ia == ib || removed[ia] || removed[ib] {
+		return swiGLUPair{}, false
+	}
+	p, ok := orientSwiGLUPair(g.Nodes[ia], g.Nodes[ib], ia, ib)
+	if !ok {
+		return swiGLUPair{}, false
+	}
+	if p.kDim, p.nDim, ok = validSwiGLUWeights(si, p.nU, p.nG); !ok {
+		return swiGLUPair{}, false
+	}
+	p.bUName, okA = validOptionalBias(si, p.nU, p.nDim)
+	p.bGName, okB = validOptionalBias(si, p.nG, p.nDim)
+	aVI, okAVI := si.Values[p.nU.Inputs[0]]
+	return p, okA && okB && okAVI && aVI.DataType == onnx.DTypeFloat && len(aVI.Shape) >= 2
+}
+
+func validOptionalBias(si *onnx.ShapeInfo, n *onnx.Node, nDim int64) (string, bool) {
+	if len(n.Inputs) < 3 || n.Inputs[2] == "" {
+		return "", true
+	}
+	bc, ok := si.Constants[n.Inputs[2]]
+	if !ok || bc.DataType != onnx.DTypeFloat || bc.NumElements() != nDim {
+		return "", false
+	}
+	return n.Inputs[2], true
+}
+
+func packSwiGLUWeights(si *onnx.ShapeInfo, p swiGLUPair) (wCat, bCat []float32, anyBias, ok bool) {
+	wsU, errU := si.Constants[p.nU.Inputs[1]].AsFloat32()
+	wsG, errG := si.Constants[p.nG.Inputs[1]].AsFloat32()
+	if errU != nil || errG != nil {
+		return nil, nil, false, false
+	}
+	totalN := p.nDim * 2
+	wCat = make([]float32, int(p.kDim*totalN))
+	for k := range p.kDim {
+		copy(wCat[k*totalN:k*totalN+p.nDim], wsU[k*p.nDim:(k+1)*p.nDim])
+		copy(wCat[k*totalN+p.nDim:(k+1)*totalN], wsG[k*p.nDim:(k+1)*p.nDim])
+	}
+	if p.bUName == "" && p.bGName == "" {
+		return wCat, nil, false, true
+	}
+	bCat = make([]float32, int(totalN))
+	if p.bUName != "" {
+		bs, err := si.Constants[p.bUName].AsFloat32()
+		if err != nil {
+			return nil, nil, false, false
+		}
+		copy(bCat[:p.nDim], bs)
+	}
+	if p.bGName != "" {
+		bs, err := si.Constants[p.bGName].AsFloat32()
+		if err != nil {
+			return nil, nil, false, false
+		}
+		copy(bCat[p.nDim:], bs)
+	}
+	return wCat, bCat, true, true
+}
+
 func fuseTransformerSwiGLUFFN(g *onnx.Graph, si *onnx.ShapeInfo) int {
 	uses := buildUseCounts(g)
 	byOut := make(map[string]int, len(g.Nodes))
@@ -253,147 +296,40 @@ func fuseTransformerSwiGLUFFN(g *onnx.Graph, si *onnx.ShapeInfo) int {
 			byOut[n.Outputs[0]] = i
 		}
 	}
-
 	removed := make([]bool, len(g.Nodes))
 	fusedCount := 0
-	for i, mul := range g.Nodes {
-		if mul.OpType != "Mul" || len(mul.Inputs) != 2 || len(mul.Outputs) != 1 {
+	for _, mul := range g.Nodes {
+		p, ok := matchSwiGLUPair(g, si, uses, byOut, removed, mul)
+		if !ok {
 			continue
 		}
-		if mul.AttrInt(attrFusedAct, 0) != 0 {
+		wCat, bCat, anyBias, okP := packSwiGLUWeights(si, p)
+		if !okP {
 			continue
 		}
-		aName, bName := mul.Inputs[0], mul.Inputs[1]
-		if uses[aName] != 1 || uses[bName] != 1 {
-			continue
-		}
-		ia, okA := byOut[aName]
-		ib, okB := byOut[bName]
-		if !okA || !okB || ia == ib || removed[ia] || removed[ib] {
-			continue
-		}
-		na, nb := g.Nodes[ia], g.Nodes[ib]
-		if na.OpType != "MatMul" || nb.OpType != "MatMul" {
-			continue
-		}
-		if len(na.Inputs) < 2 || len(nb.Inputs) < 2 || na.Inputs[0] != nb.Inputs[0] {
-			continue
-		}
-		if na.AttrInt(attrFusedRes, 0) != 0 || nb.AttrInt(attrFusedRes, 0) != 0 {
-			continue
-		}
-		// Orient so nU has act=0 and nG has act=ActSiLU (1).
-		uIdx, gIdx := ia, ib
-		nU, nG := na, nb
-		if nU.AttrInt(attrFusedAct, 0) == 1 && nG.AttrInt(attrFusedAct, 0) == 0 {
-			uIdx, gIdx = ib, ia
-			nU, nG = nb, na
-		}
-		if nU.AttrInt(attrFusedAct, 0) != 0 || nG.AttrInt(attrFusedAct, 0) != 1 {
-			continue
-		}
-		wU, okWU := si.Constants[nU.Inputs[1]]
-		wG, okWG := si.Constants[nG.Inputs[1]]
-		if !okWU || !okWG || wU.DataType != onnx.DTypeFloat || wG.DataType != onnx.DTypeFloat {
-			continue
-		}
-		if len(wU.Dims) != 2 || len(wG.Dims) != 2 || wU.Dims[0] != wG.Dims[0] || wU.Dims[1] != wG.Dims[1] {
-			continue
-		}
-		kDim, nDim := wU.Dims[0], wU.Dims[1]
-		if nDim <= 0 || nDim%4 != 0 {
-			continue
-		}
-		var bUName, bGName string
-		if len(nU.Inputs) >= 3 && nU.Inputs[2] != "" {
-			bc, ok := si.Constants[nU.Inputs[2]]
-			if !ok || bc.DataType != onnx.DTypeFloat || bc.NumElements() != nDim {
-				continue
-			}
-			bUName = nU.Inputs[2]
-		}
-		if len(nG.Inputs) >= 3 && nG.Inputs[2] != "" {
-			bc, ok := si.Constants[nG.Inputs[2]]
-			if !ok || bc.DataType != onnx.DTypeFloat || bc.NumElements() != nDim {
-				continue
-			}
-			bGName = nG.Inputs[2]
-		}
-		aVI, okAVI := si.Values[nU.Inputs[0]]
-		if !okAVI || aVI.DataType != onnx.DTypeFloat || len(aVI.Shape) < 2 {
-			continue
-		}
-
-		wsU, errU := wU.AsFloat32()
-		wsG, errG := wG.AsFloat32()
-		if errU != nil || errG != nil {
-			continue
-		}
-		totalN := nDim * 2
-		wCat := make([]float32, int(kDim*totalN))
-		for k := range kDim {
-			copy(wCat[k*totalN:k*totalN+nDim], wsU[k*nDim:(k+1)*nDim])
-			copy(wCat[k*totalN+nDim:(k+1)*totalN], wsG[k*nDim:(k+1)*nDim])
-		}
-		anyBias := bUName != "" || bGName != ""
-		var bCat []float32
-		if anyBias {
-			bCat = make([]float32, int(totalN))
-			if bUName != "" {
-				bs, err := si.Constants[bUName].AsFloat32()
-				if err != nil {
-					continue
-				}
-				copy(bCat[:nDim], bs)
-			}
-			if bGName != "" {
-				bs, err := si.Constants[bGName].AsFloat32()
-				if err != nil {
-					continue
-				}
-				copy(bCat[nDim:], bs)
-			}
-		}
-
-		id := fusedCount
-		wNewName := fmt.Sprintf("shahon_fused_ffn_w_%d", id)
-		wTensor := makeConstFloatTensor(wNewName, []int64{kDim, totalN}, wCat)
-		g.Initializers = append(g.Initializers, wTensor)
-		si.Constants[wNewName] = wTensor
-		si.Values[wNewName] = onnx.ValueInfo{Name: wNewName, DataType: onnx.DTypeFloat, Shape: []int64{kDim, totalN}}
-
-		ugShape := append([]int64(nil), aVI.Shape[:len(aVI.Shape)-1]...)
-		ugShape = append(ugShape, totalN)
-		ugName := fmt.Sprintf("shahon_fused_ffn_ug_%d", id)
+		totalN := p.nDim * 2
+		wNewName := fmt.Sprintf("shahon_fused_ffn_w_%d", fusedCount)
+		registerConstInit(g, si, wNewName, []int64{p.kDim, totalN}, wCat)
+		aShape := si.Values[p.nU.Inputs[0]].Shape
+		ugShape := append(append([]int64(nil), aShape[:len(aShape)-1]...), totalN)
+		ugName := fmt.Sprintf("shahon_fused_ffn_ug_%d", fusedCount)
 		si.Values[ugName] = onnx.ValueInfo{Name: ugName, DataType: onnx.DTypeFloat, Shape: ugShape}
-
-		mmInputs := []string{nU.Inputs[0], wNewName}
+		mmInputs := []string{p.nU.Inputs[0], wNewName}
 		if anyBias {
-			bNewName := fmt.Sprintf("shahon_fused_ffn_b_%d", id)
-			bTensor := makeConstFloatTensor(bNewName, []int64{totalN}, bCat)
-			g.Initializers = append(g.Initializers, bTensor)
-			si.Constants[bNewName] = bTensor
-			si.Values[bNewName] = onnx.ValueInfo{Name: bNewName, DataType: onnx.DTypeFloat, Shape: []int64{totalN}}
+			bNewName := fmt.Sprintf("shahon_fused_ffn_b_%d", fusedCount)
+			registerConstInit(g, si, bNewName, []int64{totalN}, bCat)
 			mmInputs = append(mmInputs, bNewName)
 		}
-
-		// Keep fused MatMul in the earlier producer's slot (guaranteed before mul).
-		keepIdx, dropIdx := uIdx, gIdx
-		if gIdx < uIdx {
-			keepIdx, dropIdx = gIdx, uIdx
+		keepIdx, dropIdx := p.uIdx, p.gIdx
+		if p.gIdx < p.uIdx {
+			keepIdx, dropIdx = p.gIdx, p.uIdx
 		}
 		kept := g.Nodes[keepIdx]
-		kept.OpType = "MatMul"
-		kept.Inputs = mmInputs
-		kept.Outputs = []string{ugName}
+		kept.OpType, kept.Inputs, kept.Outputs = "MatMul", mmInputs, []string{ugName}
 		delete(kept.Attrs, attrFusedAct)
 		removed[dropIdx] = true
-
-		// Replace Mul with SwiGLUSplit in place (preserving output name h).
-		mul.OpType = "SwiGLUSplit"
-		mul.Inputs = []string{ugName}
+		mul.OpType, mul.Inputs = "SwiGLUSplit", []string{ugName}
 		fusedCount++
-		_ = i
 	}
 	if fusedCount > 0 {
 		compactNodes(g, removed)
