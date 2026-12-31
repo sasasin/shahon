@@ -68,10 +68,10 @@ var (
 )
 
 func init() {
-	for i := 0; i < 256; i++ {
+	for i := range 256 {
 		u8NormLUT[i] = float32(i) / 255.0
 	}
-	for i := 0; i < tileSize; i++ {
+	for i := range tileSize {
 		onesTileRow[i] = 1.0
 	}
 	for i := range ffTileRow {
@@ -400,7 +400,7 @@ func sigmoid32(x float32) float32 {
 func distHist(hist *[256]int) float64 {
 	sum := 0
 	mean := 0.0
-	for i := 0; i < 256; i++ {
+	for i := range 256 {
 		sum += hist[i]
 		mean += float64(i * hist[i])
 	}
@@ -411,7 +411,7 @@ func distHist(hist *[256]int) float64 {
 
 	k1Sum, k2Sum := 0, 0
 	k1Mean, k2Mean := 0.0, 0.0
-	for i := 0; i < 256; i++ {
+	for i := range 256 {
 		if float64(i) < mean {
 			k1Sum += hist[i]
 			k1Mean += float64(i * hist[i])
@@ -432,7 +432,7 @@ func distHist(hist *[256]int) float64 {
 		dist1 = dist2
 		k1Sum, k2Sum = 0, 0
 		k1Mean, k2Mean = 0.0, 0.0
-		for i := 0; i < 256; i++ {
+		for i := range 256 {
 			if math.Abs(float64(i)-k1) < math.Abs(float64(i)-k2) {
 				k1Sum += hist[i]
 				k1Mean += float64(i * hist[i])
@@ -620,24 +620,18 @@ func tileStarts(dim int) []int {
 func detectorGridSize(width, height int) (imW, imH int) {
 	imW = mapSize
 	if width >= tileSize {
-		imW = (((width + tileSize) / stepPixels + 1) * stepPixels) / 4
+		imW = (((width+tileSize)/stepPixels + 1) * stepPixels) / 4
 	}
 	imH = mapSize
 	if height >= tileSize {
-		imH = (((height + tileSize) / stepPixels + 1) * stepPixels) / 4
+		imH = (((height+tileSize)/stepPixels + 1) * stepPixels) / 4
 	}
 	return imW, imH
 }
 
 func prepTileU8(tileU8, bgr []byte, width, height, xi, yi int) {
-	validH := min(tileSize, height-yi)
-	if validH < 0 {
-		validH = 0
-	}
-	validW := min(tileSize, width-xi)
-	if validW < 0 {
-		validW = 0
-	}
+	validH := max(min(tileSize, height-yi), 0)
+	validW := max(min(tileSize, width-xi), 0)
 	validRowBytes := validW * 3
 	const dstRowBytes = tileSize * 3
 	for y := 0; y < validH; y++ {
@@ -799,7 +793,7 @@ func extractTilePeaks(
 		return rawBoxes, nil
 	}
 
-	for y := 0; y < mapSize; y++ {
+	for y := range mapSize {
 		if yi+y*4 >= height {
 			continue
 		}
@@ -811,7 +805,7 @@ func extractTilePeaks(
 		}
 		yIS := yi/4 + y
 		rowBase := yIS * imW
-		for x := 0; x < mapSize; x++ {
+		for x := range mapSize {
 			if xi+x*4 >= width {
 				continue
 			}
@@ -864,7 +858,7 @@ func extractTilePeaks(
 			c8:    sigmoid32(maps[9*mapPlane+j]),
 		}
 		if fullFeat != nil {
-			for k := 0; k < 100; k++ {
+			for k := range 100 {
 				db.feat[k] = fullFeat[k*mapPlane+j]
 			}
 		} else {
@@ -1019,7 +1013,7 @@ func (p *Pipeline) runDetector(bgr []byte, width, height int, params config.Para
 			coords = append(coords, tileCoord{xi, yi})
 		}
 	}
-	detB := max(1, int(p.det.BatchSize))
+	detB := max(1, p.det.BatchSize)
 	tileBufs := make([][]byte, detB)
 	for b := range tileBufs {
 		tileBufs[b] = make([]byte, 3*plane)
@@ -1031,7 +1025,7 @@ func (p *Pipeline) runDetector(bgr []byte, width, height int, params config.Para
 		if p.prof != nil || p.stageProf != nil {
 			tTilePrep = time.Now()
 		}
-		for b := 0; b < n; b++ {
+		for b := range n {
 			c := coords[i0+b]
 			prepTileU8(tileBufs[b], bgr, width, height, c.xi, c.yi)
 		}
@@ -1071,7 +1065,7 @@ func (p *Pipeline) runDetector(bgr []byte, width, height int, params config.Para
 		if p.prof != nil || p.stageProf != nil {
 			tPeak = time.Now()
 		}
-		for b := 0; b < n; b++ {
+		for b := range n {
 			c := coords[i0+b]
 			compact := compacts[b]
 			var maps []float32
@@ -1079,10 +1073,10 @@ func (p *Pipeline) runDetector(bgr []byte, width, height int, params config.Para
 			if compact.TotalPeaks > uint32(len(compact.PeakIdx)) {
 				// Rare >1024 peaks fallback: run standard FP32 path to guarantee zero dropped peaks.
 				tileF32 := make([]float32, detB*3*plane)
-				for sb := 0; sb < detB; sb++ {
+				for sb := range detB {
 					tb := tileBufs[sb]
 					base := sb * 3 * plane
-					for pix := 0; pix < plane; pix++ {
+					for pix := range plane {
 						si := pix * 3
 						tileF32[base+pix] = u8NormLUT[tb[si]]
 						tileF32[base+plane+pix] = u8NormLUT[tb[si+1]]
@@ -1211,9 +1205,10 @@ func makeFeatureInput(boxes []textline.OutputBox, detBoxes []detBox) ([]float32,
 		}
 
 		ruby, rubyBase, space, emphasis := 0, 0, 0, 0
-		if (subType & 6) == 6 {
+		switch subType & 6 {
+		case 6:
 			ruby = 1
-		} else if (subType & 6) == 2 {
+		case 2:
 			rubyBase = 1
 		}
 		if (subType & 8) == 8 {
@@ -1245,22 +1240,22 @@ func makeFeatureInput(boxes []textline.OutputBox, detBoxes []detBox) ([]float32,
 func softmaxRows(logits []float32, lastDim int) []float32 {
 	rows := len(logits) / lastDim
 	out := make([]float32, len(logits))
-	for r := 0; r < rows; r++ {
+	for r := range rows {
 		base := r * lastDim
 		mx := float32(math.Inf(-1))
-		for j := 0; j < lastDim; j++ {
+		for j := range lastDim {
 			if logits[base+j] > mx {
 				mx = logits[base+j]
 			}
 		}
 		sum := float64(0)
-		for j := 0; j < lastDim; j++ {
+		for j := range lastDim {
 			e := math.Exp(float64(logits[base+j] - mx))
 			out[base+j] = float32(e)
 			sum += e
 		}
 		inv := float32(1.0 / sum)
-		for j := 0; j < lastDim; j++ {
+		for j := range lastDim {
 			out[base+j] *= inv
 		}
 	}
@@ -1276,13 +1271,13 @@ func topKRows(probs []float32, lastDim, k int) []idxProb {
 	rows := len(probs) / lastDim
 	out := make([]idxProb, rows*k)
 	buf := make([]idxProb, lastDim)
-	for r := 0; r < rows; r++ {
+	for r := range rows {
 		base := r * lastDim
-		for j := 0; j < lastDim; j++ {
+		for j := range lastDim {
 			buf[j] = idxProb{idx: j, p: probs[base+j]}
 		}
 		// Partial selection of top k elements.
-		for i := 0; i < k; i++ {
+		for i := range k {
 			best := i
 			for j := i + 1; j < lastDim; j++ {
 				if buf[j].p > buf[best].p {
@@ -1299,14 +1294,14 @@ func topKRows(probs []float32, lastDim, k int) []idxProb {
 func softmaxTopK5(logits []float32, lastDim int, out []idxProb) {
 	rows := len(logits) / lastDim
 	negInf := float32(math.Inf(-1))
-	for r := 0; r < rows; r++ {
+	for r := range rows {
 		base := r * lastDim
 		row := logits[base : base+lastDim]
 		var top [5]struct {
 			idx int
 			val float32
 		}
-		for i := 0; i < 5; i++ {
+		for i := range 5 {
 			top[i].idx = -1
 			top[i].val = negInf
 		}
@@ -1335,7 +1330,7 @@ func softmaxTopK5(logits []float32, lastDim int, out []idxProb) {
 		}
 		inv := 1.0 / sum
 		outBase := r * 5
-		for i := 0; i < 5; i++ {
+		for i := range 5 {
 			if top[i].idx >= 0 {
 				out[outBase+i] = idxProb{
 					idx: top[i].idx,
@@ -1386,7 +1381,7 @@ var (
 )
 
 func init() {
-	for i := 0; i < 100; i++ {
+	for i := range 100 {
 		if i%2 == 0 {
 			trSOT[i], trEOT[i] = 5, -5
 		} else {
@@ -1413,12 +1408,13 @@ func buildTransformerChunks(features []float32) ([]chunkState, []float32, []floa
 			if features[k*encoderDim+103] > 0 {
 				r++
 			}
-			if s == 0 && features[k*encoderDim+101] > 0 {
+			switch {
+			case s == 0 && features[k*encoderDim+101] > 0:
 				r += 3
 				s = 1
-			} else if s == 1 && features[k*encoderDim+102] > 0 {
+			case s == 1 && features[k*encoderDim+102] > 0:
 				s = 2
-			} else if s == 2 && features[k*encoderDim+102] == 0 {
+			case s == 2 && features[k*encoderDim+102] == 0:
 				s = 0
 			}
 		}
@@ -1472,7 +1468,7 @@ func buildTransformerChunks(features []float32) ([]chunkState, []float32, []floa
 
 		allKeyMask = append(allKeyMask, make([]float32, maxEncoderLen)...)
 		keyMask := allKeyMask[cIdx*maxEncoderLen : (cIdx+1)*maxEncoderLen]
-		for i := 0; i < maxEncoderLen; i++ {
+		for i := range maxEncoderLen {
 			if i < 2+n {
 				keyMask[i] = 0
 			} else {
@@ -1492,20 +1488,20 @@ func buildTransformerChunks(features []float32) ([]chunkState, []float32, []floa
 }
 
 func updateChunkFromTopK(cs *chunkState, tk1, tk2, tk3 engine.TopK5Result, slot int, chosen []trCand, candsBuf *[125]trCand) (retired bool, earlyStop bool) {
-	for i := 0; i < maxDecoderLen; i++ {
+	for i := range maxDecoderLen {
 		rowBase := (slot*maxDecoderLen + i) * 5
 		cands := candsBuf[:0]
-		for j1 := 0; j1 < 5; j1++ {
+		for j1 := range 5 {
 			x1 := idxProb{idx: int(tk1.Idx[rowBase+j1]), p: tk1.Prob[rowBase+j1]}
 			if len(cands) > 0 && x1.p < 0.1 {
 				break
 			}
-			for j2 := 0; j2 < 5; j2++ {
+			for j2 := range 5 {
 				x2 := idxProb{idx: int(tk2.Idx[rowBase+j2]), p: tk2.Prob[rowBase+j2]}
 				if len(cands) > 0 && x2.p < 0.1 {
 					break
 				}
-				for j3 := 0; j3 < 5; j3++ {
+				for j3 := range 5 {
 					x3 := idxProb{idx: int(tk3.Idx[rowBase+j3]), p: tk3.Prob[rowBase+j3]}
 					if len(cands) > 0 && x3.p < 0.1 {
 						break
@@ -1547,7 +1543,7 @@ func updateChunkFromTopK(cs *chunkState, tk1, tk2, tk3 engine.TopK5Result, slot 
 		return true, false
 	}
 	pTh := 1.0 - float64(cs.iter+1)/float64(decRepCount)
-	for i := 0; i < maxDecoderLen-1; i++ {
+	for i := range maxDecoderLen - 1 {
 		if chosen[i].prob < pTh {
 			cs.decIn[i+1] = decoderMSK
 		} else {
@@ -1637,9 +1633,10 @@ func reconstructResult(chunks []chunkState, detBoxes []detBox, featIdx []featIdx
 			lineIdx = fi.idx
 			db := detBoxes[fi.id]
 			ruby, rubyBase, emphasis, vertical := 0, 0, 0, 0
-			if (fi.subType & 6) == 6 {
+			switch fi.subType & 6 {
+			case 6:
 				ruby = 1
-			} else if (fi.subType & 6) == 2 {
+			case 2:
 				rubyBase = 1
 			}
 			if (fi.subType & 16) == 16 {
@@ -1748,10 +1745,7 @@ func (p *Pipeline) runTransformer(features []float32, detBoxes []detBox, featIdx
 	}
 
 	// 1. Batched TransformerEncoder pass.
-	encB := p.enc.BatchSize
-	if encB < 1 {
-		encB = 1
-	}
+	encB := max(p.enc.BatchSize, 1)
 	encInBatch := make([]float32, encB*encInElems)
 	keyMaskBatch := make([]float32, encB*maxEncoderLen)
 	allEncOut := make([]float32, numChunks*encOutElems)
@@ -1793,10 +1787,7 @@ func (p *Pipeline) runTransformer(features []float32, detBoxes []detBox, featIdx
 	}
 
 	// 2. Continuous dynamic-batched TransformerDecoder pass.
-	decB := p.dec.BatchSize
-	if decB < 1 {
-		decB = 1
-	}
+	decB := max(p.dec.BatchSize, 1)
 	decEncOutBatch := make([]float32, decB*encOutElems)
 	decInBatch := make([]int64, decB*maxDecoderLen)
 	decMaskBatch := make([]float32, decB*maxEncoderLen)
@@ -1811,7 +1802,7 @@ func (p *Pipeline) runTransformer(features []float32, detBoxes []detBox, featIdx
 
 	for len(active) > 0 {
 		n := min(decB, len(active))
-		for s := 0; s < n; s++ {
+		for s := range n {
 			c := active[s]
 			copy(decEncOutBatch[s*encOutElems:(s+1)*encOutElems], allEncOut[c*encOutElems:(c+1)*encOutElems])
 			copy(decInBatch[s*maxDecoderLen:(s+1)*maxDecoderLen], chunks[c].decIn[:])
@@ -1858,7 +1849,7 @@ func (p *Pipeline) runTransformer(features []float32, detBoxes []detBox, featIdx
 		tk2 := decTopK["modulo_1093"]
 		tk3 := decTopK["modulo_1097"]
 
-		for s := 0; s < n; s++ {
+		for s := range n {
 			c := active[s]
 			ret, early := updateChunkFromTopK(&chunks[c], tk1, tk2, tk3, s, chosen, &candsBuf)
 			retired[s] = ret
@@ -1878,7 +1869,7 @@ func (p *Pipeline) runTransformer(features []float32, detBoxes []detBox, featIdx
 		}
 
 		keep := 0
-		for s := 0; s < n; s++ {
+		for s := range n {
 			if !retired[s] {
 				active[keep] = active[s]
 				keep++

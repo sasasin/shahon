@@ -112,11 +112,12 @@ func marshalResultPretty(res *Result) ([]byte, error) {
 
 	var ok bool
 	buf = append(buf, "{\n  \"block\": "...)
-	if res.Block == nil {
+	switch {
+	case res.Block == nil:
 		buf = append(buf, "null"...)
-	} else if len(res.Block) == 0 {
+	case len(res.Block) == 0:
 		buf = append(buf, "[]"...)
-	} else {
+	default:
 		buf = append(buf, "[\n"...)
 		for i := range res.Block {
 			blk := &res.Block[i]
@@ -156,11 +157,12 @@ func marshalResultPretty(res *Result) ([]byte, error) {
 	}
 
 	buf = append(buf, ",\n  \"box\": "...)
-	if res.Box == nil {
+	switch {
+	case res.Box == nil:
 		buf = append(buf, "null"...)
-	} else if len(res.Box) == 0 {
+	case len(res.Box) == 0:
 		buf = append(buf, "[]"...)
-	} else {
+	default:
 		buf = append(buf, "[\n"...)
 		for i := range res.Box {
 			bx := &res.Box[i]
@@ -210,11 +212,12 @@ func marshalResultPretty(res *Result) ([]byte, error) {
 	}
 
 	buf = append(buf, ",\n  \"line\": "...)
-	if res.Line == nil {
+	switch {
+	case res.Line == nil:
 		buf = append(buf, "null"...)
-	} else if len(res.Line) == 0 {
+	case len(res.Line) == 0:
 		buf = append(buf, "[]"...)
-	} else {
+	default:
 		buf = append(buf, "[\n"...)
 		for i := range res.Line {
 			ln := &res.Line[i]

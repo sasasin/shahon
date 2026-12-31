@@ -298,11 +298,12 @@ func (d *detector) numberUnbind(boxes []charbox, lineBlocker []bool, nextID int)
 		var dupBox []int
 		ih, iv := 0, 0
 		for ih < len(flatH) && iv < len(flatV) {
-			if flatH[ih] < flatV[iv] {
+			switch {
+			case flatH[ih] < flatV[iv]:
 				ih++
-			} else if flatH[ih] > flatV[iv] {
+			case flatH[ih] > flatV[iv]:
 				iv++
-			} else {
+			default:
 				dupBox = append(dupBox, flatH[ih])
 				ih++
 				iv++

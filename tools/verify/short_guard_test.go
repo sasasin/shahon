@@ -23,14 +23,14 @@ var heavyEnvKeys = map[string]bool{
 }
 
 var heavyQualifiedCalls = map[string]bool{
-	"vk.NewContext":                   true,
-	"vk.NewContextWithGPU":            true,
-	"engine.NewPipelines":             true,
-	"engine.LoadSession":              true,
-	"engine.LoadSessionWithBatch":     true,
+	"vk.NewContext":                      true,
+	"vk.NewContextWithGPU":               true,
+	"engine.NewPipelines":                true,
+	"engine.LoadSession":                 true,
+	"engine.LoadSessionWithBatch":        true,
 	"engine.LoadSessionWithBatchOnQueue": true,
-	"ocr.NewPipeline":                 true,
-	"ocr.NewPipelineWithGPU":          true,
+	"ocr.NewPipeline":                    true,
+	"ocr.NewPipelineWithGPU":             true,
 }
 
 var heavyPkgLocalCalls = map[string]map[string]bool{

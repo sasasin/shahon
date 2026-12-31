@@ -23,10 +23,12 @@ func TestLoadBGRAndResize(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := png.Encode(f, img); err != nil {
-		f.Close()
+		_ = f.Close()
 		t.Fatal(err)
 	}
-	f.Close()
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
 
 	bgr, w, h, err := LoadBGR(p, 1.0)
 	if err != nil {

@@ -18,8 +18,8 @@ func makeSyntheticTile(seed int) []byte {
 	step := 36 + seed*8
 	barW := 8 + seed*2
 	barH := 16 + seed*4
-	for y := 0; y < tile; y++ {
-		for x := 0; x < tile; x++ {
+	for y := range tile {
+		for x := range tile {
 			pix := y*tile + x
 			b, g, r := byte(248-seed*5), byte(245-seed*3), byte(240-seed*4)
 			if ((x+seed*11)%step >= 6 && (x+seed*11)%step < 6+barW) &&
@@ -54,11 +54,12 @@ func diffHeatmap(tileIdx, iter int, got, want []float32, others [][]float32) (in
 		diffs++
 		g := float64(got[i])
 		w := float64(want[i])
-		if math.IsNaN(g) {
+		switch {
+		case math.IsNaN(g):
 			nans++
-		} else if math.IsInf(g, 0) {
+		case math.IsInf(g, 0):
 			infs++
-		} else if got[i] == 0 && want[i] != 0 {
+		case got[i] == 0 && want[i] != 0:
 			zeros++
 		}
 		d := math.Abs(g - w)
@@ -120,7 +121,7 @@ func TestDetectorConcurrentDiag(t *testing.T) {
 
 	var tiles [4][]byte
 	var refHM [4][]float32
-	for i := 0; i < 4; i++ {
+	for i := range 4 {
 		tiles[i] = makeSyntheticTile(i)
 		res, err := det0.RunDetectorCompactView(tiles[i], 0.35)
 		if err != nil {
@@ -144,11 +145,11 @@ func TestDetectorConcurrentDiag(t *testing.T) {
 		var m1Fails []string
 		m1Total := 20
 		m1OK := 0
-		for w := 0; w < 2; w++ {
+		for w := range 2 {
 			wg.Add(1)
 			go func(worker int, sess *Session) {
 				defer wg.Done()
-				for iter := 0; iter < 10; iter++ {
+				for iter := range 10 {
 					res, err := sess.RunDetectorCompactView(tiles[worker], 0.35)
 					if err != nil {
 						mu.Lock()
@@ -197,11 +198,11 @@ func TestDetectorConcurrentDiag(t *testing.T) {
 	var m2Fails []string
 	m2Total := 80
 	m2OK := 0
-	for w := 0; w < 4; w++ {
+	for w := range 4 {
 		wg.Add(1)
 		go func(worker int, sess *Session) {
 			defer wg.Done()
-			for iter := 0; iter < 20; iter++ {
+			for iter := range 20 {
 				res, err := sess.RunDetectorCompactView(tiles[worker], 0.35)
 				if err != nil {
 					mu.Lock()

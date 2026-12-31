@@ -101,14 +101,15 @@ func planTensorF16(g *onnx.Graph, si *onnx.ShapeInfo, useCoopF16 bool, allowSwiG
 			if pd := n.AttrInts("pads"); len(pd) >= 1 {
 				pT = pd[0]
 			}
-			if group == 1 && kH == 1 && kW == 1 && oHW > 1 && oHW%8 == 0 && cout%2 == 0 {
+			switch {
+			case group == 1 && kH == 1 && kW == 1 && oHW > 1 && oHW%8 == 0 && cout%2 == 0:
 				// Keep residual spines (attrFusedRes != 0) in FP32 to prevent compounding rounding drift.
 				if n.AttrInt(attrFusedRes, 0) == 0 {
 					f16[outName] = true
 				}
-			} else if group == cin && cin == cout && kH == 3 && kW == 3 && sH == 1 && pT == 1 && oH == iH && oW == iW && iH >= 24 && iW >= 24 && iW%2 == 0 {
+			case group == cin && cin == cout && kH == 3 && kW == 3 && sH == 1 && pT == 1 && oH == iH && oW == iW && iH >= 24 && iW >= 24 && iW%2 == 0:
 				f16[outName] = true
-			} else if group == 1 && kH == 3 && kW == 3 {
+			case group == 1 && kH == 3 && kW == 3:
 				// Keep Winograd residual spines and non-Winograd Conv3x3 outputs in FP32 for accuracy.
 				if isWinogradF2x2Eligible(n, xVI, wVI, outVI) {
 					if oW%2 == 0 && n.AttrInt(attrFusedRes, 0) == 0 {
@@ -203,15 +204,16 @@ func planTensorF16(g *onnx.Graph, si *onnx.ShapeInfo, useCoopF16 bool, allowSwiG
 						}
 					}
 				}
-				if group == 1 && kH == 1 && kW == 1 && oHW > 1 {
+				switch {
+				case group == 1 && kH == 1 && kW == 1 && oHW > 1:
 					// Direct FP16 B requires K % 32 == 0 and N % 8 == 0.
-					if !(cin%32 == 0 && oHW%8 == 0 && cout%2 == 0) {
+					if cin%32 != 0 || oHW%8 != 0 || cout%2 != 0 {
 						if clearT(xName) {
 							changed = true
 						}
 					}
 					syncRes()
-				} else if group == 1 && kH == 1 && kW == 1 {
+				case group == 1 && kH == 1 && kW == 1:
 					// N == 1 GEMV path is FP32.
 					if clearT(xName) {
 						changed = true
@@ -219,7 +221,7 @@ func planTensorF16(g *onnx.Graph, si *onnx.ShapeInfo, useCoopF16 bool, allowSwiG
 					if clearT(outName) {
 						changed = true
 					}
-				} else if group == cin && cin == cout && kH == 3 && kW == 3 {
+				case group == cin && cin == cout && kH == 3 && kW == 3:
 					elig := sH == 1 && pT == 1 && oH == iH && oW == iW && iH >= 24 && iW >= 24 && iW%2 == 0
 					if !elig || f16[xName] != f16[outName] {
 						if clearT(xName) {
@@ -229,19 +231,20 @@ func planTensorF16(g *onnx.Graph, si *onnx.ShapeInfo, useCoopF16 bool, allowSwiG
 							changed = true
 						}
 					}
-				} else if group == 1 && kH == 3 && kW == 3 {
-					if isWinogradF2x2Eligible(n, xVI, wVI, outVI) {
+				case group == 1 && kH == 3 && kW == 3:
+					switch {
+					case isWinogradF2x2Eligible(n, xVI, wVI, outVI):
 						syncRes()
-					} else if cout <= 8 {
+					case cout <= 8:
 						if clearT(outName) {
 							changed = true
 						}
-						if !(sH == 1 && pT == 1 && oH == iH && oW == iW) {
+						if sH != 1 || pT != 1 || oH != iH || oW != iW {
 							if clearT(xName) {
 								changed = true
 							}
 						}
-					} else {
+					default:
 						tileMode, splitK := chooseConv3x3Plan(uint32(cout), uint32(oHW), uint32(alignUpInt(int(cin), 32)))
 						if splitK == 1 {
 							xf, yf := f16[xName], f16[outName]
@@ -257,7 +260,7 @@ func planTensorF16(g *onnx.Graph, si *onnx.ShapeInfo, useCoopF16 bool, allowSwiG
 						}
 						syncRes()
 					}
-				} else {
+				default:
 					if clearT(xName) {
 						changed = true
 					}
@@ -311,7 +314,7 @@ func planTensorF16(g *onnx.Graph, si *onnx.ShapeInfo, useCoopF16 bool, allowSwiG
 				if clearT(outName) {
 					changed = true
 				}
-				if !(len(xVI.Shape) == 4 && (xVI.Shape[2]*xVI.Shape[3])%8 == 0) {
+				if len(xVI.Shape) != 4 || (xVI.Shape[2]*xVI.Shape[3])%8 != 0 {
 					if clearT(xName) {
 						changed = true
 					}

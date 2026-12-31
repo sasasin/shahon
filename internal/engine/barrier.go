@@ -1,6 +1,10 @@
 package engine
 
-import "github.com/sasasin/shahon/internal/vk"
+import (
+	"slices"
+
+	"github.com/sasasin/shahon/internal/vk"
+)
 
 // memRange represents a half-open byte interval [start, end) inside a Vulkan buffer.
 type memRange struct {
@@ -46,25 +50,19 @@ func (bt *barrierTracker) needsBarrier(reads, writes []memRange) bool {
 		if r.empty() {
 			continue
 		}
-		for _, pw := range bt.writes {
-			if r.overlaps(pw) {
-				return true // RAW
-			}
+		if slices.ContainsFunc(bt.writes, r.overlaps) {
+			return true // RAW
 		}
 	}
 	for _, w := range writes {
 		if w.empty() {
 			continue
 		}
-		for _, pw := range bt.writes {
-			if w.overlaps(pw) {
-				return true // WAW
-			}
+		if slices.ContainsFunc(bt.writes, w.overlaps) {
+			return true // WAW
 		}
-		for _, pr := range bt.reads {
-			if w.overlaps(pr) {
-				return true // WAR
-			}
+		if slices.ContainsFunc(bt.reads, w.overlaps) {
+			return true // WAR
 		}
 	}
 	return false

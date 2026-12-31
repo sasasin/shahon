@@ -92,12 +92,12 @@ func encodeFloat32Slice(vals []float32) []byte {
 func packMatrixFP8PerCol(src []float32, rows, cols, rowsPad, colsPad int) (rawFP8 []byte, colScales []float32) {
 	rawFP8 = make([]byte, rowsPad*colsPad)
 	colScales = make([]float32, colsPad)
-	for c := 0; c < colsPad; c++ {
+	for c := range colsPad {
 		colScales[c] = 1.0
 	}
-	for c := 0; c < cols; c++ {
+	for c := range cols {
 		maxAbs := float32(0)
-		for r := 0; r < rows; r++ {
+		for r := range rows {
 			v := float32(math.Abs(float64(src[r*cols+c])))
 			if v > maxAbs {
 				maxAbs = v
@@ -109,7 +109,7 @@ func packMatrixFP8PerCol(src []float32, rows, cols, rowsPad, colsPad int) (rawFP
 		}
 		colScales[c] = sc
 		inv := float32(1.0) / sc
-		for r := 0; r < rows; r++ {
+		for r := range rows {
 			rawFP8[r*colsPad+c] = float32ToFP8E4M3(src[r*cols+c] * inv)
 		}
 	}

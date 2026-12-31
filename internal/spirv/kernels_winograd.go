@@ -44,14 +44,14 @@ type WinogradOutF2x2PC struct {
 // winogradBtdB computes the 16-element Winograd F(2x2, 3x3) input transform V = B^T d B.
 func (kb *KernelBuilder) winogradBtdB(d [4][4]uint32) [16]uint32 {
 	var t [4][4]uint32
-	for c := 0; c < 4; c++ {
+	for c := range 4 {
 		t[0][c] = kb.FSub(d[0][c], d[2][c])
 		t[1][c] = kb.FAdd(d[1][c], d[2][c])
 		t[2][c] = kb.FSub(d[2][c], d[1][c])
 		t[3][c] = kb.FSub(d[1][c], d[3][c])
 	}
 	var v [16]uint32
-	for r := 0; r < 4; r++ {
+	for r := range 4 {
 		v[r*4+0] = kb.FSub(t[r][0], t[r][2])
 		v[r*4+1] = kb.FAdd(t[r][1], t[r][2])
 		v[r*4+2] = kb.FSub(t[r][2], t[r][1])
@@ -124,7 +124,7 @@ func buildWinogradInF2x2(inF16 bool) []uint32 {
 				var d [4][4]uint32
 				var yValid [4]uint32
 				var yBase [4]uint32
-				for r := 0; r < 4; r++ {
+				for r := range 4 {
 					iy := oy0
 					if r > 0 {
 						iy = kb.SAdd(oy0, kb.M.ConstantS32(kb.TS32, int32(r)))
@@ -134,7 +134,7 @@ func buildWinogradInF2x2(inF16 bool) []uint32 {
 				}
 				var xValid [4]uint32
 				var xSafe [4]uint32
-				for c := 0; c < 4; c++ {
+				for c := range 4 {
 					ix := ox0
 					if c > 0 {
 						ix = kb.SAdd(ox0, kb.M.ConstantS32(kb.TS32, int32(c)))
@@ -142,8 +142,8 @@ func buildWinogradInF2x2(inF16 bool) []uint32 {
 					xValid[c] = kb.LogAnd(kb.SGe(ix, c0s), kb.SLt(ix, wS))
 					xSafe[c] = kb.UMin(kb.S32ToU32(ix), kb.ISub(w, kb.C1))
 				}
-				for r := 0; r < 4; r++ {
-					for c := 0; c < 4; c++ {
+				for r := range 4 {
+					for c := range 4 {
 						ok := kb.LogAnd(yValid[r], xValid[c])
 						var val uint32
 						if inF16 {
@@ -158,7 +158,7 @@ func buildWinogradInF2x2(inF16 bool) []uint32 {
 			}
 
 			var v0, v1 [16]uint32
-			for p := 0; p < 16; p++ {
+			for p := range 16 {
 				v0[p] = kb.DeclareLocal(kb.TF32)
 				v1[p] = kb.DeclareLocal(kb.TF32)
 				kb.StoreLocal(v0[p], kb.CF0)
@@ -166,24 +166,24 @@ func buildWinogradInF2x2(inF16 bool) []uint32 {
 			}
 			kb.If(inT0, func() {
 				vt := loadTile(t0)
-				for p := 0; p < 16; p++ {
+				for p := range 16 {
 					kb.StoreLocal(v0[p], vt[p])
 				}
 			})
 			kb.If(inT1, func() {
 				vt := loadTile(t1)
-				for p := 0; p < 16; p++ {
+				for p := range 16 {
 					kb.StoreLocal(v1[p], vt[p])
 				}
 			})
-			for p := 0; p < 16; p++ {
+			for p := range 16 {
 				packed := kb.PackHalf2x16(kb.LoadLocal(kb.TF32, v0[p]), kb.LoadLocal(kb.TF32, v1[p]))
 				dstIdx := kb.IAdd(kb.IMul(kb.M.ConstantU32(kb.TU32, uint32(p)), freqStride), dstCol)
 				kb.StoreU32(vBuf, dstIdx, packed)
 			}
 		})
 		kb.If(kb.LogNot(active), func() {
-			for p := 0; p < 16; p++ {
+			for p := range 16 {
 				dstIdx := kb.IAdd(kb.IMul(kb.M.ConstantU32(kb.TU32, uint32(p)), freqStride), dstCol)
 				kb.StoreU32(vBuf, dstIdx, kb.C0)
 			}
@@ -254,8 +254,8 @@ func buildWinogradOutF2x2(outF16 bool) []uint32 {
 		t1 := kb.IAdd(t0, kb.C1)
 
 		var m0, m1 [4][4]uint32
-		for r := 0; r < 4; r++ {
-			for c := 0; c < 4; c++ {
+		for r := range 4 {
+			for c := range 4 {
 				p := uint32(r*4 + c)
 				packed := kb.LoadU32(mBuf, kb.IAdd(kb.IMul(kb.M.ConstantU32(kb.TU32, p), freqStride), srcCol))
 				m0[r][c], m1[r][c] = kb.unpackHalf2(packed)
@@ -278,12 +278,12 @@ func buildWinogradOutF2x2(outF16 bool) []uint32 {
 				ow0 := kb.Shl(tx, kb.C1)
 
 				var t [2][4]uint32
-				for c := 0; c < 4; c++ {
+				for c := range 4 {
 					t[0][c] = kb.FAdd(kb.FAdd(mv[0][c], mv[1][c]), mv[2][c])
 					t[1][c] = kb.FSub(kb.FSub(mv[1][c], mv[2][c]), mv[3][c])
 				}
 				var yv [2][2]uint32
-				for r := 0; r < 2; r++ {
+				for r := range 2 {
 					yv[r][0] = kb.FAdd(kb.FAdd(t[r][0], t[r][1]), t[r][2])
 					yv[r][1] = kb.FSub(kb.FSub(t[r][1], t[r][2]), t[r][3])
 				}
@@ -291,7 +291,7 @@ func buildWinogradOutF2x2(outF16 bool) []uint32 {
 					// W is even, so (ow0, ow0+1) is always a single u32 pair in [Cout, H, W/2].
 					wHalf := kb.Shr(w, kb.C1)
 					chanBaseHalf := kb.IMul(oc, kb.IMul(h, wHalf))
-					for r := uint32(0); r < 2; r++ {
+					for r := range uint32(2) {
 						oh := oh0
 						if r == 1 {
 							oh = kb.IAdd(oh0, kb.C1)
@@ -311,14 +311,14 @@ func buildWinogradOutF2x2(outF16 bool) []uint32 {
 						})
 					}
 				} else {
-					for r := uint32(0); r < 2; r++ {
+					for r := range uint32(2) {
 						oh := oh0
 						if r == 1 {
 							oh = kb.IAdd(oh0, kb.C1)
 						}
 						inH := kb.ULt(oh, h)
 						rowBase := kb.IAdd(chanBase, kb.IMul(oh, w))
-						for c := uint32(0); c < 2; c++ {
+						for c := range uint32(2) {
 							ow := ow0
 							if c == 1 {
 								ow = kb.IAdd(ow0, kb.C1)

@@ -28,7 +28,7 @@ func makeSyntheticHorizPage(w, h int) *image.RGBA {
 	img := image.NewRGBA(image.Rect(0, 0, w, h))
 	fillWhite(img)
 	ink := color.RGBA{R: 20, G: 20, B: 20, A: 255}
-	for line := 0; line < 14; line++ {
+	for line := range 14 {
 		y := 120 + line*72
 		for x := 100; x < w-110; x += 26 {
 			if (x/26+line)%9 == 0 {
@@ -44,7 +44,7 @@ func makeSyntheticVertPage(w, h int) *image.RGBA {
 	img := image.NewRGBA(image.Rect(0, 0, w, h))
 	fillWhite(img)
 	ink := color.RGBA{R: 20, G: 20, B: 20, A: 255}
-	for col := 0; col < 10; col++ {
+	for col := range 10 {
 		x := 110 + col*68
 		for y := 120; y < h-120; y += 26 {
 			if (y/26+col)%11 == 0 {
@@ -60,9 +60,9 @@ func makeSyntheticSpreadPage(w, h int) *image.RGBA {
 	img := image.NewRGBA(image.Rect(0, 0, w, h))
 	fillWhite(img)
 	ink := color.RGBA{R: 20, G: 20, B: 20, A: 255}
-	for side := 0; side < 2; side++ {
+	for side := range 2 {
 		baseX := 110 + side*(w/2)
-		for col := 0; col < 8; col++ {
+		for col := range 8 {
 			x := baseX + col*72
 			for y := 120; y < h-120; y += 26 {
 				if (y/26+col)%10 == 0 {
@@ -120,8 +120,8 @@ func TestEstimateSkewBlackBorderAndGradient(t *testing.T) {
 	base := makeSyntheticHorizPage(900, 1200)
 	// Add gentle background shading gradient before rotating.
 	w, h := base.Bounds().Dx(), base.Bounds().Dy()
-	for y := 0; y < h; y++ {
-		for x := 0; x < w; x++ {
+	for y := range h {
+		for x := range w {
 			c := base.RGBAAt(x, y)
 			shade := int(float64(x)/float64(w)*40 + float64(y)/float64(h)*25)
 			c.R = uint8(max(0, int(c.R)-shade))

@@ -12,7 +12,7 @@ func (d *detector) detectLine(lineIDMap []int32, lineImage []float32, lineBlocke
 	th := d.params.LineValueTh
 
 	cand := d.candBuf[:0]
-	for i := 0; i < total; i++ {
+	for i := range total {
 		if lineImage[i] >= th && !lineBlocker[i] {
 			cand = append(cand, int32(i))
 		}
@@ -53,18 +53,12 @@ func (d *detector) detectLine(lineIDMap []int32, lineImage []float32, lineBlocke
 			y0 := i2 / w
 			x0 := i2 - y0*w
 
-			yMin := y0 - 1
-			if yMin < 0 {
-				yMin = 0
-			}
+			yMin := max(y0-1, 0)
 			yMax := y0 + 1
 			if yMax >= h {
 				yMax = h - 1
 			}
-			xMin := x0 - 1
-			if xMin < 0 {
-				xMin = 0
-			}
+			xMin := max(x0-1, 0)
 			xMax := x0 + 1
 			if xMax >= w {
 				xMax = w - 1
@@ -103,13 +97,13 @@ func (d *detector) setAngle(lineIDCount int, angleMap []int8, lineIDMap []int32)
 	maxX := make([]int, lineIDCount)
 	minY := make([]int, lineIDCount)
 	maxY := make([]int, lineIDCount)
-	for i := 0; i < lineIDCount; i++ {
+	for i := range lineIDCount {
 		minX[i] = w
 		minY[i] = h
 	}
-	for y := 0; y < h; y++ {
+	for y := range h {
 		row := y * w
-		for x := 0; x < w; x++ {
+		for x := range w {
 			id := lineIDMap[row+x]
 			if id < 0 {
 				continue
@@ -129,7 +123,7 @@ func (d *detector) setAngle(lineIDCount int, angleMap []int8, lineIDMap []int32)
 		}
 	}
 	angleList := make([]int8, lineIDCount)
-	for i := 0; i < lineIDCount; i++ {
+	for i := range lineIDCount {
 		if maxX[i]-minX[i] < maxY[i]-minY[i] {
 			angleList[i] = angleVert
 		} else {
@@ -219,7 +213,7 @@ func (d *detector) lineGrow(lineIDCount int, angleMap []int8, lineIDMap []int32,
 		lineIDMap2[i] = -1
 	}
 
-	for i := 0; i < lineIDCount; i++ {
+	for i := range lineIDCount {
 		var maxW float32
 		for _, boxid := range lineBoxChain[i] {
 			if math.Abs(boxes[boxid].direction) < math.Pi/4 {
@@ -235,9 +229,9 @@ func (d *detector) lineGrow(lineIDCount int, angleMap []int8, lineIDMap []int32,
 		lineWidth[i] = maxW / float32(boxScale)
 	}
 
-	for y := 0; y < h; y++ {
+	for y := range h {
 		row := y * w
-		for x := 0; x < w; x++ {
+		for x := range w {
 			idx := row + x
 			if lineBlocker[idx] {
 				continue
@@ -253,10 +247,7 @@ func (d *detector) lineGrow(lineIDCount int, angleMap []int8, lineIDMap []int32,
 					continue
 				}
 				mw := int(lineWidth[lineid])
-				yStart := y - mw
-				if yStart < 0 {
-					yStart = 0
-				}
+				yStart := max(y-mw, 0)
 				for y2 := y; y2 >= yStart; y2-- {
 					i2 := y2*w + x
 					if lineBlocker[i2] {
@@ -273,10 +264,7 @@ func (d *detector) lineGrow(lineIDCount int, angleMap []int8, lineIDMap []int32,
 				}
 				mw := int(lineWidth[lineid])
 				half := mw / 2
-				xStart := x - half
-				if xStart < 0 {
-					xStart = 0
-				}
+				xStart := max(x-half, 0)
 				for x2 := x; x2 >= xStart; x2-- {
 					i2 := row + x2
 					if lineBlocker[i2] {
@@ -287,10 +275,7 @@ func (d *detector) lineGrow(lineIDCount int, angleMap []int8, lineIDMap []int32,
 						angleMap[i2] = dir
 					}
 				}
-				xEnd := x + half + 1
-				if xEnd > w {
-					xEnd = w
-				}
+				xEnd := min(x+half+1, w)
 				for x2 := x; x2 < xEnd; x2++ {
 					i2 := row + x2
 					if lineBlocker[i2] {

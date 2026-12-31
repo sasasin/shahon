@@ -55,7 +55,7 @@ uv run tools/oracle/oracle.py --help
 
 モデルディレクトリは `SHAHON_MODEL_DIR`（既定 `./models`）で指定可能です。`tools/verify` は起動時にリポジトリ直下の `.env`（`.gitignore` 対象）が存在すれば自動読み込みするため、ローカルのモデル・データセットパス（`SHAHON_MODEL_DIR`, `SHAHON_TESTDATA_DIR`, `SHAHON_BENCH_DIR`, `SHAHON_REAL_PAGES_DIR`, `SHAHON_GOLDEN_DIR`）は `.env` に配置します。
 
-検証モード・環境変数仕様・テスト契約分類表・検証境界・引き算手順の詳細は [docs/verification-guide.md](docs/verification-guide.md) を参照してください。
+検証モード・環境変数仕様・テスト契約分類表・検証境界・引き算手順の詳細は [docs/verification-guide.md](docs/verification-guide.md)、Go 静的品質・構造基準・分割指針は [docs/code-quality-guide.md](docs/code-quality-guide.md) を参照してください。
 
 ## 4. GPU・テスト・品質ルール
 
@@ -65,6 +65,7 @@ uv run tools/oracle/oracle.py --help
 - GPU または実モデルを必要とするテストの冒頭には `if testing.Short() { t.Skip(...) }` を入れる（`tools/verify/short_guard_test.go` で自動検査）。
 - 衛生・3 層デッドコード・境界契約ルール（ローカル絶対パス禁止、旧名禁止、CLI フラグ↔`README.md` 同期、本番 `os.Getenv` 登録制、未使用 `Build*` / `spirv_val_test` 収録漏れ / 未ディスパッチ `Pipelines` 検知、SPIR-V PushConstant ↔ Go `*PC` レイアウト一致、`vk_abi.h` 契約検査）は `go run ./tools/verify gate --fast` で常時強制する。
 - 最適化サイクルの区切りでは [docs/verification-guide.md](docs/verification-guide.md) セクション 5 の引き算・衛生チェックを実施する。
+- Go 静的品質ルール（`gofmt -s`、`//nolint` 禁止、`internal/` 本番 `fmt.Print*` 禁止、関数／ファイル構造基準）は `tools/verify/quality_test.go` と [docs/code-quality-guide.md](docs/code-quality-guide.md) に従う。指摘を `//nolint` や除外ルール追加で回避しない。
 - 数値精度・品質ゲート（`go run ./tools/verify gate` 全 9 ステップ）:
   - 二段オラクル: 純 FP32 経路（`TestRealModelsMatchCPUOracleFP32`、`max_abs_diff < 1e-3`, `rmse < 1e-4`, `cos >= 0.999999`, `-inf` 位置完全一致）と既定精度経路（`TestRealModelsMatchCPUOracleDefault`）
   - 公式 `testdata` 3 件の `.txt` 完全一致・`.json` 構造/フラグ一致・座標差 `<= 3.0 px`

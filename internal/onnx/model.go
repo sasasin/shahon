@@ -196,7 +196,7 @@ func (t *Tensor) AsFloat32() ([]float32, error) {
 			return nil, fmt.Errorf("tensor %q FLOAT raw_data len=%d, want %d", t.Name, len(t.RawData), n*4)
 		}
 		out := make([]float32, n)
-		for i := 0; i < n; i++ {
+		for i := range n {
 			out[i] = math.Float32frombits(binary.LittleEndian.Uint32(t.RawData[i*4 : i*4+4]))
 		}
 		return out, nil
@@ -222,7 +222,7 @@ func (t *Tensor) AsFloat32() ([]float32, error) {
 			return nil, fmt.Errorf("tensor %q INT32 raw_data len=%d, want %d", t.Name, len(t.RawData), n*4)
 		}
 		out := make([]float32, n)
-		for i := 0; i < n; i++ {
+		for i := range n {
 			out[i] = float32(int32(binary.LittleEndian.Uint32(t.RawData[i*4 : i*4+4])))
 		}
 		return out, nil
@@ -248,7 +248,7 @@ func (t *Tensor) AsInt64() ([]int64, error) {
 			return nil, fmt.Errorf("tensor %q INT64 raw_data len=%d, want %d", t.Name, len(t.RawData), n*8)
 		}
 		out := make([]int64, n)
-		for i := 0; i < n; i++ {
+		for i := range n {
 			out[i] = int64(binary.LittleEndian.Uint64(t.RawData[i*8 : i*8+8]))
 		}
 		return out, nil
@@ -264,7 +264,7 @@ func (t *Tensor) AsInt64() ([]int64, error) {
 			return nil, fmt.Errorf("tensor %q INT32 raw_data len=%d, want %d", t.Name, len(t.RawData), n*4)
 		}
 		out := make([]int64, n)
-		for i := 0; i < n; i++ {
+		for i := range n {
 			out[i] = int64(int32(binary.LittleEndian.Uint32(t.RawData[i*4 : i*4+4])))
 		}
 		return out, nil
@@ -282,7 +282,7 @@ func (t *Tensor) AsInt64() ([]int64, error) {
 			return nil, fmt.Errorf("tensor %q BOOL raw_data len=%d, want %d", t.Name, len(t.RawData), n)
 		}
 		out := make([]int64, n)
-		for i := 0; i < n; i++ {
+		for i := range n {
 			if t.RawData[i] != 0 {
 				out[i] = 1
 			}

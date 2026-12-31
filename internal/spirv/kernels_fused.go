@@ -66,7 +66,7 @@ func BuildContiguousBinOpVec4(op string) []uint32 {
 		va := kb.LoadVec4F32(aV4, gid)
 		vb := kb.LoadVec4F32(bV4, gid)
 		var r [4]uint32
-		for i := uint32(0); i < 4; i++ {
+		for i := range uint32(4) {
 			ea := kb.Extract(kb.TF32, va, i)
 			eb := kb.Extract(kb.TF32, vb, i)
 			switch op {
@@ -115,7 +115,7 @@ func BuildBroadcastInnerAddVec4() []uint32 {
 		va := kb.LoadVec4F32(aV4, gid)
 		vb := kb.LoadVec4F32(bV4, kb.UMod(gid, innerV4))
 		var r [4]uint32
-		for i := uint32(0); i < 4; i++ {
+		for i := range uint32(4) {
 			r[i] = kb.FAdd(kb.Extract(kb.TF32, va, i), kb.Extract(kb.TF32, vb, i))
 		}
 		out := kb.M.NewID()
@@ -362,7 +362,7 @@ func BuildSoftmaxTopK5() []uint32 {
 	bestIdx := kb.DeclareLocal(kb.TU32)
 	rowOutBase := kb.IMul(row, c5)
 
-	for k := uint32(0); k < 5; k++ {
+	for k := range uint32(5) {
 		kb.StoreLocal(bestV, negInf)
 		kb.StoreLocal(bestIdx, cMaxU32)
 		kb.ForU32(lane, D, c32, func(j uint32) {
@@ -535,7 +535,7 @@ func BuildPackDetectorPeaks() []uint32 {
 
 		chunkTotal := kb.C0
 		chunkPrefix := kb.C0
-		for k := uint32(0); k < 8; k++ {
+		for k := range uint32(8) {
 			ck := kb.M.ConstantU32(kb.TU32, k)
 			v := kb.LoadSharedU32(smemSub, ptrSub, ck)
 			chunkTotal = kb.IAdd(chunkTotal, v)

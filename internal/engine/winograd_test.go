@@ -12,17 +12,17 @@ import (
 
 func refConv3x3(x, w, bias []float32, cin, cout, h, wDim int, hasBias bool, actMode uint32) []float32 {
 	out := make([]float32, cout*h*wDim)
-	for oc := 0; oc < cout; oc++ {
-		for oh := 0; oh < h; oh++ {
-			for ow := 0; ow < wDim; ow++ {
+	for oc := range cout {
+		for oh := range h {
+			for ow := range wDim {
 				sum := float32(0)
-				for ic := 0; ic < cin; ic++ {
-					for kh := 0; kh < 3; kh++ {
+				for ic := range cin {
+					for kh := range 3 {
 						ih := oh + kh - 1
 						if ih < 0 || ih >= h {
 							continue
 						}
-						for kw := 0; kw < 3; kw++ {
+						for kw := range 3 {
 							iw := ow + kw - 1
 							if iw < 0 || iw >= wDim {
 								continue
@@ -36,7 +36,7 @@ func refConv3x3(x, w, bias []float32, cin, cout, h, wDim int, hasBias bool, actM
 				}
 				switch actMode {
 				case spirv.ActSiLU:
-					sum = sum / float32(1.0+math.Exp(-float64(sum)))
+					sum /= float32(1.0 + math.Exp(-float64(sum)))
 				case spirv.ActGELU:
 					sum = 0.5 * sum * float32(1.0+math.Erf(float64(sum)/math.Sqrt2))
 				case spirv.ActSigmoid:

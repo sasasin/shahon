@@ -63,7 +63,7 @@ func readFixture(path string) (tlFixture, error) {
 	if err != nil {
 		return fx, err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	magic := make([]byte, 8)
 	if _, err := f.Read(magic); err != nil {
@@ -210,10 +210,10 @@ func makeSyntheticCases() []tlFixture {
 		paintRect(line, w, 120, 10, 121, 90, 0.9)
 		paintRect(sep, w, 95, 5, 97, 120, 0.9)
 		var boxes []InputBox
-		for i := 0; i < 6; i++ {
+		for i := range 6 {
 			boxes = append(boxes, InputBox{CX: float32(60 + i*36), CY: 120, W: 28, H: 28})
 		}
-		for i := 0; i < 6; i++ {
+		for i := range 6 {
 			boxes = append(boxes, InputBox{CX: 484, CY: float32(60 + i*36), W: 28, H: 28})
 		}
 		boxes = append(boxes,
@@ -331,7 +331,7 @@ func TestParityRealFixtures(t *testing.T) {
 			if !slices.Equal(gotGo, fx.wantOut) {
 				diffs := 0
 				minLen := min(len(gotGo), len(fx.wantOut))
-				for i := 0; i < minLen; i++ {
+				for i := range minLen {
 					if gotGo[i] != fx.wantOut[i] {
 						if diffs < 10 {
 							t.Errorf("diff[%d]: go=%+v want=%+v", i, gotGo[i], fx.wantOut[i])
@@ -358,11 +358,11 @@ func TestDetectConcurrentRace(t *testing.T) {
 	}
 	var wg sync.WaitGroup
 	errs := make(chan error, 8)
-	for g := 0; g < 8; g++ {
+	for g := range 8 {
 		wg.Add(1)
 		go func(id int) {
 			defer wg.Done()
-			for i := 0; i < len(fixtures); i++ {
+			for i := range fixtures {
 				idx := (i + id*3) % len(fixtures)
 				fx := &fixtures[idx]
 				got, err := Detect(fx.params, fx.imW, fx.imH, fx.lineImg, fx.sepImg, fx.inBoxes)

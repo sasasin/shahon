@@ -39,7 +39,7 @@ func BuildSwiGLUSplitVec4(outF16 bool) []uint32 {
 		uv := kb.LoadVec4F32(srcV4, kb.IAdd(srcRowQ, colQ))
 		gv := kb.LoadVec4F32(srcV4, kb.IAdd(srcRowQ, kb.IAdd(halfQ, colQ)))
 		var y [4]uint32
-		for k := uint32(0); k < 4; k++ {
+		for k := range uint32(4) {
 			u := kb.Extract(kb.TF32, uv, k)
 			g := kb.Extract(kb.TF32, gv, k)
 			gc := kb.FClamp(g, lo, hi)

@@ -12,19 +12,19 @@ import (
 func refFlashDiffAttn(q, k, v, mask, gamma, beta []float32, B, S, H int, lambda, eps, qScale float32, hasMask bool) []float32 {
 	C := H * 32
 	out := make([]float32, B*S*C)
-	for b := 0; b < B; b++ {
-		for h := 0; h < H; h++ {
-			for qi := 0; qi < S; qi++ {
+	for b := range B {
+		for h := range H {
+			for qi := range S {
 				s1 := make([]float64, S)
 				s2 := make([]float64, S)
 				m1, m2 := math.Inf(-1), math.Inf(-1)
-				for ki := 0; ki < S; ki++ {
+				for ki := range S {
 					mv := 0.0
 					if hasMask {
 						mv = float64(mask[b*S+ki])
 					}
 					var a1, a2 float64
-					for d := 0; d < 16; d++ {
+					for d := range 16 {
 						qv1 := float64(q[(b*S+qi)*C+h*32+d] * qScale)
 						kv1 := float64(k[(b*S+ki)*C+h*32+d])
 						qv2 := float64(q[(b*S+qi)*C+h*32+16+d] * qScale)
@@ -45,19 +45,19 @@ func refFlashDiffAttn(q, k, v, mask, gamma, beta []float32, B, S, H int, lambda,
 				p1 := make([]float64, S)
 				p2 := make([]float64, S)
 				if !math.IsInf(m1, -1) {
-					for ki := 0; ki < S; ki++ {
+					for ki := range S {
 						p1[ki] = math.Exp(s1[ki] - m1)
 						sum1 += p1[ki]
 					}
 				}
 				if !math.IsInf(m2, -1) {
-					for ki := 0; ki < S; ki++ {
+					for ki := range S {
 						p2[ki] = math.Exp(s2[ki] - m2)
 						sum2 += p2[ki]
 					}
 				}
 				a := make([]float64, 32)
-				for ki := 0; ki < S; ki++ {
+				for ki := range S {
 					var x1, x2 float64
 					if sum1 > 0 {
 						x1 = p1[ki] / sum1
@@ -66,22 +66,22 @@ func refFlashDiffAttn(q, k, v, mask, gamma, beta []float32, B, S, H int, lambda,
 						x2 = p2[ki] / sum2
 					}
 					w := x1 - float64(lambda)*x2
-					for d := 0; d < 32; d++ {
+					for d := range 32 {
 						a[d] += w * float64(v[(b*S+ki)*C+h*32+d])
 					}
 				}
 				var mean float64
-				for d := 0; d < 32; d++ {
+				for d := range 32 {
 					mean += a[d]
 				}
 				mean /= 32.0
 				var vs float64
-				for d := 0; d < 32; d++ {
+				for d := range 32 {
 					diff := a[d] - mean
 					vs += diff * diff
 				}
 				invStd := 1.0 / math.Sqrt(vs/32.0+float64(eps))
-				for d := 0; d < 32; d++ {
+				for d := range 32 {
 					out[(b*S+qi)*C+h*32+d] = float32((a[d]-mean)*invStd*float64(gamma[d]) + float64(beta[d]))
 				}
 			}
@@ -136,7 +136,7 @@ func TestFlashDiffAttn(t *testing.T) {
 			}
 			gamma := make([]float32, 32)
 			beta := make([]float32, 32)
-			for d := 0; d < 32; d++ {
+			for d := range 32 {
 				gamma[d] = float32(0.5 + rng.Float64())
 				beta[d] = float32(rng.NormFloat64() * 0.1)
 			}
@@ -240,7 +240,7 @@ func TestFlashDiffAttnCoopF16(t *testing.T) {
 			}
 			gamma := make([]float32, 32)
 			beta := make([]float32, 32)
-			for d := 0; d < 32; d++ {
+			for d := range 32 {
 				gamma[d] = float32(0.5 + rng.Float64())
 				beta[d] = float32(rng.NormFloat64() * 0.1)
 			}

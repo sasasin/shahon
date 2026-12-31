@@ -123,7 +123,7 @@ func (kb *KernelBuilder) applyActivation(val, actMode uint32) uint32 {
 }
 
 func (kb *KernelBuilder) storeV4U32ToLDS(arr, ptrT, smBase, uv4 uint32) {
-	for wi := uint32(0); wi < 4; wi++ {
+	for wi := range uint32(4) {
 		kb.StoreSharedU32(arr, ptrT, kb.IAdd(smBase, kb.M.ConstantU32(kb.TU32, wi)), kb.Extract(kb.TU32, uv4, wi))
 	}
 }
@@ -451,7 +451,7 @@ func buildCoopGEMMF16xF16(tileMode int, splitK bool, outF16 bool, outEpi bool, i
 	ptrA := make([][2]uint32, hmCount)
 	for hm := uint32(0); hm < hmCount; hm++ {
 		mOff := kb.IMul(kb.IAdd(subMInWG, kb.M.ConstantU32(kb.TU32, hm*16)), c20)
-		for ks := uint32(0); ks < 2; ks++ {
+		for ks := range uint32(2) {
 			ptrA[hm][ks] = kb.M.NewID()
 			kb.M.Op(OpAccessChain, ptrS, ptrA[hm][ks], smem, kb.IAdd(mOff, kb.M.ConstantU32(kb.TU32, ks*8)))
 		}
@@ -459,7 +459,7 @@ func buildCoopGEMMF16xF16(tileMode int, splitK bool, outF16 bool, outEpi bool, i
 	ptrB := make([][2]uint32, hnCount)
 	for hn := uint32(0); hn < hnCount; hn++ {
 		nColU32 := kb.IAdd(kb.Shr(subNInWG, kb.C1), kb.M.ConstantU32(kb.TU32, hn*8))
-		for ks := uint32(0); ks < 2; ks++ {
+		for ks := range uint32(2) {
 			ptrB[hn][ks] = kb.M.NewID()
 			kb.M.Op(OpAccessChain, ptrS, ptrB[hn][ks], smem, kb.IAdd(smBOff, kb.IAdd(kb.IMul(kb.M.ConstantU32(kb.TU32, ks*16), cSmBStride), nColU32)))
 		}
@@ -472,7 +472,7 @@ func buildCoopGEMMF16xF16(tileMode int, splitK bool, outF16 bool, outEpi bool, i
 			kb.M.Op(OpLoad, tMatC, cReg[i], vC[i])
 		}
 		// Stream a[hm] one row-tile at a time to lower VGPR pressure and raise occupancy.
-		for ks := uint32(0); ks < 2; ks++ {
+		for ks := range uint32(2) {
 			b0 := kb.M.NewID()
 			kb.M.Op(OpCooperativeMatrixLoadKHR, tMatB, b0, ptrB[0][ks], cRowMajor, cSmBStride, MemAccessNonPrivatePointer)
 			b1 := kb.M.NewID()
@@ -512,7 +512,7 @@ func buildCoopGEMMF16xF16(tileMode int, splitK bool, outF16 bool, outEpi bool, i
 		// Fuse SE ChanMul: resBuf holds [B, KPad] FP32 channel scale when splitK && inScale.
 		kRow := kb.IAdd(kBase, kb.IAdd(ldBRow0, kb.M.ConstantU32(kb.TU32, slot*16)))
 		sK := kb.LoadF32(resBuf, kb.IAdd(kb.IMul(batch, KPad), kRow))
-		for w := uint32(0); w < 4; w++ {
+		for w := range uint32(4) {
 			lo, hi := kb.unpackHalf2(kb.Extract(kb.TU32, v4, w))
 			packed := kb.PackHalf2x16(kb.FMul(lo, sK), kb.FMul(hi, sK))
 			kb.StoreSharedU32(smem, ptrS, kb.IAdd(smBBase[slot], kb.M.ConstantU32(kb.TU32, w)), packed)
@@ -1014,7 +1014,7 @@ func buildGEMVVec4F16(multiRow bool) []uint32 {
 	kb.StoreSharedF32(smem, ptrS, lid, kb.LoadLocal(kb.TF32, part))
 	kb.WorkgroupBarrier()
 
-	initStride := uint32(localX / 2)
+	initStride := localX / 2
 	if multiRow {
 		initStride = 16
 	}

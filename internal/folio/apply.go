@@ -30,62 +30,6 @@ type blKey struct {
 	lineIdx  int
 }
 
-func selectPartialBoxIndices(boxes []ocr.BoxInfo, key blKey, side string, nonSpaceRunes int) map[int]bool {
-	target := make(map[int]bool)
-	if nonSpaceRunes <= 0 {
-		return target
-	}
-	// Collect indices belonging to this line in order.
-	var lineIdxList []int
-	for i := range boxes {
-		if boxes[i].BlockIdx == key.blockIdx && boxes[i].LineIdx == key.lineIdx {
-			lineIdxList = append(lineIdxList, i)
-		}
-	}
-	if len(lineIdxList) == 0 {
-		return target
-	}
-	if side == "prefix" {
-		counted := 0
-		for p, bi := range lineIdxList {
-			if boxes[bi].Ruby == 0 {
-				if counted >= nonSpaceRunes {
-					break
-				}
-				target[bi] = true
-				counted++
-				// Include ruby boxes attached immediately after a rubybase box.
-				if boxes[bi].RubyBase != 0 {
-					for q := p + 1; q < len(lineIdxList) && boxes[lineIdxList[q]].Ruby != 0; q++ {
-						target[lineIdxList[q]] = true
-					}
-				}
-			}
-		}
-		return target
-	}
-	if side == "suffix" {
-		counted := 0
-		for p := len(lineIdxList) - 1; p >= 0; p-- {
-			bi := lineIdxList[p]
-			if boxes[bi].Ruby == 0 {
-				if counted >= nonSpaceRunes {
-					break
-				}
-				target[bi] = true
-				counted++
-				if boxes[bi].RubyBase != 0 {
-					for q := p + 1; q < len(lineIdxList) && boxes[lineIdxList[q]].Ruby != 0; q++ {
-						target[lineIdxList[q]] = true
-					}
-				}
-			}
-		}
-		return target
-	}
-	return target
-}
-
 func recomputeLineBounds(ln *ocr.LineInfo, boxes []ocr.BoxInfo) {
 	first := true
 	var x1, y1, x2, y2 float32
@@ -218,8 +162,8 @@ func ProcessPages(pages []PageInput, opts Options) ([]*ocr.Result, []PageReport)
 			}
 			if side == "suffix" {
 				counted := 0
-				for p := len(lineIdxList) - 1; p >= 0; p-- {
-					bi := lineIdxList[p]
+				for p, bi := range slices.Backward(lineIdxList) {
+
 					if res.Box[bi].Ruby == 0 {
 						if counted >= nonSpaceRunes {
 							break
@@ -378,7 +322,7 @@ func ProcessPages(pages []PageInput, opts Options) ([]*ocr.Result, []PageReport)
 		}
 		close(jobs)
 		var wg sync.WaitGroup
-		for w := 0; w < nw; w++ {
+		for range nw {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()

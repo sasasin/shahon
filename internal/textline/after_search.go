@@ -120,9 +120,10 @@ func (d *detector) renumberID(idMax int, boxes []charbox) int {
 				lp.cy2 = b.cy
 			}
 		}
-		if b.doubleLine == 1 {
+		switch b.doubleLine {
+		case 1:
 			lp.dl1++
-		} else if b.doubleLine == 2 {
+		case 2:
 			lp.dl2++
 		}
 		sz := max(b.w, b.h)
@@ -302,7 +303,7 @@ func (d *detector) filterBox(idMax int, boxes []charbox) {
 	distThresh := float32(float64(mean2) * 5.0)
 	inf := float32(math.Inf(1))
 
-	for i := 0; i < idMax; i++ {
+	for i := range idMax {
 		if linecount[i] != 1 {
 			continue
 		}

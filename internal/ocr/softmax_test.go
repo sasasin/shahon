@@ -18,7 +18,7 @@ func TestSoftmaxTopK5MatchesReference(t *testing.T) {
 	logits[0*dim+500] = 45.0
 	logits[1*dim+123] = 30.0
 	logits[1*dim+456] = 29.5
-	for j := 0; j < dim; j++ {
+	for j := range dim {
 		if j != 7 {
 			logits[2*dim+j] = -100.0
 		}

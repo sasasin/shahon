@@ -35,10 +35,7 @@ func EditDistanceRunes(a, b []rune) int {
 			del := prev[j] + 1
 			ins := curr[j-1] + 1
 			sub := prev[j-1] + cost
-			m := del
-			if ins < m {
-				m = ins
-			}
+			m := min(ins, del)
 			if sub < m {
 				m = sub
 			}

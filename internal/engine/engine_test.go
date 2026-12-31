@@ -126,10 +126,7 @@ func compareOracleOutput(t *testing.T, mode, model, name string, actual, want []
 		mode, model, name, maxDiff, rmse, cos, infCount, nmsFlips)
 
 	if allowNMSFlips {
-		maxFlips := len(want) / 1000
-		if maxFlips < 4 {
-			maxFlips = 4
-		}
+		maxFlips := max(len(want)/1000, 4)
 		if nmsFlips > maxFlips {
 			t.Fatalf("mode=%s output %s nms_flips=%d > %d", mode, name, nmsFlips, maxFlips)
 		}
@@ -176,7 +173,7 @@ func runOracleSuite(t *testing.T, maxAbsTol, maxRMSETol, minCos float64) {
 			modelPath := filepath.Join(dir, fname)
 			refDir := filepath.Join(tmpRoot, fname)
 
-			cmd := exec.Command("uv", "run", oracleScript, "dump", "--model", modelPath, "--out-dir", refDir, "--seed", "42")
+			cmd := exec.CommandContext(t.Context(), "uv", "run", oracleScript, "dump", "--model", modelPath, "--out-dir", refDir, "--seed", "42")
 			if out, err := cmd.CombinedOutput(); err != nil {
 				t.Fatalf("oracle dump failed: %v\n%s", err, out)
 			}
@@ -221,7 +218,7 @@ func runOracleSuite(t *testing.T, maxAbsTol, maxRMSETol, minCos float64) {
 
 			const nIter = 5
 			t0 := time.Now()
-			for i := 0; i < nIter; i++ {
+			for range nIter {
 				if _, err := sess.Run(feeds); err != nil {
 					t.Fatalf("bench Run: %v", err)
 				}
@@ -357,7 +354,7 @@ func TestSessionCloneAndTopK5GPU(t *testing.T) {
 		logits := rawOut[nm]
 		D := dims[nm]
 		tk := tkOut[nm]
-		for r := 0; r < 100; r++ {
+		for r := range 100 {
 			row := logits[r*D : (r+1)*D]
 			mx := float32(math.Inf(-1))
 			for _, v := range row {
@@ -374,7 +371,7 @@ func TestSessionCloneAndTopK5GPU(t *testing.T) {
 			}
 			inv := 1.0 / sum
 			var used [5]int
-			for k := 0; k < 5; k++ {
+			for k := range 5 {
 				bv := float32(math.Inf(-1))
 				bj := 0
 				for j, v := range row {
@@ -440,7 +437,7 @@ func TestBatchedTransformerMatchesB1GPU(t *testing.T) {
 	allEncIn := make([]float32, B*seqLen*encDim)
 	allMask := make([]float32, B*seqLen)
 	wantEnc := make([]float32, B*seqLen*hidDim)
-	for b := 0; b < B; b++ {
+	for b := range B {
 		valid := 20 + b*10
 		inSlot := allEncIn[b*seqLen*encDim : (b+1)*seqLen*encDim]
 		maskSlot := allMask[b*seqLen : (b+1)*seqLen]
@@ -483,7 +480,7 @@ func TestBatchedTransformerMatchesB1GPU(t *testing.T) {
 	}
 
 	allDecIn := make([]int64, B*seqLen)
-	for b := 0; b < B; b++ {
+	for b := range B {
 		slot := allDecIn[b*seqLen : (b+1)*seqLen]
 		for i := range slot {
 			slot[i] = 3
@@ -503,7 +500,7 @@ func TestBatchedTransformerMatchesB1GPU(t *testing.T) {
 	for _, nm := range names {
 		wantTK[nm] = make([]tkSnap, B)
 	}
-	for b := 0; b < B; b++ {
+	for b := range B {
 		out, err := dec1.RunTopK5View(map[string]any{
 			"encoder_output": wantEnc[b*seqLen*hidDim : (b+1)*seqLen*hidDim],
 			"decoder_input":  allDecIn[b*seqLen : (b+1)*seqLen],
@@ -535,9 +532,9 @@ func TestBatchedTransformerMatchesB1GPU(t *testing.T) {
 	maxProbDiff := float64(0)
 	for _, nm := range names {
 		gt := gotTK[nm]
-		for b := 0; b < B; b++ {
+		for b := range B {
 			wt := wantTK[nm][b]
-			for r := 0; r < seqLen; r++ {
+			for r := range seqLen {
 				totalRows++
 				base := (b*seqLen + r) * 5
 				wBase := r * 5
@@ -587,8 +584,8 @@ func TestDetectorCompactMatchesRunViewGPU(t *testing.T) {
 	const mapPlane = 192 * 192
 	bgr := make([]byte, plane*3)
 	imgF32 := make([]float32, plane*3)
-	for y := 0; y < tile; y++ {
-		for x := 0; x < tile; x++ {
+	for y := range tile {
+		for x := range tile {
 			pix := y*tile + x
 			// White background with dark synthetic grid strokes so detector produces peaks.
 			b, g, r := byte(250), byte(248), byte(245)
@@ -617,8 +614,8 @@ func TestDetectorCompactMatchesRunViewGPU(t *testing.T) {
 	// from finite NMS local-max logits so the GPU peak gather path is always verified on real features.
 	cutOff := float32(0.35)
 	above35 := 0
-	var maxFinite float64 = -1e9
-	for j := 0; j < mapPlane; j++ {
+	maxFinite := -1e9
+	for j := range mapPlane {
 		lg := float64(rawHM[mapPlane+j])
 		if math.IsInf(lg, 0) || math.IsNaN(lg) {
 			continue
@@ -631,7 +628,7 @@ func TestDetectorCompactMatchesRunViewGPU(t *testing.T) {
 		}
 	}
 	if above35 == 0 {
-		cutOff = float32(1.0 / (1.0 + math.Exp(-maxFinite))) * 0.5
+		cutOff = float32(1.0/(1.0+math.Exp(-maxFinite))) * 0.5
 		if cutOff < 1e-4 {
 			cutOff = 1e-4
 		}
@@ -643,7 +640,7 @@ func TestDetectorCompactMatchesRunViewGPU(t *testing.T) {
 	if len(comp.LineSep) != 2*mapPlane {
 		t.Fatalf("linesep len=%d want=%d", len(comp.LineSep), 2*mapPlane)
 	}
-	for i := 0; i < 2*mapPlane; i++ {
+	for i := range 2 * mapPlane {
 		want := rawHM[4*mapPlane+i]
 		if math.Float32bits(comp.LineSep[i]) != math.Float32bits(want) {
 			t.Fatalf("linesep bit mismatch at %d: got=%g want=%g", i, comp.LineSep[i], want)
@@ -664,21 +661,21 @@ func TestDetectorCompactMatchesRunViewGPU(t *testing.T) {
 		slotByIdx[int(j)] = s
 	}
 	checked := 0
-	for j := 0; j < mapPlane; j++ {
+	for j := range mapPlane {
 		pk := float32(1.0 / (1.0 + math.Exp(-float64(rawHM[mapPlane+j]))))
 		if pk > cutOff {
 			s, ok := slotByIdx[j]
 			if !ok {
 				t.Fatalf("missing peak pixel j=%d (score=%g > %g)", j, pk, cutOff)
 			}
-			for c := 0; c < 100; c++ {
+			for c := range 100 {
 				got := comp.PeakFeat[s*100+c]
 				want := rawFeat[c*mapPlane+j]
 				if math.Float32bits(got) != math.Float32bits(want) {
 					t.Fatalf("feat mismatch j=%d c=%d: got=%g want=%g", j, c, got, want)
 				}
 			}
-			for c := 0; c < 10; c++ {
+			for c := range 10 {
 				got := comp.PeakHM[s*10+c]
 				want := rawHM[c*mapPlane+j]
 				if math.Float32bits(got) != math.Float32bits(want) {

@@ -70,7 +70,7 @@ func packF32ToF16Bytes(src []float32) []byte {
 func unpackF16BytesToF32(b []byte) []float32 {
 	n := len(b) / 2
 	out := make([]float32, n)
-	for i := 0; i < n; i++ {
+	for i := range n {
 		h := uint16(b[i*2]) | (uint16(b[i*2+1]) << 8)
 		out[i] = f16BitsToF32(h)
 	}
@@ -186,8 +186,8 @@ func TestF16IntermediateKernelsMatchFP32(t *testing.T) {
 		run(p.chanMulV4F16, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), (HW/8+255)/256, C, 1)
 		got := unpackF16BytesToF32(readBytes(yb, C*HW*2))
 		want := make([]float32, C*HW)
-		for c := 0; c < C; c++ {
-			for i := 0; i < HW; i++ {
+		for c := range C {
+			for i := range HW {
 				want[c*HW+i] = x[c*HW+i] * sc[c]
 			}
 		}
@@ -213,8 +213,8 @@ func TestF16IntermediateKernelsMatchFP32(t *testing.T) {
 		run(p.chanAffineV4Out16, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), (HW/4+255)/256, C, 1)
 		got := unpackF16BytesToF32(readBytes(yb, C*HW*2))
 		want := make([]float32, C*HW)
-		for c := 0; c < C; c++ {
-			for i := 0; i < HW; i++ {
+		for c := range C {
+			for i := range HW {
 				v := x[c*HW+i]*sc[c] + bi[c]
 				want[c*HW+i] = v * 0.5 * (1 + float32(math.Erf(float64(v)/math.Sqrt2)))
 			}
@@ -241,8 +241,8 @@ func TestF16IntermediateKernelsMatchFP32(t *testing.T) {
 		run(p.chanAffineV4F16, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), (HW/8+255)/256, C, 1)
 		got := unpackF16BytesToF32(readBytes(yb, C*HW*2))
 		want := make([]float32, C*HW)
-		for c := 0; c < C; c++ {
-			for i := 0; i < HW; i++ {
+		for c := range C {
+			for i := range HW {
 				v := x[c*HW+i]*sc[c] + bi[c]
 				want[c*HW+i] = v / (1 + float32(math.Exp(float64(-v))))
 			}
@@ -264,9 +264,9 @@ func TestF16IntermediateKernelsMatchFP32(t *testing.T) {
 		raw := readBytes(yb, C*4)
 		got := unsafe.Slice((*float32)(unsafe.Pointer(&raw[0])), C)
 		want := make([]float32, C)
-		for c := 0; c < C; c++ {
+		for c := range C {
 			s := 0.0
-			for i := 0; i < HW; i++ {
+			for i := range HW {
 				s += float64(x[c*HW+i])
 			}
 			want[c] = float32(s / float64(HW))
@@ -429,10 +429,10 @@ func TestF16IntermediateKernelsMatchFP32(t *testing.T) {
 		defer ctx.DestroyBuffer(cb16)
 		defer ctx.DestroyBuffer(cb32)
 		for _, tc := range []struct {
-			name    string
-			p16     *vk.ComputePipeline
-			p32     *vk.ComputePipeline
-			gx, gy  uint32
+			name   string
+			p16    *vk.ComputePipeline
+			p32    *vk.ComputePipeline
+			gx, gy uint32
 		}{
 			{"64x64", p.gemmCoopF16_64_F16Epi, p.gemmCoopF16_64, 2, 2},
 			{"128x128", p.gemmCoopF16_128_F16Epi, p.gemmCoopF16_128, 1, 1},

@@ -82,10 +82,7 @@ func (p *Pipeline) ProcessBatch(imgPaths []string, params config.ParamConfig, ru
 	edgeHigh := float64(mapSize) * (1.0 - (1.0-stepRatio)/2.0)
 
 	nq := p.QueueCount()
-	numDet := envDetQueues(nq, opts.Workers)
-	if numDet > total {
-		numDet = total
-	}
+	numDet := min(envDetQueues(nq, opts.Workers), total)
 	detSessions, err := p.ensureDetSessions(numDet, nq)
 	if err != nil {
 		// Graceful fallback to sequential if clone fails (e.g. VRAM pressure).
@@ -159,7 +156,7 @@ func (p *Pipeline) ProcessBatch(imgPaths []string, params config.ParamConfig, ru
 		}
 	}
 
-	detB := max(1, int(p.det.BatchSize))
+	detB := max(1, p.det.BatchSize)
 	pageSem := make(chan struct{}, maxInFlightPages)
 	tileCh := make(chan tileJob, max(numDet*detB*4, 16))
 	postDetCh := make(chan *pageState, maxInFlightPages+2)
@@ -182,7 +179,7 @@ func (p *Pipeline) ProcessBatch(imgPaths []string, params config.ParamConfig, ru
 
 	// Stage 5: CPU Reconstruct + rescale + ruby postprocess.
 	var reconWG sync.WaitGroup
-	for w := 0; w < reconWorkers; w++ {
+	for range reconWorkers {
 		reconWG.Add(1)
 		go func() {
 			defer reconWG.Done()
@@ -207,14 +204,8 @@ func (p *Pipeline) ProcessBatch(imgPaths []string, params config.ParamConfig, ru
 		defer trWG.Done()
 		defer close(reconCh)
 
-		encB := p.enc.BatchSize
-		if encB < 1 {
-			encB = 1
-		}
-		decB := p.dec.BatchSize
-		if decB < 1 {
-			decB = 1
-		}
+		encB := max(p.enc.BatchSize, 1)
+		decB := max(p.dec.BatchSize, 1)
 
 		encInBatch := make([]float32, encB*encInElems)
 		keyMaskBatch := make([]float32, encB*maxEncoderLen)
@@ -242,7 +233,7 @@ func (p *Pipeline) ProcessBatch(imgPaths []string, params config.ParamConfig, ru
 			ps.trStart = time.Now()
 			ps.remChunks.Store(int32(n))
 			trHeldPages++
-			for c := 0; c < n; c++ {
+			for c := range n {
 				encQueue = append(encQueue, &globalChunk{
 					page:     ps,
 					localIdx: c,
@@ -301,7 +292,7 @@ func (p *Pipeline) ProcessBatch(imgPaths []string, params config.ParamConfig, ru
 			flushPartial := trClosed || trHeldPages >= maxInFlightPages-1
 			for len(encQueue) >= encB || (len(encQueue) > 0 && flushPartial && len(decQueue) < decB) {
 				n := min(encB, len(encQueue))
-				for s := 0; s < n; s++ {
+				for s := range n {
 					copy(encInBatch[s*encInElems:(s+1)*encInElems], encQueue[s].encIn)
 					copy(keyMaskBatch[s*maxEncoderLen:(s+1)*maxEncoderLen], encQueue[s].keyMask)
 				}
@@ -325,7 +316,7 @@ func (p *Pipeline) ProcessBatch(imgPaths []string, params config.ParamConfig, ru
 				}
 				if err != nil {
 					failed := make(map[*pageState]bool)
-					for s := 0; s < n; s++ {
+					for s := range n {
 						ps := encQueue[s].page
 						if !failed[ps] {
 							failed[ps] = true
@@ -338,7 +329,7 @@ func (p *Pipeline) ProcessBatch(imgPaths []string, params config.ParamConfig, ru
 				}
 
 				outBuf := encOuts["encoder_output"]
-				for s := 0; s < n; s++ {
+				for s := range n {
 					gc := encQueue[s]
 					gc.encOut = make([]float32, encOutElems)
 					copy(gc.encOut, outBuf[s*encOutElems:(s+1)*encOutElems])
@@ -359,7 +350,7 @@ func (p *Pipeline) ProcessBatch(imgPaths []string, params config.ParamConfig, ru
 
 			// One continuous-batching decoder iteration across active pages.
 			n := min(decB, len(decQueue))
-			for s := 0; s < n; s++ {
+			for s := range n {
 				gc := decQueue[s]
 				copy(decEncOutBatch[s*encOutElems:(s+1)*encOutElems], gc.encOut)
 				copy(decInBatch[s*maxDecoderLen:(s+1)*maxDecoderLen], gc.page.chunks[gc.localIdx].decIn[:])
@@ -384,43 +375,43 @@ func (p *Pipeline) ProcessBatch(imgPaths []string, params config.ParamConfig, ru
 				p.stageProf.Transformer.DecoderMS += decMS
 				profMu.Unlock()
 			}
-				if err != nil {
-					failed := make(map[*pageState]bool)
-					for s := 0; s < n; s++ {
-						ps := decQueue[s].page
-						if !failed[ps] {
-							failed[ps] = true
-							trHeldPages--
-							finishPage(ps, nil, err)
-						}
+			if err != nil {
+				failed := make(map[*pageState]bool)
+				for s := range n {
+					ps := decQueue[s].page
+					if !failed[ps] {
+						failed[ps] = true
+						trHeldPages--
+						finishPage(ps, nil, err)
 					}
-					rem := copy(decQueue, decQueue[n:])
-					decQueue = decQueue[:rem]
-					continue
 				}
+				rem := copy(decQueue, decQueue[n:])
+				decQueue = decQueue[:rem]
+				continue
+			}
 
-				tSM := time.Now()
-				tk1 := decTopK["modulo_1091"]
-				tk2 := decTopK["modulo_1093"]
-				tk3 := decTopK["modulo_1097"]
-				earlyCnt := 0
-				for s := 0; s < n; s++ {
-					gc := decQueue[s]
-					ret, early := updateChunkFromTopK(&gc.page.chunks[gc.localIdx], tk1, tk2, tk3, s, chosen, &candsBuf)
-					retired[s] = ret
-					if early {
-						earlyCnt++
-					}
-					if ret {
-						gc.encOut = nil
-						gc.keyMask = nil
-						if gc.page.remChunks.Add(-1) == 0 {
-							trHeldPages--
-							gc.page.trEnd = time.Now()
-							reconCh <- gc.page
-						}
+			tSM := time.Now()
+			tk1 := decTopK["modulo_1091"]
+			tk2 := decTopK["modulo_1093"]
+			tk3 := decTopK["modulo_1097"]
+			earlyCnt := 0
+			for s := range n {
+				gc := decQueue[s]
+				ret, early := updateChunkFromTopK(&gc.page.chunks[gc.localIdx], tk1, tk2, tk3, s, chosen, &candsBuf)
+				retired[s] = ret
+				if early {
+					earlyCnt++
+				}
+				if ret {
+					gc.encOut = nil
+					gc.keyMask = nil
+					if gc.page.remChunks.Add(-1) == 0 {
+						trHeldPages--
+						gc.page.trEnd = time.Now()
+						reconCh <- gc.page
 					}
 				}
+			}
 			smMS := float64(time.Since(tSM).Nanoseconds()) / 1e6
 			if p.stageProf != nil {
 				profMu.Lock()
@@ -430,7 +421,7 @@ func (p *Pipeline) ProcessBatch(imgPaths []string, params config.ParamConfig, ru
 			}
 
 			keep := 0
-			for s := 0; s < n; s++ {
+			for s := range n {
 				if !retired[s] {
 					decQueue[keep] = decQueue[s]
 					keep++
@@ -444,7 +435,7 @@ func (p *Pipeline) ProcessBatch(imgPaths []string, params config.ParamConfig, ru
 
 	// Stage 3: CPU finalize sigmoid + BGFilter + NMS + Textline + FeaturePrep + Chunking.
 	var postWG sync.WaitGroup
-	for w := 0; w < postWorkers; w++ {
+	for range postWorkers {
 		postWG.Add(1)
 		go func() {
 			defer postWG.Done()
@@ -541,7 +532,7 @@ func (p *Pipeline) ProcessBatch(imgPaths []string, params config.ParamConfig, ru
 		detWG.Add(1)
 		go func(sess *engine.Session) {
 			defer detWG.Done()
-			bCap := max(1, int(sess.BatchSize))
+			bCap := max(1, sess.BatchSize)
 			tileBufs := make([][]byte, bCap)
 			for b := range tileBufs {
 				tileBufs[b] = make([]byte, 3*plane)
@@ -581,7 +572,7 @@ func (p *Pipeline) ProcessBatch(imgPaths []string, params config.ParamConfig, ru
 			runBatch:
 				n := len(batch)
 				tPrep := time.Now()
-				for b := 0; b < n; b++ {
+				for b := range n {
 					j := batch[b]
 					prepTileU8(tileBufs[b], j.page.bgr, j.page.width, j.page.height, j.xi, j.yi)
 				}
@@ -589,7 +580,7 @@ func (p *Pipeline) ProcessBatch(imgPaths []string, params config.ParamConfig, ru
 					copy(tileBufs[b], tileBufs[0])
 				}
 				prepPer := time.Since(tPrep).Nanoseconds() / int64(n)
-				for b := 0; b < n; b++ {
+				for b := range n {
 					batch[b].page.tilePrepN.Add(prepPer)
 				}
 
@@ -597,7 +588,7 @@ func (p *Pipeline) ProcessBatch(imgPaths []string, params config.ParamConfig, ru
 				compacts, err := sess.RunDetectorCompactBatchView(tileBufs, params.DetectCutOff)
 				inferPer := time.Since(tInfer).Nanoseconds() / int64(n)
 				if err != nil {
-					for b := 0; b < n; b++ {
+					for b := range n {
 						e := err
 						ps := batch[b].page
 						ps.detErr.CompareAndSwap(nil, &e)
@@ -607,7 +598,7 @@ func (p *Pipeline) ProcessBatch(imgPaths []string, params config.ParamConfig, ru
 					}
 					continue
 				}
-				for b := 0; b < n; b++ {
+				for b := range n {
 					j := batch[b]
 					ps := j.page
 					compact := compacts[b]
@@ -617,10 +608,10 @@ func (p *Pipeline) ProcessBatch(imgPaths []string, params config.ParamConfig, ru
 						if tileF32 == nil {
 							tileF32 = make([]float32, bCap*3*plane)
 						}
-						for sb := 0; sb < bCap; sb++ {
+						for sb := range bCap {
 							tb := tileBufs[sb]
 							base := sb * 3 * plane
-							for pix := 0; pix < plane; pix++ {
+							for pix := range plane {
 								si := pix * 3
 								tileF32[base+pix] = u8NormLUT[tb[si]]
 								tileF32[base+plane+pix] = u8NormLUT[tb[si+1]]
@@ -670,13 +661,13 @@ func (p *Pipeline) ProcessBatch(imgPaths []string, params config.ParamConfig, ru
 
 	// Stage 1: CPU Decode + Deskew pool feeding tileCh.
 	pageJobs := make(chan int, total)
-	for i := 0; i < total; i++ {
+	for i := range total {
 		pageJobs <- i
 	}
 	close(pageJobs)
 
 	var decWG sync.WaitGroup
-	for w := 0; w < decWorkers; w++ {
+	for range decWorkers {
 		decWG.Add(1)
 		go func() {
 			defer decWG.Done()

@@ -66,7 +66,7 @@ var (
 
 func parseKV(s string) map[string]string {
 	out := make(map[string]string)
-	for _, tok := range strings.Fields(s) {
+	for tok := range strings.FieldsSeq(s) {
 		k, v, ok := strings.Cut(tok, "=")
 		if ok {
 			out[k] = v
@@ -131,10 +131,7 @@ func stripFrameArgs(line string) string {
 }
 
 func findCrashTopFrame(lines []string, startIdx int) string {
-	limit := startIdx + 25
-	if limit > len(lines) {
-		limit = len(lines)
-	}
+	limit := min(startIdx+25, len(lines))
 	inGoroutine := false
 	for i := startIdx; i < limit; i++ {
 		trim := strings.TrimSpace(lines[i])

@@ -81,7 +81,7 @@ func detectCPUModel() string {
 	if err != nil {
 		return "unknown"
 	}
-	for _, line := range strings.Split(string(b), "\n") {
+	for line := range strings.SplitSeq(string(b), "\n") {
 		if strings.HasPrefix(line, "model name") {
 			if _, val, ok := strings.Cut(line, ":"); ok {
 				return strings.TrimSpace(val)

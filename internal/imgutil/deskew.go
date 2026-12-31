@@ -62,7 +62,7 @@ func buildSpans(srcLen, dstLen int) (start, end []int) {
 	start = make([]int, dstLen)
 	end = make([]int, dstLen)
 	scale := float64(srcLen) / float64(dstLen)
-	for i := 0; i < dstLen; i++ {
+	for i := range dstLen {
 		i0 := int(float64(i) * scale)
 		i1 := int(math.Ceil(float64(i+1) * scale))
 		if i1 <= i0 {
@@ -132,7 +132,7 @@ func downsampleGrayPlane(pix []uint8, stride, w, h, maxLongEdge int) (gray []uin
 	}
 	gray = make([]uint8, sw*sh)
 	if sw == w && sh == h {
-		for y := 0; y < h; y++ {
+		for y := range h {
 			copy(gray[y*w:(y+1)*w], pix[y*stride:y*stride+w])
 		}
 		return gray, sw, sh
@@ -161,12 +161,12 @@ func downsampleGrayPlane(pix []uint8, stride, w, h, maxLongEdge int) (gray []uin
 func extractInkPoints(gray []uint8, sw, sh int) (pts inkPointsSoA, rawInk int, innerPixels int) {
 	satStride := sw + 1
 	sat := make([]int32, (sh+1)*satStride)
-	for y := 0; y < sh; y++ {
+	for y := range sh {
 		var rowSum int32
 		srcRow := y * sw
 		dstRow := (y + 1) * satStride
 		prevRow := y * satStride
-		for x := 0; x < sw; x++ {
+		for x := range sw {
 			rowSum += int32(gray[srcRow+x])
 			sat[dstRow+x+1] = sat[prevRow+x+1] + rowSum
 		}
@@ -216,11 +216,8 @@ func extractInkPoints(gray []uint8, sw, sh int) (pts inkPointsSoA, rawInk int, i
 	pts.dy = make([]int32, deskewMaxInkPoints)
 	step := float64(len(allDX)) / float64(deskewMaxInkPoints)
 	maxIdx := len(allDX) - 1
-	for i := 0; i < deskewMaxInkPoints; i++ {
-		idx := int(float64(i) * step)
-		if idx > maxIdx {
-			idx = maxIdx
-		}
+	for i := range deskewMaxInkPoints {
+		idx := min(int(float64(i)*step), maxIdx)
 		pts.dx[i] = allDX[idx]
 		pts.dy[i] = allDY[idx]
 	}
@@ -405,11 +402,12 @@ func estimateSkewFromGray(gray []uint8, sw, sh int, opts DeskewOptions) DeskewRe
 	}
 
 	applied := true
-	if bestConf < deskewMinConfidence {
+	switch {
+	case bestConf < deskewMinConfidence:
 		applied = false
-	} else if math.Abs(bestAngle) >= opts.MaxAngle-0.05 && bestConf < deskewEdgeConfidence {
+	case math.Abs(bestAngle) >= opts.MaxAngle-0.05 && bestConf < deskewEdgeConfidence:
 		applied = false
-	} else if math.Abs(bestAngle) < opts.MinAngle {
+	case math.Abs(bestAngle) < opts.MinAngle:
 		applied = false
 	}
 
@@ -450,7 +448,8 @@ func estimateSkewGrayPlane(pix []uint8, stride, w, h int, opts DeskewOptions) De
 func interiorSpan(w int, sx0, sy0, dxS, dyS, maxX, maxY int64) (int, int) {
 	lo := 0
 	hi := w
-	if dxS > 0 {
+	switch {
+	case dxS > 0:
 		if sx0 < 0 {
 			lo = max(lo, int((-sx0+dxS-1)/dxS))
 		}
@@ -458,7 +457,7 @@ func interiorSpan(w int, sx0, sy0, dxS, dyS, maxX, maxY int64) (int, int) {
 			return 0, 0
 		}
 		hi = min(hi, int((maxX-1-sx0)/dxS)+1)
-	} else if dxS < 0 {
+	case dxS < 0:
 		adx := -dxS
 		if sx0 >= maxX {
 			lo = max(lo, int((sx0-(maxX-1)+adx-1)/adx))
@@ -467,13 +466,12 @@ func interiorSpan(w int, sx0, sy0, dxS, dyS, maxX, maxY int64) (int, int) {
 			return 0, 0
 		}
 		hi = min(hi, int(sx0/adx)+1)
-	} else {
-		if sx0 < 0 || sx0 >= maxX {
-			return 0, 0
-		}
+	case sx0 < 0 || sx0 >= maxX:
+		return 0, 0
 	}
 
-	if dyS > 0 {
+	switch {
+	case dyS > 0:
 		if sy0 < 0 {
 			lo = max(lo, int((-sy0+dyS-1)/dyS))
 		}
@@ -481,7 +479,7 @@ func interiorSpan(w int, sx0, sy0, dxS, dyS, maxX, maxY int64) (int, int) {
 			return 0, 0
 		}
 		hi = min(hi, int((maxY-1-sy0)/dyS)+1)
-	} else if dyS < 0 {
+	case dyS < 0:
 		ady := -dyS
 		if sy0 >= maxY {
 			lo = max(lo, int((sy0-(maxY-1)+ady-1)/ady))
@@ -490,10 +488,8 @@ func interiorSpan(w int, sx0, sy0, dxS, dyS, maxX, maxY int64) (int, int) {
 			return 0, 0
 		}
 		hi = min(hi, int(sy0/ady)+1)
-	} else {
-		if sy0 < 0 || sy0 >= maxY {
-			return 0, 0
-		}
+	case sy0 < 0 || sy0 >= maxY:
+		return 0, 0
 	}
 
 	if lo >= hi {
@@ -581,7 +577,7 @@ func RotateRGBA(src *image.RGBA, angleDeg float64) *image.RGBA {
 	dstStride := dst.Stride
 	dstPix := dst.Pix
 
-	for y := 0; y < h; y++ {
+	for y := range h {
 		dyp := float64(y) - cy
 		sx0 := int64(math.Round((cx - cx*c - dyp*s) * q))
 		sy0 := int64(math.Round((cy - cx*s + dyp*c) * q))
@@ -590,7 +586,7 @@ func RotateRGBA(src *image.RGBA, angleDeg float64) *image.RGBA {
 
 		// Left boundary segment.
 		sx, sy := sx0, sy0
-		for x := 0; x < xLo; x++ {
+		for x := range xLo {
 			di := dstRow + x*4
 			if sx <= limXLow || sx >= limXHigh || sy <= limYLow || sy >= limYHigh {
 				dstPix[di] = 255
@@ -692,7 +688,7 @@ func rotateRGBAToBGR(src *image.RGBA, angleDeg float64) []byte {
 	srcStride := src.Stride
 	srcPix := src.Pix
 
-	for y := 0; y < h; y++ {
+	for y := range h {
 		dyp := float64(y) - cy
 		sx0 := int64(math.Round((cx - cx*c - dyp*s) * q))
 		sy0 := int64(math.Round((cy - cx*s + dyp*c) * q))
@@ -700,7 +696,7 @@ func rotateRGBAToBGR(src *image.RGBA, angleDeg float64) []byte {
 		dstRow := y * w * 3
 
 		sx, sy := sx0, sy0
-		for x := 0; x < xLo; x++ {
+		for x := range xLo {
 			di := dstRow + x*3
 			if sx <= limXLow || sx >= limXHigh || sy <= limYLow || sy >= limYHigh {
 				bgr[di] = 255
@@ -791,7 +787,7 @@ func rotateGrayToBGR(pix []uint8, stride, w, h, outW, outH int, angleDeg float64
 	limXHigh := int64(w) << 16
 	limYHigh := int64(h) << 16
 
-	for y := 0; y < outH; y++ {
+	for y := range outH {
 		oy := float64(y)
 		if outH != h {
 			oy = (float64(y)+0.5)*scaleY - 0.5
@@ -808,7 +804,7 @@ func rotateGrayToBGR(pix []uint8, stride, w, h, outW, outH int, angleDeg float64
 		dstRow := y * outW * 3
 
 		sx, sy := sx0, sy0
-		for x := 0; x < xLo; x++ {
+		for x := range xLo {
 			di := dstRow + x*3
 			var v uint8 = 255
 			if sx > limXLow && sx < limXHigh && sy > limYLow && sy < limYHigh {

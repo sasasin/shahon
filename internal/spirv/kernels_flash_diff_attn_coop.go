@@ -9,6 +9,7 @@ import "math"
 //   - wave 1: q0..15,  branch 2
 //   - wave 2: q16..31, branch 1
 //   - wave 3: q16..31, branch 2
+//
 // Keeps o0/o1 CoopMat accumulators resident in VGPRs across the K-loop (rescaling via sLDS
 // bounce buffer only when k0 > 0) so LDS drops from 20 KiB -> ~10.2 KiB (10-12 W/SM on gfx1201,
 // up from 3 W/SM previously) while sharing kLDS/vLDS/mTile across all 4 waves.
@@ -57,12 +58,12 @@ func BuildFlashDiffAttnCoopF16() []uint32 {
 	// stageU32 aliases Q (prologue) and P (softmax probs); sLDS aliases S scores, O rescale bounce,
 	// and epilogue O1/O2 differential combine exchange (16 columns at a time).
 	stageU32, ptrStageU32 := kb.DeclareWorkgroupU32(4 * 16 * 12) // 3.0 KiB
-	sLDS, ptrS := kb.DeclareWorkgroupF32(4 * 16 * 16)           // 4.0 KiB
-	kLDS, ptrK := kb.DeclareWorkgroupU32(2 * 16 * 12)           // 1.5 KiB ([kLoc, d] F16 pairs, ColMajor)
-	vLDS, ptrV := kb.DeclareWorkgroupU32(16 * 20)               // 1.25 KiB ([kLoc, d] F16 pairs)
-	mTile, ptrMT := kb.DeclareWorkgroupF32(16)                  // 64 B
-	rowM, ptrRM := kb.DeclareWorkgroupF32(4 * 16)               // 256 B
-	rowL, ptrRL := kb.DeclareWorkgroupF32(4 * 16)               // 256 B
+	sLDS, ptrS := kb.DeclareWorkgroupF32(4 * 16 * 16)            // 4.0 KiB
+	kLDS, ptrK := kb.DeclareWorkgroupU32(2 * 16 * 12)            // 1.5 KiB ([kLoc, d] F16 pairs, ColMajor)
+	vLDS, ptrV := kb.DeclareWorkgroupU32(16 * 20)                // 1.25 KiB ([kLoc, d] F16 pairs)
+	mTile, ptrMT := kb.DeclareWorkgroupF32(16)                   // 64 B
+	rowM, ptrRM := kb.DeclareWorkgroupF32(4 * 16)                // 256 B
+	rowL, ptrRL := kb.DeclareWorkgroupF32(4 * 16)                // 256 B
 
 	kb.BeginMain(128)
 
@@ -237,7 +238,7 @@ func BuildFlashDiffAttnCoopF16() []uint32 {
 		// Online softmax.
 		var sv [8]uint32
 		lMax := negInf
-		for j := uint32(0); j < 8; j++ {
+		for j := range uint32(8) {
 			col := kb.IAdd(cHalf, kb.M.ConstantU32(kb.TU32, j))
 			mv := kb.LoadSharedF32(mTile, ptrMT, col)
 			val := kb.FAdd(kb.LoadSharedF32(sLDS, ptrS, kb.IAdd(sRowBase, col)), mv)
@@ -255,7 +256,7 @@ func BuildFlashDiffAttnCoopF16() []uint32 {
 		var pv [8]uint32
 		lSum := kb.CF0
 		notNI := kb.LogNot(mNewNI)
-		for j := uint32(0); j < 8; j++ {
+		for j := range uint32(8) {
 			ev := kb.Select(kb.TF32, notNI, kb.Exp(kb.FSub(sv[j], safeNew)), kb.CF0)
 			pv[j] = ev
 			lSum = kb.FAdd(lSum, ev)
@@ -269,7 +270,7 @@ func BuildFlashDiffAttnCoopF16() []uint32 {
 			kb.StoreSharedF32(rowL, ptrRL, rmIdx, lNew)
 		})
 
-		for j := uint32(0); j < 4; j++ {
+		for j := range uint32(4) {
 			kb.StoreSharedU32(stageU32, ptrStageU32, kb.IAdd(pRowBase, kb.M.ConstantU32(kb.TU32, j)), kb.PackHalf2x16(pv[j*2], pv[j*2+1]))
 		}
 		kb.SubgroupBarrier()
@@ -280,7 +281,7 @@ func BuildFlashDiffAttnCoopF16() []uint32 {
 			kb.M.Op(OpLoad, tMatC, oCur, vO)
 			kb.M.Op(OpCooperativeMatrixStoreKHR, ps, oCur, cRowMajor, c16, MemAccessNonPrivatePointer)
 			kb.SubgroupBarrier()
-			for j := uint32(0); j < 8; j++ {
+			for j := range uint32(8) {
 				oi := kb.IAdd(sRowBase, kb.IAdd(cHalf, kb.M.ConstantU32(kb.TU32, j)))
 				kb.StoreSharedF32(sLDS, ptrS, oi, kb.FMul(kb.LoadSharedF32(sLDS, ptrS, oi), alpha))
 			}
@@ -337,7 +338,7 @@ func BuildFlashDiffAttnCoopF16() []uint32 {
 	// Even cleaner: 8 rows, store o0 -> sLDS, barrier, compute a[0..7] for lane 0..15;
 	// store o1 -> sLDS, barrier, compute a[0..7] for lane 16..31; then LayerNorm!
 	var aReg [8]uint32
-	for r := uint32(0); r < 8; r++ {
+	for r := range uint32(8) {
 		aReg[r] = kb.DeclareLocal(kb.TF32)
 	}
 	storeAndReadHalf := func(vO uint32, activeHalf uint32) {
@@ -346,7 +347,7 @@ func BuildFlashDiffAttnCoopF16() []uint32 {
 		kb.M.Op(OpCooperativeMatrixStoreKHR, ps, oCur, cRowMajor, c16, MemAccessNonPrivatePointer)
 		kb.WorkgroupBarrier()
 		kb.If(kb.IEq(dHalf, activeHalf), func() {
-			for r := uint32(0); r < 8; r++ {
+			for r := range uint32(8) {
 				rLocIdx := kb.IAdd(rStart, kb.M.ConstantU32(kb.TU32, r))
 				l1 := kb.LoadSharedF32(rowL, ptrRL, kb.IAdd(qtRMBase, rLocIdx))
 				l2 := kb.LoadSharedF32(rowL, ptrRL, kb.IAdd(qtRMBase, kb.IAdd(c16, rLocIdx)))
@@ -364,7 +365,7 @@ func BuildFlashDiffAttnCoopF16() []uint32 {
 	storeAndReadHalf(vO0, kb.C0)
 	storeAndReadHalf(vO1, kb.C1)
 
-	for r := uint32(0); r < 8; r++ {
+	for r := range uint32(8) {
 		rLocIdx := kb.IAdd(rStart, kb.M.ConstantU32(kb.TU32, r))
 		qRow := kb.IAdd(q0, kb.IAdd(qtRowBase, rLocIdx))
 		a := kb.LoadLocal(kb.TF32, aReg[r])

@@ -56,7 +56,7 @@ func fuseTransformerSiblingMatMuls(g *onnx.Graph, si *onnx.ShapeInfo) int {
 		if n.OpType != "FlashDiffAttn" || len(n.Inputs) < 3 {
 			continue
 		}
-		for slot := 0; slot < 3; slot++ {
+		for slot := range 3 {
 			inp := n.Inputs[slot]
 			if inp == "" || uses[inp] != 1 {
 				continue
@@ -165,7 +165,7 @@ func fuseTransformerSiblingMatMuls(g *onnx.Graph, si *onnx.ShapeInfo) int {
 				okGroup = false
 				break
 			}
-			for k := int64(0); k < kDim; k++ {
+			for k := range kDim {
 				copy(wCat[k*totalN+colOff:k*totalN+colOff+r.nDim], ws[k*r.nDim:(k+1)*r.nDim])
 			}
 			if r.biasName != "" {
@@ -239,9 +239,11 @@ func fuseTransformerSiblingMatMuls(g *onnx.Graph, si *onnx.ShapeInfo) int {
 }
 
 // fuseTransformerSwiGLUFFN fuses Transformer SwiGLU FFN pairs:
-//   u = MatMul(x, W1[K, N], b1)          (attrFusedAct == 0)
-//   g = SiLU(MatMul(x, Wg[K, N], bg))    (attrFusedAct == ActSiLU)
-//   h = Mul(u, g)                        (either operand order)
+//
+//	u = MatMul(x, W1[K, N], b1)          (attrFusedAct == 0)
+//	g = SiLU(MatMul(x, Wg[K, N], bg))    (attrFusedAct == ActSiLU)
+//	h = Mul(u, g)                        (either operand order)
+//
 // into one MatMul(x, [W1 | Wg], [b1 | bg]) -> ug + SwiGLUSplit(ug) -> h.
 func fuseTransformerSwiGLUFFN(g *onnx.Graph, si *onnx.ShapeInfo) int {
 	uses := buildUseCounts(g)
@@ -329,7 +331,7 @@ func fuseTransformerSwiGLUFFN(g *onnx.Graph, si *onnx.ShapeInfo) int {
 		}
 		totalN := nDim * 2
 		wCat := make([]float32, int(kDim*totalN))
-		for k := int64(0); k < kDim; k++ {
+		for k := range kDim {
 			copy(wCat[k*totalN:k*totalN+nDim], wsU[k*nDim:(k+1)*nDim])
 			copy(wCat[k*totalN+nDim:(k+1)*totalN], wsG[k*nDim:(k+1)*nDim])
 		}

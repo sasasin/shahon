@@ -8,7 +8,6 @@ import (
 type blockLineParam struct {
 	d          int
 	doubleline int
-	count      int
 	size       float32
 }
 
@@ -28,7 +27,7 @@ func (d *detector) processBlockLines(
 	allowWidthNext := d.params.AllowWidthNext
 	scanwidthNextBlock := 1.0 + allowWidthNext
 
-	for chainid := 0; chainid < idMax; chainid++ {
+	for chainid := range idMax {
 		if len(lineBoxChain[chainid]) < 2 {
 			continue
 		}
@@ -145,7 +144,7 @@ func (d *detector) blockChainSearch(idMax int, chainNext, chainPrev [][]int) [][
 	var tmpIDs []int
 	var stack []int
 
-	for curID := 0; curID < idMax; curID++ {
+	for curID := range idMax {
 		if len(chainPrev[curID]) == 0 {
 			if !inRoot[curID] {
 				inRoot[curID] = true
@@ -231,7 +230,7 @@ func (d *detector) blockChainSearch(idMax int, chainNext, chainPrev [][]int) [][
 
 func splitBlock(idMax int, blockChain [][]int, boxes []charbox, lineBoxChain [][]int) [][]int {
 	headP := make([]float32, idMax)
-	for chainid := 0; chainid < idMax; chainid++ {
+	for chainid := range idMax {
 		ch := lineBoxChain[chainid]
 		if len(ch) < 2 {
 			continue
@@ -343,14 +342,15 @@ func (d *detector) makeBlock(idMax int, boxes *[]charbox, lineBlocker []bool) {
 				continue
 			}
 			dl := bs[boxid].doubleLine
-			if dl == 0 {
+			switch dl {
+			case 0:
 				if count1 > 1 || count2 > 1 {
 					count++
 				}
 				count1, count2 = 0, 0
-			} else if dl == 1 {
+			case 1:
 				count1++
-			} else if dl == 2 {
+			case 2:
 				count2++
 			}
 		}

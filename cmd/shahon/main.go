@@ -29,22 +29,22 @@ var requiredModels = []string{
 }
 
 type cliOpts struct {
-	modelDir      string
-	configDir     string
-	gpu           string
-	outputDir     string
-	outputDirSet  bool
-	override      bool
-	verbose       bool
-	workers       int
-	restartAfter  int
-	doctor        bool
-	version       bool
-	resizeSet     bool
-	resize        float64
-	noRuby        bool
-	rawOutput     bool
-	noText        bool
+	modelDir          string
+	configDir         string
+	gpu               string
+	outputDir         string
+	outputDirSet      bool
+	override          bool
+	verbose           bool
+	workers           int
+	restartAfter      int
+	doctor            bool
+	version           bool
+	resizeSet         bool
+	resize            float64
+	noRuby            bool
+	rawOutput         bool
+	noText            bool
 	detectCutSet      bool
 	detectCutOff      float64
 	blankCutSet       bool
@@ -588,12 +588,12 @@ func writeBatchOutputs(
 		if total >= 4 {
 			nw := min(runtime.GOMAXPROCS(0), total)
 			jobs := make(chan int, total)
-			for i := 0; i < total; i++ {
+			for i := range total {
 				jobs <- i
 			}
 			close(jobs)
 			var wg sync.WaitGroup
-			for w := 0; w < nw; w++ {
+			for range nw {
 				wg.Add(1)
 				go func() {
 					defer wg.Done()
@@ -604,7 +604,7 @@ func writeBatchOutputs(
 			}
 			wg.Wait()
 		} else {
-			for i := 0; i < total; i++ {
+			for i := range total {
 				writeOne(i)
 			}
 		}
@@ -827,10 +827,7 @@ func run(args []string) int {
 		}
 		wErr := writeBatchOutputs(keptPaths, outResults, reports, folioEnabled, folioOpts, opts, outputDir, override, rubyCfg)
 		errCount += wErr
-		okCount := len(keptPaths) - wErr
-		if okCount < 0 {
-			okCount = 0
-		}
+		okCount := max(len(keptPaths)-wErr, 0)
 		fmt.Fprintf(os.Stderr, "完了: %d 件成功、%d 件失敗\n", okCount, errCount)
 		if errCount > 0 {
 			return 1
@@ -1010,10 +1007,7 @@ func run(args []string) int {
 		}
 		wErr := writeBatchOutputs(validInputs, outResults, reports, folioEnabled, folioOpts, opts, outputDir, override, rubyCfg)
 		errCount += wErr
-		okCount = total - errCount
-		if okCount < 0 {
-			okCount = 0
-		}
+		okCount = max(total-errCount, 0)
 	}
 
 	fmt.Fprintf(os.Stderr, "完了: %d 件成功、%d 件失敗\n", okCount, errCount)

@@ -121,7 +121,7 @@ func BuildBroadcastBinOp(op string) []uint32 {
 	outAddr := kb.LoadPC(2, kb.TU64)
 	total := kb.LoadPC(3, kb.TU32)
 	var d, sa, sb [4]uint32
-	for i := 0; i < 4; i++ {
+	for i := range 4 {
 		d[i] = kb.LoadPC(uint32(4+i), kb.TU32)
 		sa[i] = kb.LoadPC(uint32(8+i), kb.TU32)
 		sb[i] = kb.LoadPC(uint32(12+i), kb.TU32)
@@ -251,7 +251,7 @@ func BuildWhereF32() []uint32 {
 	oBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(3, kb.TU64))
 	total := kb.LoadPC(4, kb.TU32)
 	var d, sc, sx, sy [4]uint32
-	for i := 0; i < 4; i++ {
+	for i := range 4 {
 		d[i] = kb.LoadPC(uint32(5+i), kb.TU32)
 		sc[i] = kb.LoadPC(uint32(9+i), kb.TU32)
 		sx[i] = kb.LoadPC(uint32(13+i), kb.TU32)
@@ -938,7 +938,7 @@ func BuildTranspose4D() []uint32 {
 	outBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(1, kb.TU64))
 	total := kb.LoadPC(2, kb.TU32)
 	var od, is [4]uint32
-	for i := 0; i < 4; i++ {
+	for i := range 4 {
 		od[i] = kb.LoadPC(uint32(3+i), kb.TU32)
 		is[i] = kb.LoadPC(uint32(7+i), kb.TU32)
 	}

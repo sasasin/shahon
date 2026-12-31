@@ -72,7 +72,7 @@ func TestDetectorBatch2MatchesBatch1(t *testing.T) {
 	_, _ = s2.RunDetectorCompactBatchView([][]byte{tile0, tile1}, cutOff)
 	t0 := time.Now()
 	const iters = 10
-	for i := 0; i < iters; i++ {
+	for range iters {
 		if _, err := s1.RunDetectorCompactView(tile0, cutOff); err != nil {
 			t.Fatal(err)
 		}
@@ -84,7 +84,7 @@ func TestDetectorBatch2MatchesBatch1(t *testing.T) {
 
 	t0 = time.Now()
 	var got []DetectorCompactResult
-	for i := 0; i < iters; i++ {
+	for range iters {
 		got, err = s2.RunDetectorCompactBatchView([][]byte{tile0, tile1}, cutOff)
 		if err != nil {
 			t.Fatal(err)
@@ -106,7 +106,7 @@ func TestDetectorBatch2MatchesBatch1(t *testing.T) {
 	wantIdx := [][]uint32{pk0Idx, pk1Idx}
 	wantFeat := [][]float32{pk0Feat, pk1Feat}
 	wantPeakHM := [][]float32{pk0HM, pk1HM}
-	for b := 0; b < 2; b++ {
+	for b := range 2 {
 		maxDiff := 0.0
 		mismatches := 0
 		for i := range wantHM[b] {

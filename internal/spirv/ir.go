@@ -109,10 +109,10 @@ type KernelBuilder struct {
 	M    *Module
 	GLSL uint32
 
-	TVoid, TBool                                   uint32
-	TU32, TS32, TU64                               uint32
-	TU8, TU16                                      uint32
-	TF32, TVec2F32, TVec3U32, TVec4F32, TVec4U32   uint32
+	TVoid, TBool                                 uint32
+	TU32, TS32, TU64                             uint32
+	TU8, TU16                                    uint32
+	TF32, TVec2F32, TVec3U32, TVec4F32, TVec4U32 uint32
 
 	C0, C1, C2, C3, C4, C5, C6, C7, C8, C16, C32 uint32
 	CF0, CF1, CFHalf, CFQuarter                  uint32
@@ -469,11 +469,11 @@ func (kb *KernelBuilder) BinOp(op uint16, resType, a, b uint32) uint32 {
 	return r
 }
 
-func (kb *KernelBuilder) IAdd(a, b uint32) uint32 { return kb.BinOp(OpIAdd, kb.TU32, a, b) }
-func (kb *KernelBuilder) ISub(a, b uint32) uint32 { return kb.BinOp(OpISub, kb.TU32, a, b) }
-func (kb *KernelBuilder) IMul(a, b uint32) uint32 { return kb.BinOp(OpIMul, kb.TU32, a, b) }
-func (kb *KernelBuilder) UDiv(a, b uint32) uint32 { return kb.BinOp(OpUDiv, kb.TU32, a, b) }
-func (kb *KernelBuilder) UMod(a, b uint32) uint32 { return kb.BinOp(OpUMod, kb.TU32, a, b) }
+func (kb *KernelBuilder) IAdd(a, b uint32) uint32    { return kb.BinOp(OpIAdd, kb.TU32, a, b) }
+func (kb *KernelBuilder) ISub(a, b uint32) uint32    { return kb.BinOp(OpISub, kb.TU32, a, b) }
+func (kb *KernelBuilder) IMul(a, b uint32) uint32    { return kb.BinOp(OpIMul, kb.TU32, a, b) }
+func (kb *KernelBuilder) UDiv(a, b uint32) uint32    { return kb.BinOp(OpUDiv, kb.TU32, a, b) }
+func (kb *KernelBuilder) UMod(a, b uint32) uint32    { return kb.BinOp(OpUMod, kb.TU32, a, b) }
 func (kb *KernelBuilder) IAddU64(a, b uint32) uint32 { return kb.BinOp(OpIAdd, kb.TU64, a, b) }
 func (kb *KernelBuilder) IMulU64(a, b uint32) uint32 { return kb.BinOp(OpIMul, kb.TU64, a, b) }
 func (kb *KernelBuilder) U32ToU64(a uint32) uint32 {
@@ -487,10 +487,14 @@ func (kb *KernelBuilder) U64ToU32(a uint32) uint32 {
 	return r
 }
 
-func (kb *KernelBuilder) Shl(a, b uint32) uint32     { return kb.BinOp(OpShiftLeftLogical, kb.TU32, a, b) }
-func (kb *KernelBuilder) Shr(a, b uint32) uint32     { return kb.BinOp(OpShiftRightLogical, kb.TU32, a, b) }
-func (kb *KernelBuilder) ShlU64(a, b uint32) uint32  { return kb.BinOp(OpShiftLeftLogical, kb.TU64, a, b) }
-func (kb *KernelBuilder) ShrU64(a, b uint32) uint32 { return kb.BinOp(OpShiftRightLogical, kb.TU64, a, b) }
+func (kb *KernelBuilder) Shl(a, b uint32) uint32 { return kb.BinOp(OpShiftLeftLogical, kb.TU32, a, b) }
+func (kb *KernelBuilder) Shr(a, b uint32) uint32 { return kb.BinOp(OpShiftRightLogical, kb.TU32, a, b) }
+func (kb *KernelBuilder) ShlU64(a, b uint32) uint32 {
+	return kb.BinOp(OpShiftLeftLogical, kb.TU64, a, b)
+}
+func (kb *KernelBuilder) ShrU64(a, b uint32) uint32 {
+	return kb.BinOp(OpShiftRightLogical, kb.TU64, a, b)
+}
 func (kb *KernelBuilder) BitAnd(a, b uint32) uint32 { return kb.BinOp(OpBitwiseAnd, kb.TU32, a, b) }
 func (kb *KernelBuilder) BitOr(a, b uint32) uint32  { return kb.BinOp(OpBitwiseOr, kb.TU32, a, b) }
 
@@ -538,10 +542,10 @@ func (kb *KernelBuilder) ExtU32(inst uint32, args ...uint32) uint32 {
 
 func (kb *KernelBuilder) UMin(a, b uint32) uint32 { return kb.ExtU32(GLSLUMin, a, b) }
 
-func (kb *KernelBuilder) Exp(a uint32) uint32      { return kb.ExtF32(GLSLExp, a) }
-func (kb *KernelBuilder) Sqrt(a uint32) uint32     { return kb.ExtF32(GLSLSqrt, a) }
-func (kb *KernelBuilder) FAbs(a uint32) uint32     { return kb.ExtF32(GLSLFAbs, a) }
-func (kb *KernelBuilder) FMax(a, b uint32) uint32  { return kb.ExtF32(GLSLFMax, a, b) }
+func (kb *KernelBuilder) Exp(a uint32) uint32       { return kb.ExtF32(GLSLExp, a) }
+func (kb *KernelBuilder) Sqrt(a uint32) uint32      { return kb.ExtF32(GLSLSqrt, a) }
+func (kb *KernelBuilder) FAbs(a uint32) uint32      { return kb.ExtF32(GLSLFAbs, a) }
+func (kb *KernelBuilder) FMax(a, b uint32) uint32   { return kb.ExtF32(GLSLFMax, a, b) }
 func (kb *KernelBuilder) FMA(a, b, c uint32) uint32 { return kb.ExtF32(GLSLFma, a, b, c) }
 
 func (kb *KernelBuilder) Sigmoid(x uint32) uint32 {
@@ -610,15 +614,17 @@ func (kb *KernelBuilder) Select(resType, cond, trueVal, falseVal uint32) uint32 
 	return r
 }
 
-func (kb *KernelBuilder) ULt(a, b uint32) uint32    { return kb.BinOp(OpULessThan, kb.TBool, a, b) }
-func (kb *KernelBuilder) UGt(a, b uint32) uint32    { return kb.BinOp(OpUGreaterThan, kb.TBool, a, b) }
-func (kb *KernelBuilder) UGe(a, b uint32) uint32    { return kb.BinOp(OpUGreaterThanEqual, kb.TBool, a, b) }
+func (kb *KernelBuilder) ULt(a, b uint32) uint32 { return kb.BinOp(OpULessThan, kb.TBool, a, b) }
+func (kb *KernelBuilder) UGt(a, b uint32) uint32 { return kb.BinOp(OpUGreaterThan, kb.TBool, a, b) }
+func (kb *KernelBuilder) UGe(a, b uint32) uint32 {
+	return kb.BinOp(OpUGreaterThanEqual, kb.TBool, a, b)
+}
 func (kb *KernelBuilder) IEq(a, b uint32) uint32    { return kb.BinOp(OpIEqual, kb.TBool, a, b) }
-func (kb *KernelBuilder) INe(a, b uint32) uint32   { return kb.BinOp(OpINotEqual, kb.TBool, a, b) }
-func (kb *KernelBuilder) FEq(a, b uint32) uint32   { return kb.BinOp(OpFOrdEqual, kb.TBool, a, b) }
-func (kb *KernelBuilder) FGt(a, b uint32) uint32   { return kb.BinOp(OpFOrdGreaterThan, kb.TBool, a, b) }
-func (kb *KernelBuilder) FLt(a, b uint32) uint32   { return kb.BinOp(OpFOrdLessThan, kb.TBool, a, b) }
-func (kb *KernelBuilder) LogOr(a, b uint32) uint32 { return kb.BinOp(OpLogicalOr, kb.TBool, a, b) }
+func (kb *KernelBuilder) INe(a, b uint32) uint32    { return kb.BinOp(OpINotEqual, kb.TBool, a, b) }
+func (kb *KernelBuilder) FEq(a, b uint32) uint32    { return kb.BinOp(OpFOrdEqual, kb.TBool, a, b) }
+func (kb *KernelBuilder) FGt(a, b uint32) uint32    { return kb.BinOp(OpFOrdGreaterThan, kb.TBool, a, b) }
+func (kb *KernelBuilder) FLt(a, b uint32) uint32    { return kb.BinOp(OpFOrdLessThan, kb.TBool, a, b) }
+func (kb *KernelBuilder) LogOr(a, b uint32) uint32  { return kb.BinOp(OpLogicalOr, kb.TBool, a, b) }
 func (kb *KernelBuilder) LogAnd(a, b uint32) uint32 { return kb.BinOp(OpLogicalAnd, kb.TBool, a, b) }
 func (kb *KernelBuilder) LogNot(a uint32) uint32 {
 	r := kb.M.NewID()

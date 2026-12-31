@@ -99,7 +99,7 @@ func parseKVFile(path string) map[string]string {
 	if err != nil {
 		return out
 	}
-	for _, line := range strings.Split(string(data), "\n") {
+	for line := range strings.SplitSeq(string(data), "\n") {
 		line = strings.TrimSuffix(line, "\r")
 		idx := strings.IndexByte(line, ':')
 		if idx < 0 {
