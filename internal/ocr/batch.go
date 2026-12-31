@@ -17,7 +17,6 @@ import (
 
 // BatchOptions controls Pipeline.ProcessBatch execution.
 type BatchOptions struct {
-	// Workers: 0 = auto (streaming multi-queue), 1 = sequential low-memory, N>1 = explicit CPU worker cap.
 	Workers    int
 	Verbose    bool
 	OnPageDone func(idx int, imgPath string, res *Result, tm Timing, err error)
@@ -36,702 +35,641 @@ func envDetQueues(queueCount, workers int) int {
 	if workers > 0 {
 		n = min(n, workers)
 	}
-	if n < 1 {
-		n = 1
-	}
-	return n
+	return max(n, 1)
 }
 
-// ProcessBatch processes multiple images through a unified 5-stage streaming pipeline:
-//  1. CPU Decode + Deskew pool
-//  2. Shared-weight multi-queue GPU TextDetector tile pool (Q0..Q_{k-1})
-//  3. CPU Peak-finalize + BGFilter + NMS + Textline + FeaturePrep pool
-//  4. Single cross-page batched GPU Transformer worker (dedicated Q3 when QueueCount >= 4)
-//  5. CPU Reconstruct + coordinate rescale + Ruby postprocess
-//
-// Results, timings, and errors are always returned in the original imgPaths order.
-func (p *Pipeline) ProcessBatch(imgPaths []string, params config.ParamConfig, rubyCfg config.RubyConfig, opts BatchOptions) ([]*Result, []Timing, []error) {
+type batchPageState struct {
+	idx       int
+	imgPath   string
+	tAll      time.Time
+	tm        Timing
+	bgr       []byte
+	width     int
+	height    int
+	origW     int
+	origH     int
+	imW       int
+	imH       int
+	lineLogit []float32
+	sepLogit  []float32
+	mu        sync.Mutex
+	rawBoxes  []detBox
+	detBoxes  []detBox
+	featIdx   []featIdxInfo
+	chunks    []chunkState
+	encIn     []float32
+	keyMask   []float32
+	remTiles  atomic.Int32
+	remChunks atomic.Int32
+	detErr    atomic.Pointer[error]
+	detStart  time.Time
+	detEnd    time.Time
+	detInferN atomic.Int64
+	tilePrepN atomic.Int64
+	peakN     atomic.Int64
+	trStart   time.Time
+	trEnd     time.Time
+	prof      OCRProfile
+}
+
+type batchTileJob struct {
+	page *batchPageState
+	xi   int
+	yi   int
+}
+
+type batchGlobalChunk struct {
+	page     *batchPageState
+	localIdx int
+	encIn    []float32
+	keyMask  []float32
+	encOut   []float32
+}
+
+type batchPipeline struct {
+	p                *Pipeline
+	imgPaths         []string
+	params           config.ParamConfig
+	rubyCfg          config.RubyConfig
+	opts             BatchOptions
+	resize           float64
+	cutLogit         float32
+	useLogitFilter   bool
+	edgeLow          float64
+	edgeHigh         float64
+	maxInFlightPages int
+	results          []*Result
+	timings          []Timing
+	errs             []error
+	profMu           sync.Mutex
+	pageSem          chan struct{}
+	tileCh           chan batchTileJob
+	postDetCh        chan *batchPageState
+	trInCh           chan *batchPageState
+	reconCh          chan *batchPageState
+}
+
+func (bp *batchPipeline) recordProf(sp *OCRProfile) {
+	if bp.p.stageProf != nil && sp != nil {
+		bp.profMu.Lock()
+		bp.p.stageProf.Merge(sp)
+		bp.profMu.Unlock()
+	}
+}
+
+func (bp *batchPipeline) finishPage(ps *batchPageState, res *Result, err error) {
+	ps.tm.Total = time.Since(ps.tAll)
+	bp.results[ps.idx] = res
+	bp.timings[ps.idx] = ps.tm
+	bp.errs[ps.idx] = err
+	if bp.p.stageProf != nil {
+		bp.recordProf(&ps.prof)
+	}
+	if bp.opts.OnPageDone != nil {
+		bp.opts.OnPageDone(ps.idx, ps.imgPath, res, ps.tm, err)
+	}
+	<-bp.pageSem
+}
+
+func (bp *batchPipeline) runDecodeWorker(pageJobs <-chan int) {
+	for idx := range pageJobs {
+		bp.pageSem <- struct{}{}
+		imgPath := bp.imgPaths[idx]
+		ps := &batchPageState{idx: idx, imgPath: imgPath, tAll: time.Now()}
+		tLoad := time.Now()
+		bgr, width, height, origW, origH, dr, err := imgutil.LoadBGRWithOptions(imgPath, bp.resize, bp.params.Deskew, imgutil.DeskewOptions{MaxAngle: bp.params.DeskewMaxAngle})
+		ps.tm.Load = time.Since(tLoad)
+		ps.tm.DeskewAngle, ps.tm.DeskewApplied, ps.tm.DeskewConf = dr.Angle, dr.Applied, dr.Confidence
+		ps.prof.Detector.Pages = 1
+		ps.prof.Detector.ImageLoadMS = float64(ps.tm.Load.Nanoseconds()) / 1e6
+		if bp.params.Deskew {
+			ps.prof.Detector.DeskewEstimateMS, ps.prof.Detector.DeskewRotateMS = dr.EstimateMS, dr.RotateMS
+			if dr.Applied {
+				ps.prof.Detector.DeskewAppliedPages = 1
+			}
+		}
+		if err != nil {
+			bp.finishPage(ps, nil, err)
+			continue
+		}
+		ps.bgr, ps.width, ps.height, ps.origW, ps.origH = bgr, width, height, origW, origH
+		ps.imW, ps.imH = detectorGridSize(width, height)
+		ps.lineLogit = initLogitPlane(ps.imW * ps.imH)
+		ps.sepLogit = initLogitPlane(ps.imW * ps.imH)
+		xs, ys := tileStarts(width), tileStarts(height)
+		ps.tm.Tiles = len(xs) * len(ys)
+		ps.remTiles.Store(int32(ps.tm.Tiles))
+		ps.detStart = time.Now()
+		for _, yi := range ys {
+			for _, xi := range xs {
+				bp.tileCh <- batchTileJob{page: ps, xi: xi, yi: yi}
+			}
+		}
+	}
+}
+
+func (bp *batchPipeline) collectTileBatch(batch []batchTileJob, bCap int) ([]batchTileJob, bool) {
+	job0, ok := <-bp.tileCh
+	if !ok {
+		return nil, false
+	}
+	batch = batch[:0]
+	if job0.page.detErr.Load() != nil {
+		if job0.page.remTiles.Add(-1) == 0 {
+			bp.postDetCh <- job0.page
+		}
+		return batch, true
+	}
+	batch = append(batch, job0)
+	for len(batch) < bCap {
+		select {
+		case j, ok := <-bp.tileCh:
+			if !ok {
+				return batch, true
+			}
+			if j.page.detErr.Load() != nil {
+				if j.page.remTiles.Add(-1) == 0 {
+					bp.postDetCh <- j.page
+				}
+				continue
+			}
+			batch = append(batch, j)
+		default:
+			return batch, true
+		}
+	}
+	return batch, true
+}
+
+func (bp *batchPipeline) markTileErr(ps *batchPageState, err error) {
+	e := err
+	ps.detErr.CompareAndSwap(nil, &e)
+	if ps.remTiles.Add(-1) == 0 {
+		bp.postDetCh <- ps
+	}
+}
+
+func (bp *batchPipeline) handleTileResult(sess *engine.Session, tileBufs [][]byte, tileF32 *[]float32, j batchTileJob, slot int, compact engine.DetectorCompactResult) {
+	ps := j.page
+	var maps, fullFeat []float32
+	if compact.TotalPeaks > uint32(len(compact.PeakIdx)) {
+		if *tileF32 == nil {
+			*tileF32 = make([]float32, len(tileBufs)*3*tileSize*tileSize)
+		}
+		fillTilesF32(*tileF32, tileBufs)
+		outs, err := sess.RunView(map[string]any{"image": *tileF32})
+		if err != nil {
+			bp.markTileErr(ps, err)
+			return
+		}
+		const hmElems = 10 * mapSize * mapSize
+		const featElems = 100 * mapSize * mapSize
+		maps = outs["heatmap"][slot*hmElems : (slot+1)*hmElems]
+		fullFeat = outs["feature"][slot*featElems : (slot+1)*featElems]
+	}
+	ps.prof.Detector.Tiles++
+
+	tPeak := time.Now()
+	ps.mu.Lock()
+	var err error
+	ps.rawBoxes, err = extractTilePeaks(tilePeakCtx{
+		maps: maps, fullFeat: fullFeat, compact: compact,
+		xi: j.xi, yi: j.yi, width: ps.width, height: ps.height, imW: ps.imW,
+		edgeLow: bp.edgeLow, edgeHigh: bp.edgeHigh,
+		cutOff: bp.params.DetectCutOff, cutLogit: bp.cutLogit, useLogitFilter: bp.useLogitFilter,
+		lineLogit: ps.lineLogit, sepLogit: ps.sepLogit,
+	}, ps.rawBoxes)
+	ps.mu.Unlock()
+	ps.peakN.Add(time.Since(tPeak).Nanoseconds())
+	if err != nil {
+		e := err
+		ps.detErr.CompareAndSwap(nil, &e)
+	}
+	if ps.remTiles.Add(-1) == 0 {
+		ps.detEnd = time.Now()
+		bp.postDetCh <- ps
+	}
+}
+
+func (bp *batchPipeline) runDetectorWorker(sess *engine.Session) {
+	bCap := max(1, sess.BatchSize)
+	tileBufs := make([][]byte, bCap)
+	for b := range tileBufs {
+		tileBufs[b] = make([]byte, 3*tileSize*tileSize)
+	}
+	batch := make([]batchTileJob, 0, bCap)
+	var tileF32 []float32
+	for {
+		var ok bool
+		if batch, ok = bp.collectTileBatch(batch, bCap); !ok {
+			return
+		}
+		if len(batch) == 0 {
+			continue
+		}
+		n := len(batch)
+		tPrep := time.Now()
+		for b, j := range batch {
+			prepTileU8(tileBufs[b], j.page.bgr, j.page.width, j.page.height, j.xi, j.yi)
+		}
+		for b := n; b < bCap; b++ {
+			copy(tileBufs[b], tileBufs[0])
+		}
+		prepPer := time.Since(tPrep).Nanoseconds() / int64(n)
+		for _, j := range batch {
+			j.page.tilePrepN.Add(prepPer)
+		}
+		tInfer := time.Now()
+		compacts, err := sess.RunDetectorCompactBatchView(tileBufs, bp.params.DetectCutOff)
+		inferPer := time.Since(tInfer).Nanoseconds() / int64(n)
+		if err != nil {
+			for _, j := range batch {
+				bp.markTileErr(j.page, err)
+			}
+			continue
+		}
+		for b, j := range batch {
+			j.page.detInferN.Add(inferPer)
+			bp.handleTileResult(sess, tileBufs, &tileF32, j, b, compacts[b])
+		}
+	}
+}
+
+func (bp *batchPipeline) runPostDetWorker() {
+	tlParams := toTextlineParams(bp.params, bp.opts.Verbose)
+	for ps := range bp.postDetCh {
+		if errPtr := ps.detErr.Load(); errPtr != nil {
+			bp.finishPage(ps, nil, *errPtr)
+			continue
+		}
+		bp.processPostDetPage(ps, tlParams)
+	}
+}
+
+func (bp *batchPipeline) processPostDetPage(ps *batchPageState, tlParams textline.Params) {
+	tSig := time.Now()
+	finalizeLineSepSigmoid(ps.lineLogit, ps.sepLogit)
+	ps.peakN.Add(time.Since(tSig).Nanoseconds())
+
+	tBG := time.Now()
+	ps.prof.Detector.RawBoxes += len(ps.rawBoxes)
+	bgFiltered := filterBoxesBG(ps.bgr, ps.width, ps.height, ps.rawBoxes, bp.params.BlankCutoff)
+	ps.bgr, ps.rawBoxes = nil, nil
+	ps.prof.Detector.BGFilterMS += float64(time.Since(tBG).Nanoseconds()) / 1e6
+	ps.prof.Detector.AfterBGBoxes += len(bgFiltered)
+
+	tNMS := time.Now()
+	selected := filterBoxesNMS(ps.imW, ps.imH, ps.sepLogit, bgFiltered, bp.params.DetectCutOff)
+	ps.prof.Detector.NMSFilterMS += float64(time.Since(tNMS).Nanoseconds()) / 1e6
+	ps.prof.Detector.SelectedBoxes += len(selected)
+	ps.prof.Detector.TilePrepMS += float64(ps.tilePrepN.Load()) / 1e6
+	ps.prof.Detector.InferMS += float64(ps.detInferN.Load()) / 1e6
+	ps.prof.Detector.PeakExtractMS += float64(ps.peakN.Load()) / 1e6
+	ps.tm.Detect, ps.tm.BoxesRaw, ps.detBoxes = time.Since(ps.detStart), len(selected), selected
+
+	tLine := time.Now()
+	inBoxes := toTextlineInputBoxes(selected)
+	outBoxes, err := textline.Detect(tlParams, ps.imW, ps.imH, ps.lineLogit, ps.sepLogit, inBoxes)
+	ps.lineLogit, ps.sepLogit = nil, nil
+	ps.tm.LineDetect = time.Since(tLine)
+	ps.prof.Textline.Calls++
+	ps.prof.Textline.InputBoxes += len(inBoxes)
+	ps.prof.Textline.OutputBoxes += len(outBoxes)
+	ps.prof.Textline.WallMS += float64(ps.tm.LineDetect.Nanoseconds()) / 1e6
+	if err != nil {
+		bp.finishPage(ps, nil, err)
+		return
+	}
+	ps.tm.BoxesLine = len(outBoxes)
+
+	tPrep := time.Now()
+	features, featIdx := makeFeatureInput(outBoxes, selected)
+	chunks, encIn, keyMask := buildTransformerChunks(features)
+	ps.prof.Transformer.FeaturePrepMS += float64(time.Since(tPrep).Nanoseconds()) / 1e6
+	ps.featIdx, ps.chunks, ps.encIn, ps.keyMask = featIdx, chunks, encIn, keyMask
+	if len(chunks) == 0 {
+		res := &Result{Block: make([]BlockInfo, 0), Box: make([]BoxInfo, 0), Line: make([]LineInfo, 0)}
+		ps.prof.Transformer.RubyPostMS += finalizePageResult(res, ps.origW, ps.origH, bp.resize, bp.rubyCfg)
+		bp.finishPage(ps, res, nil)
+		return
+	}
+	bp.trInCh <- ps
+}
+
+type batchTrState struct {
+	bp             *batchPipeline
+	encB, decB     int
+	encInBatch     []float32
+	keyMaskBatch   []float32
+	decEncOutBatch []float32
+	decInBatch     []int64
+	decMaskBatch   []float32
+	retired        []bool
+	chosen         []trCand
+	candsBuf       [125]trCand
+	encQueue       []*batchGlobalChunk
+	decQueue       []*batchGlobalChunk
+	trClosed       bool
+	trHeldPages    int
+}
+
+func newBatchTrState(bp *batchPipeline) *batchTrState {
+	encB, decB := max(bp.p.enc.BatchSize, 1), max(bp.p.dec.BatchSize, 1)
+	return &batchTrState{
+		bp: bp, encB: encB, decB: decB,
+		encInBatch:     make([]float32, encB*encInElems),
+		keyMaskBatch:   make([]float32, encB*maxEncoderLen),
+		decEncOutBatch: make([]float32, decB*encOutElems),
+		decInBatch:     make([]int64, decB*maxDecoderLen),
+		decMaskBatch:   make([]float32, decB*maxEncoderLen),
+		retired:        make([]bool, decB),
+		chosen:         make([]trCand, maxDecoderLen),
+	}
+}
+
+func (ts *batchTrState) enqueuePage(ps *batchPageState) {
+	n := len(ps.chunks)
+	ps.trStart = time.Now()
+	ps.remChunks.Store(int32(n))
+	ts.trHeldPages++
+	for c := range n {
+		ts.encQueue = append(ts.encQueue, &batchGlobalChunk{
+			page: ps, localIdx: c,
+			encIn:   ps.encIn[c*encInElems : (c+1)*encInElems],
+			keyMask: ps.keyMask[c*maxEncoderLen : (c+1)*maxEncoderLen],
+		})
+	}
+	ps.encIn, ps.keyMask = nil, nil
+}
+
+func (ts *batchTrState) drainNonBlock() {
+	for !ts.trClosed {
+		select {
+		case ps, ok := <-ts.bp.trInCh:
+			if !ok {
+				ts.trClosed = true
+				return
+			}
+			ts.enqueuePage(ps)
+		default:
+			return
+		}
+	}
+}
+
+func (ts *batchTrState) failPages(queue []*batchGlobalChunk, n int, err error) {
+	failed := make(map[*batchPageState]bool)
+	for s := range n {
+		ps := queue[s].page
+		if !failed[ps] {
+			failed[ps] = true
+			ts.trHeldPages--
+			ts.bp.finishPage(ps, nil, err)
+		}
+	}
+}
+
+func (ts *batchTrState) flushEncoderBatches() {
+	flushPartial := ts.trClosed || ts.trHeldPages >= ts.bp.maxInFlightPages-1
+	for len(ts.encQueue) >= ts.encB || (len(ts.encQueue) > 0 && flushPartial && len(ts.decQueue) < ts.decB) {
+		n := min(ts.encB, len(ts.encQueue))
+		for s := range n {
+			copy(ts.encInBatch[s*encInElems:(s+1)*encInElems], ts.encQueue[s].encIn)
+			copy(ts.keyMaskBatch[s*maxEncoderLen:(s+1)*maxEncoderLen], ts.encQueue[s].keyMask)
+		}
+		for s := n; s < ts.encB; s++ {
+			copy(ts.encInBatch[s*encInElems:(s+1)*encInElems], ts.encInBatch[:encInElems])
+			copy(ts.keyMaskBatch[s*maxEncoderLen:(s+1)*maxEncoderLen], ts.keyMaskBatch[:maxEncoderLen])
+		}
+		tEnc := time.Now()
+		encOuts, err := ts.bp.p.enc.RunView(map[string]any{"encoder_input": ts.encInBatch, "key_mask": ts.keyMaskBatch})
+		if ts.bp.p.stageProf != nil {
+			ts.bp.profMu.Lock()
+			ts.bp.p.stageProf.Transformer.Chunks += n
+			ts.bp.p.stageProf.Transformer.EncoderCalls++
+			ts.bp.p.stageProf.Transformer.EncoderMS += float64(time.Since(tEnc).Nanoseconds()) / 1e6
+			ts.bp.profMu.Unlock()
+		}
+		if err != nil {
+			ts.failPages(ts.encQueue, n, err)
+			ts.encQueue = ts.encQueue[n:]
+			continue
+		}
+		outBuf := encOuts["encoder_output"]
+		for s := range n {
+			gc := ts.encQueue[s]
+			gc.encOut = make([]float32, encOutElems)
+			copy(gc.encOut, outBuf[s*encOutElems:(s+1)*encOutElems])
+			gc.encIn = nil
+			ts.decQueue = append(ts.decQueue, gc)
+		}
+		ts.encQueue = ts.encQueue[n:]
+		ts.drainNonBlock()
+		flushPartial = ts.trClosed || ts.trHeldPages >= ts.bp.maxInFlightPages-1
+	}
+}
+
+func (ts *batchTrState) stepDecoderBatch() {
+	n := min(ts.decB, len(ts.decQueue))
+	for s := range n {
+		gc := ts.decQueue[s]
+		copy(ts.decEncOutBatch[s*encOutElems:(s+1)*encOutElems], gc.encOut)
+		copy(ts.decInBatch[s*maxDecoderLen:(s+1)*maxDecoderLen], gc.page.chunks[gc.localIdx].decIn[:])
+		copy(ts.decMaskBatch[s*maxEncoderLen:(s+1)*maxEncoderLen], gc.keyMask)
+	}
+	for s := n; s < ts.decB; s++ {
+		copy(ts.decEncOutBatch[s*encOutElems:(s+1)*encOutElems], ts.decEncOutBatch[:encOutElems])
+		copy(ts.decInBatch[s*maxDecoderLen:(s+1)*maxDecoderLen], ts.decInBatch[:maxDecoderLen])
+		copy(ts.decMaskBatch[s*maxEncoderLen:(s+1)*maxEncoderLen], ts.decMaskBatch[:maxEncoderLen])
+	}
+	tDec := time.Now()
+	decTopK, err := ts.bp.p.dec.RunTopK5View(map[string]any{"encoder_output": ts.decEncOutBatch, "decoder_input": ts.decInBatch, "key_mask": ts.decMaskBatch})
+	if ts.bp.p.stageProf != nil {
+		ts.bp.profMu.Lock()
+		ts.bp.p.stageProf.Transformer.DecoderCalls++
+		ts.bp.p.stageProf.Transformer.DecoderMS += float64(time.Since(tDec).Nanoseconds()) / 1e6
+		ts.bp.profMu.Unlock()
+	}
+	if err != nil {
+		ts.failPages(ts.decQueue, n, err)
+		rem := copy(ts.decQueue, ts.decQueue[n:])
+		ts.decQueue = ts.decQueue[:rem]
+		return
+	}
+	tSM := time.Now()
+	tk1, tk2, tk3 := decTopK["modulo_1091"], decTopK["modulo_1093"], decTopK["modulo_1097"]
+	earlyCnt := 0
+	for s := range n {
+		gc := ts.decQueue[s]
+		ret, early := updateChunkFromTopK(&gc.page.chunks[gc.localIdx], topKUpdateCtx{tk1: tk1, tk2: tk2, tk3: tk3, slot: s, chosen: ts.chosen, candsBuf: &ts.candsBuf})
+		ts.retired[s] = ret
+		if early {
+			earlyCnt++
+		}
+		if ret {
+			gc.encOut, gc.keyMask = nil, nil
+			if gc.page.remChunks.Add(-1) == 0 {
+				ts.trHeldPages--
+				gc.page.trEnd = time.Now()
+				ts.bp.reconCh <- gc.page
+			}
+		}
+	}
+	if ts.bp.p.stageProf != nil {
+		ts.bp.profMu.Lock()
+		ts.bp.p.stageProf.Transformer.EarlyStopChunks += earlyCnt
+		ts.bp.p.stageProf.Transformer.SoftmaxTopKMS += float64(time.Since(tSM).Nanoseconds()) / 1e6
+		ts.bp.profMu.Unlock()
+	}
+	keep := 0
+	for s := range n {
+		if !ts.retired[s] {
+			ts.decQueue[keep] = ts.decQueue[s]
+			keep++
+		}
+	}
+	rem := len(ts.decQueue) - n
+	copy(ts.decQueue[keep:], ts.decQueue[n:])
+	ts.decQueue = ts.decQueue[:keep+rem]
+}
+
+func (bp *batchPipeline) runTransformerWorker() {
+	defer close(bp.reconCh)
+	ts := newBatchTrState(bp)
+	for {
+		ts.drainNonBlock()
+		if len(ts.encQueue) == 0 && len(ts.decQueue) == 0 {
+			if ts.trClosed {
+				return
+			}
+			ps, ok := <-bp.trInCh
+			if !ok {
+				return
+			}
+			ts.enqueuePage(ps)
+			ts.drainNonBlock()
+		}
+		canWait := !ts.trClosed && ts.trHeldPages < bp.maxInFlightPages-1
+		if canWait && len(ts.encQueue) < ts.encB && len(ts.decQueue) < ts.decB {
+			ps, ok := <-bp.trInCh
+			if !ok {
+				ts.trClosed = true
+			} else {
+				ts.enqueuePage(ps)
+				ts.drainNonBlock()
+				continue
+			}
+		}
+		ts.flushEncoderBatches()
+		if len(ts.decQueue) == 0 {
+			continue
+		}
+		if !ts.trClosed && ts.trHeldPages < bp.maxInFlightPages-1 && len(ts.decQueue) < ts.decB {
+			continue
+		}
+		ts.stepDecoderBatch()
+	}
+}
+
+func (bp *batchPipeline) runReconstructWorker() {
+	for ps := range bp.reconCh {
+		tRec := time.Now()
+		res := reconstructResult(ps.chunks, ps.detBoxes, ps.featIdx)
+		ps.prof.Transformer.ReconstructMS += float64(time.Since(tRec).Nanoseconds()) / 1e6
+		if !ps.trStart.IsZero() {
+			ps.tm.Transformer = time.Since(ps.trStart)
+		}
+		ps.prof.Transformer.RubyPostMS += finalizePageResult(res, ps.origW, ps.origH, bp.resize, bp.rubyCfg)
+		bp.finishPage(ps, res, nil)
+	}
+}
+
+func (p *Pipeline) processSequential(imgPaths []string, params config.ParamConfig, rubyCfg config.RubyConfig, opts BatchOptions) ([]*Result, []Timing, []error) {
 	total := len(imgPaths)
 	results := make([]*Result, total)
 	timings := make([]Timing, total)
 	errs := make([]error, total)
-	if total == 0 {
-		return results, timings, errs
-	}
-
-	// Sequential fallback for single image, explicit -j 1, or active GPUProfiler.
-	if total == 1 || opts.Workers == 1 || p.prof != nil {
-		for i, imgPath := range imgPaths {
-			res, tm, err := p.ProcessImage(imgPath, params, rubyCfg, opts.Verbose)
-			results[i] = res
-			timings[i] = tm
-			errs[i] = err
-			if opts.OnPageDone != nil {
-				opts.OnPageDone(i, imgPath, res, tm, err)
-			}
+	for i, imgPath := range imgPaths {
+		res, tm, err := p.ProcessImage(imgPath, params, rubyCfg, opts.Verbose)
+		results[i], timings[i], errs[i] = res, tm, err
+		if opts.OnPageDone != nil {
+			opts.OnPageDone(i, imgPath, res, tm, err)
 		}
-		return results, timings, errs
 	}
+	return results, timings, errs
+}
 
+// ProcessBatch processes multiple images through a unified 5-stage streaming pipeline.
+func (p *Pipeline) ProcessBatch(imgPaths []string, params config.ParamConfig, rubyCfg config.RubyConfig, opts BatchOptions) ([]*Result, []Timing, []error) {
+	total := len(imgPaths)
+	if total == 0 {
+		return make([]*Result, 0), make([]Timing, 0), make([]error, 0)
+	}
+	if total == 1 || opts.Workers == 1 || p.prof != nil {
+		return p.processSequential(imgPaths, params, rubyCfg, opts)
+	}
+	nq := p.QueueCount()
+	numDet := min(envDetQueues(nq, opts.Workers), total)
+	detSessions, err := p.ensureDetSessions(numDet, nq)
+	if err != nil {
+		return p.processSequential(imgPaths, params, rubyCfg, opts)
+	}
 	resize := params.Resize
 	if resize <= 0 {
 		resize = 1.0
 	}
 	cutLogit, useLogitFilter := makeCutLogit(params.DetectCutOff)
-	edgeLow := float64(mapSize) * (1.0 - stepRatio) / 2.0
-	edgeHigh := float64(mapSize) * (1.0 - (1.0-stepRatio)/2.0)
-
-	nq := p.QueueCount()
-	numDet := min(envDetQueues(nq, opts.Workers), total)
-	detSessions, err := p.ensureDetSessions(numDet, nq)
-	if err != nil {
-		// Graceful fallback to sequential if clone fails (e.g. VRAM pressure).
-		for i, imgPath := range imgPaths {
-			res, tm, e := p.ProcessImage(imgPath, params, rubyCfg, opts.Verbose)
-			results[i] = res
-			timings[i] = tm
-			errs[i] = e
-			if opts.OnPageDone != nil {
-				opts.OnPageDone(i, imgPath, res, tm, e)
-			}
-		}
-		return results, timings, errs
-	}
-
 	cpuWorkers := opts.Workers
 	if cpuWorkers <= 0 {
 		cpuWorkers = min(runtime.NumCPU(), 8)
 	}
-	decWorkers := min(cpuWorkers, 8, total)
-	postWorkers := min(cpuWorkers, 4, total)
-	reconWorkers := min(cpuWorkers, 4, total)
-	maxInFlightPages := min(total, max(numDet*3, 8))
-
-	type pageState struct {
-		idx       int
-		imgPath   string
-		tAll      time.Time
-		tm        Timing
-		bgr       []byte
-		width     int
-		height    int
-		origW     int
-		origH     int
-		imW       int
-		imH       int
-		lineLogit []float32
-		sepLogit  []float32
-		mu        sync.Mutex
-		rawBoxes  []detBox
-		detBoxes  []detBox
-		featIdx   []featIdxInfo
-		chunks    []chunkState
-		encIn     []float32
-		keyMask   []float32
-		remTiles  atomic.Int32
-		remChunks atomic.Int32
-		detErr    atomic.Pointer[error]
-		detStart  time.Time
-		detEnd    time.Time
-		detInferN atomic.Int64 // ns summed across tiles
-		tilePrepN atomic.Int64
-		peakN     atomic.Int64
-		trStart   time.Time
-		trEnd     time.Time
-		prof      OCRProfile
-	}
-
-	type tileJob struct {
-		page *pageState
-		xi   int
-		yi   int
-	}
-
-	var profMu sync.Mutex
-	recordProf := func(sp *OCRProfile) {
-		if p.stageProf != nil && sp != nil {
-			profMu.Lock()
-			p.stageProf.Merge(sp)
-			profMu.Unlock()
-		}
-	}
-
+	maxInFlight := min(total, max(numDet*3, 8))
 	detB := max(1, p.det.BatchSize)
-	pageSem := make(chan struct{}, maxInFlightPages)
-	tileCh := make(chan tileJob, max(numDet*detB*4, 16))
-	postDetCh := make(chan *pageState, maxInFlightPages+2)
-	trInCh := make(chan *pageState, maxInFlightPages+2)
-	reconCh := make(chan *pageState, maxInFlightPages+2)
-
-	finishPage := func(ps *pageState, res *Result, err error) {
-		ps.tm.Total = time.Since(ps.tAll)
-		results[ps.idx] = res
-		timings[ps.idx] = ps.tm
-		errs[ps.idx] = err
-		if p.stageProf != nil {
-			recordProf(&ps.prof)
-		}
-		if opts.OnPageDone != nil {
-			opts.OnPageDone(ps.idx, ps.imgPath, res, ps.tm, err)
-		}
-		<-pageSem
+	bp := &batchPipeline{
+		p: p, imgPaths: imgPaths, params: params, rubyCfg: rubyCfg, opts: opts,
+		resize: resize, cutLogit: cutLogit, useLogitFilter: useLogitFilter,
+		edgeLow:          float64(mapSize) * (1.0 - stepRatio) / 2.0,
+		edgeHigh:         float64(mapSize) * (1.0 - (1.0-stepRatio)/2.0),
+		maxInFlightPages: maxInFlight,
+		results:          make([]*Result, total), timings: make([]Timing, total), errs: make([]error, total),
+		pageSem:   make(chan struct{}, maxInFlight),
+		tileCh:    make(chan batchTileJob, max(numDet*detB*4, 16)),
+		postDetCh: make(chan *batchPageState, maxInFlight+2),
+		trInCh:    make(chan *batchPageState, maxInFlight+2),
+		reconCh:   make(chan *batchPageState, maxInFlight+2),
 	}
 
-	// Stage 5: CPU Reconstruct + rescale + ruby postprocess.
-	var reconWG sync.WaitGroup
-	for range reconWorkers {
+	var reconWG, trWG, postWG, detWG, decWG sync.WaitGroup
+	for range min(cpuWorkers, 4, total) {
 		reconWG.Add(1)
-		go func() {
-			defer reconWG.Done()
-			for ps := range reconCh {
-				tRec := time.Now()
-				res := reconstructResult(ps.chunks, ps.detBoxes, ps.featIdx)
-				ps.prof.Transformer.ReconstructMS += float64(time.Since(tRec).Nanoseconds()) / 1e6
-				if !ps.trStart.IsZero() {
-					ps.tm.Transformer = time.Since(ps.trStart)
-				}
-				rubyMS := finalizePageResult(res, ps.origW, ps.origH, resize, rubyCfg)
-				ps.prof.Transformer.RubyPostMS += rubyMS
-				finishPage(ps, res, nil)
-			}
-		}()
+		go func() { defer reconWG.Done(); bp.runReconstructWorker() }()
 	}
-
-	// Stage 4: Cross-page continuous-batching GPU Transformer worker.
-	var trWG sync.WaitGroup
 	trWG.Add(1)
-	go func() {
-		defer trWG.Done()
-		defer close(reconCh)
-
-		encB := max(p.enc.BatchSize, 1)
-		decB := max(p.dec.BatchSize, 1)
-
-		encInBatch := make([]float32, encB*encInElems)
-		keyMaskBatch := make([]float32, encB*maxEncoderLen)
-		decEncOutBatch := make([]float32, decB*encOutElems)
-		decInBatch := make([]int64, decB*maxDecoderLen)
-		decMaskBatch := make([]float32, decB*maxEncoderLen)
-		retired := make([]bool, decB)
-		chosen := make([]trCand, maxDecoderLen)
-		var candsBuf [125]trCand
-
-		type globalChunk struct {
-			page     *pageState
-			localIdx int
-			encIn    []float32
-			keyMask  []float32
-			encOut   []float32
-		}
-		var encQueue []*globalChunk
-		var decQueue []*globalChunk
-		trClosed := false
-		trHeldPages := 0
-
-		enqueuePage := func(ps *pageState) {
-			n := len(ps.chunks)
-			ps.trStart = time.Now()
-			ps.remChunks.Store(int32(n))
-			trHeldPages++
-			for c := range n {
-				encQueue = append(encQueue, &globalChunk{
-					page:     ps,
-					localIdx: c,
-					encIn:    ps.encIn[c*encInElems : (c+1)*encInElems],
-					keyMask:  ps.keyMask[c*maxEncoderLen : (c+1)*maxEncoderLen],
-				})
-			}
-			ps.encIn = nil
-			ps.keyMask = nil
-		}
-
-		drainNonBlock := func() {
-			for !trClosed {
-				select {
-				case ps, ok := <-trInCh:
-					if !ok {
-						trClosed = true
-						return
-					}
-					enqueuePage(ps)
-				default:
-					return
-				}
-			}
-		}
-
-		for {
-			drainNonBlock()
-			if len(encQueue) == 0 && len(decQueue) == 0 {
-				if trClosed {
-					return
-				}
-				ps, ok := <-trInCh
-				if !ok {
-					return
-				}
-				enqueuePage(ps)
-				drainNonBlock()
-			}
-
-			// Full-batch packing: wait for more pages when both queues are under-filled and
-			// pageSem still has headroom (deadlock-free even when all remaining pages are empty).
-			canWait := !trClosed && trHeldPages < maxInFlightPages-1
-			if canWait && len(encQueue) < encB && len(decQueue) < decB {
-				ps, ok := <-trInCh
-				if !ok {
-					trClosed = true
-				} else {
-					enqueuePage(ps)
-					drainNonBlock()
-					continue
-				}
-			}
-
-			// Encode full batches whenever ready, or flush partial batch when draining / full.
-			flushPartial := trClosed || trHeldPages >= maxInFlightPages-1
-			for len(encQueue) >= encB || (len(encQueue) > 0 && flushPartial && len(decQueue) < decB) {
-				n := min(encB, len(encQueue))
-				for s := range n {
-					copy(encInBatch[s*encInElems:(s+1)*encInElems], encQueue[s].encIn)
-					copy(keyMaskBatch[s*maxEncoderLen:(s+1)*maxEncoderLen], encQueue[s].keyMask)
-				}
-				for s := n; s < encB; s++ {
-					copy(encInBatch[s*encInElems:(s+1)*encInElems], encInBatch[:encInElems])
-					copy(keyMaskBatch[s*maxEncoderLen:(s+1)*maxEncoderLen], keyMaskBatch[:maxEncoderLen])
-				}
-
-				tEnc := time.Now()
-				encOuts, err := p.enc.RunView(map[string]any{
-					"encoder_input": encInBatch,
-					"key_mask":      keyMaskBatch,
-				})
-				encMS := float64(time.Since(tEnc).Nanoseconds()) / 1e6
-				if p.stageProf != nil {
-					profMu.Lock()
-					p.stageProf.Transformer.Chunks += n
-					p.stageProf.Transformer.EncoderCalls++
-					p.stageProf.Transformer.EncoderMS += encMS
-					profMu.Unlock()
-				}
-				if err != nil {
-					failed := make(map[*pageState]bool)
-					for s := range n {
-						ps := encQueue[s].page
-						if !failed[ps] {
-							failed[ps] = true
-							trHeldPages--
-							finishPage(ps, nil, err)
-						}
-					}
-					encQueue = encQueue[n:]
-					continue
-				}
-
-				outBuf := encOuts["encoder_output"]
-				for s := range n {
-					gc := encQueue[s]
-					gc.encOut = make([]float32, encOutElems)
-					copy(gc.encOut, outBuf[s*encOutElems:(s+1)*encOutElems])
-					gc.encIn = nil
-					decQueue = append(decQueue, gc)
-				}
-				encQueue = encQueue[n:]
-				drainNonBlock()
-				flushPartial = trClosed || trHeldPages >= maxInFlightPages-1
-			}
-
-			if len(decQueue) == 0 {
-				continue
-			}
-			if !trClosed && trHeldPages < maxInFlightPages-1 && len(decQueue) < decB {
-				continue
-			}
-
-			// One continuous-batching decoder iteration across active pages.
-			n := min(decB, len(decQueue))
-			for s := range n {
-				gc := decQueue[s]
-				copy(decEncOutBatch[s*encOutElems:(s+1)*encOutElems], gc.encOut)
-				copy(decInBatch[s*maxDecoderLen:(s+1)*maxDecoderLen], gc.page.chunks[gc.localIdx].decIn[:])
-				copy(decMaskBatch[s*maxEncoderLen:(s+1)*maxEncoderLen], gc.keyMask)
-			}
-			for s := n; s < decB; s++ {
-				copy(decEncOutBatch[s*encOutElems:(s+1)*encOutElems], decEncOutBatch[:encOutElems])
-				copy(decInBatch[s*maxDecoderLen:(s+1)*maxDecoderLen], decInBatch[:maxDecoderLen])
-				copy(decMaskBatch[s*maxEncoderLen:(s+1)*maxEncoderLen], decMaskBatch[:maxEncoderLen])
-			}
-
-			tDec := time.Now()
-			decTopK, err := p.dec.RunTopK5View(map[string]any{
-				"encoder_output": decEncOutBatch,
-				"decoder_input":  decInBatch,
-				"key_mask":       decMaskBatch,
-			})
-			decMS := float64(time.Since(tDec).Nanoseconds()) / 1e6
-			if p.stageProf != nil {
-				profMu.Lock()
-				p.stageProf.Transformer.DecoderCalls++
-				p.stageProf.Transformer.DecoderMS += decMS
-				profMu.Unlock()
-			}
-			if err != nil {
-				failed := make(map[*pageState]bool)
-				for s := range n {
-					ps := decQueue[s].page
-					if !failed[ps] {
-						failed[ps] = true
-						trHeldPages--
-						finishPage(ps, nil, err)
-					}
-				}
-				rem := copy(decQueue, decQueue[n:])
-				decQueue = decQueue[:rem]
-				continue
-			}
-
-			tSM := time.Now()
-			tk1 := decTopK["modulo_1091"]
-			tk2 := decTopK["modulo_1093"]
-			tk3 := decTopK["modulo_1097"]
-			earlyCnt := 0
-			for s := range n {
-				gc := decQueue[s]
-				ret, early := updateChunkFromTopK(&gc.page.chunks[gc.localIdx], tk1, tk2, tk3, s, chosen, &candsBuf)
-				retired[s] = ret
-				if early {
-					earlyCnt++
-				}
-				if ret {
-					gc.encOut = nil
-					gc.keyMask = nil
-					if gc.page.remChunks.Add(-1) == 0 {
-						trHeldPages--
-						gc.page.trEnd = time.Now()
-						reconCh <- gc.page
-					}
-				}
-			}
-			smMS := float64(time.Since(tSM).Nanoseconds()) / 1e6
-			if p.stageProf != nil {
-				profMu.Lock()
-				p.stageProf.Transformer.EarlyStopChunks += earlyCnt
-				p.stageProf.Transformer.SoftmaxTopKMS += smMS
-				profMu.Unlock()
-			}
-
-			keep := 0
-			for s := range n {
-				if !retired[s] {
-					decQueue[keep] = decQueue[s]
-					keep++
-				}
-			}
-			rem := len(decQueue) - n
-			copy(decQueue[keep:], decQueue[n:])
-			decQueue = decQueue[:keep+rem]
-		}
-	}()
-
-	// Stage 3: CPU finalize sigmoid + BGFilter + NMS + Textline + FeaturePrep + Chunking.
-	var postWG sync.WaitGroup
-	for range postWorkers {
+	go func() { defer trWG.Done(); bp.runTransformerWorker() }()
+	for range min(cpuWorkers, 4, total) {
 		postWG.Add(1)
-		go func() {
-			defer postWG.Done()
-			tlParams := textline.Params{
-				RubyCutoff:     params.RubyCutoff,
-				RubyBaseCutoff: params.RubyBaseCutoff,
-				SpaceCutoff:    params.SpaceCutoff,
-				EmphasisCutoff: params.EmphasisCutoff,
-				LineValueTh:    params.LineValueTh,
-				SepValueTh:     params.SepValueTh,
-				SepValueTh2:    params.SepValueTh2,
-				AllowWidthNext: params.AllowWidthNext,
-				Verbose:        opts.Verbose,
-			}
-			for ps := range postDetCh {
-				if errPtr := ps.detErr.Load(); errPtr != nil {
-					finishPage(ps, nil, *errPtr)
-					continue
-				}
-				tSig := time.Now()
-				finalizeLineSepSigmoid(ps.lineLogit, ps.sepLogit)
-				ps.peakN.Add(time.Since(tSig).Nanoseconds())
-
-				tBG := time.Now()
-				ps.prof.Detector.RawBoxes += len(ps.rawBoxes)
-				bgFiltered := filterBoxesBG(ps.bgr, ps.width, ps.height, ps.rawBoxes, params.BlankCutoff)
-				ps.bgr = nil
-				ps.rawBoxes = nil
-				ps.prof.Detector.BGFilterMS += float64(time.Since(tBG).Nanoseconds()) / 1e6
-				ps.prof.Detector.AfterBGBoxes += len(bgFiltered)
-
-				tNMS := time.Now()
-				selected := filterBoxesNMS(ps.imW, ps.imH, ps.sepLogit, bgFiltered, params.DetectCutOff)
-				ps.prof.Detector.NMSFilterMS += float64(time.Since(tNMS).Nanoseconds()) / 1e6
-				ps.prof.Detector.SelectedBoxes += len(selected)
-				ps.prof.Detector.TilePrepMS += float64(ps.tilePrepN.Load()) / 1e6
-				ps.prof.Detector.InferMS += float64(ps.detInferN.Load()) / 1e6
-				ps.prof.Detector.PeakExtractMS += float64(ps.peakN.Load()) / 1e6
-				ps.tm.Detect = time.Since(ps.detStart)
-				ps.tm.BoxesRaw = len(selected)
-				ps.detBoxes = selected
-
-				tLine := time.Now()
-				inBoxes := make([]textline.InputBox, len(selected))
-				for i, b := range selected {
-					inBoxes[i] = textline.InputBox{
-						CX: b.cx, CY: b.cy, W: b.w, H: b.h,
-						Code1: b.c1, Code2: b.c2, Code4: b.c4, Code8: b.c8,
-					}
-				}
-				outBoxes, err := textline.Detect(tlParams, ps.imW, ps.imH, ps.lineLogit, ps.sepLogit, inBoxes)
-				ps.lineLogit = nil
-				ps.sepLogit = nil
-				ps.tm.LineDetect = time.Since(tLine)
-				ps.prof.Textline.Calls++
-				ps.prof.Textline.InputBoxes += len(inBoxes)
-				ps.prof.Textline.OutputBoxes += len(outBoxes)
-				ps.prof.Textline.WallMS += float64(ps.tm.LineDetect.Nanoseconds()) / 1e6
-				if err != nil {
-					finishPage(ps, nil, err)
-					continue
-				}
-				ps.tm.BoxesLine = len(outBoxes)
-
-				tPrep := time.Now()
-				features, featIdx := makeFeatureInput(outBoxes, selected)
-				chunks, encIn, keyMask := buildTransformerChunks(features)
-				ps.prof.Transformer.FeaturePrepMS += float64(time.Since(tPrep).Nanoseconds()) / 1e6
-				ps.featIdx = featIdx
-				ps.chunks = chunks
-				ps.encIn = encIn
-				ps.keyMask = keyMask
-
-				if len(chunks) == 0 {
-					res := &Result{
-						Block: make([]BlockInfo, 0),
-						Box:   make([]BoxInfo, 0),
-						Line:  make([]LineInfo, 0),
-					}
-					rubyMS := finalizePageResult(res, ps.origW, ps.origH, resize, rubyCfg)
-					ps.prof.Transformer.RubyPostMS += rubyMS
-					finishPage(ps, res, nil)
-					continue
-				}
-				trInCh <- ps
-			}
-		}()
+		go func() { defer postWG.Done(); bp.runPostDetWorker() }()
 	}
-
-	// Stage 2: Shared-weight multi-queue GPU TextDetector batched tile pool.
-	var detWG sync.WaitGroup
-	const plane = tileSize * tileSize
-	for s := 0; s < numDet; s++ {
+	for s := range numDet {
 		detWG.Add(1)
-		go func(sess *engine.Session) {
-			defer detWG.Done()
-			bCap := max(1, sess.BatchSize)
-			tileBufs := make([][]byte, bCap)
-			for b := range tileBufs {
-				tileBufs[b] = make([]byte, 3*plane)
-			}
-			batch := make([]tileJob, 0, bCap)
-			var tileF32 []float32
-			for {
-				job0, ok := <-tileCh
-				if !ok {
-					return
-				}
-				batch = batch[:0]
-				if job0.page.detErr.Load() != nil {
-					if job0.page.remTiles.Add(-1) == 0 {
-						postDetCh <- job0.page
-					}
-					continue
-				}
-				batch = append(batch, job0)
-				for len(batch) < bCap {
-					select {
-					case j, ok := <-tileCh:
-						if !ok {
-							goto runBatch
-						}
-						if j.page.detErr.Load() != nil {
-							if j.page.remTiles.Add(-1) == 0 {
-								postDetCh <- j.page
-							}
-							continue
-						}
-						batch = append(batch, j)
-					default:
-						goto runBatch
-					}
-				}
-			runBatch:
-				n := len(batch)
-				tPrep := time.Now()
-				for b := range n {
-					j := batch[b]
-					prepTileU8(tileBufs[b], j.page.bgr, j.page.width, j.page.height, j.xi, j.yi)
-				}
-				for b := n; b < bCap; b++ {
-					copy(tileBufs[b], tileBufs[0])
-				}
-				prepPer := time.Since(tPrep).Nanoseconds() / int64(n)
-				for b := range n {
-					batch[b].page.tilePrepN.Add(prepPer)
-				}
-
-				tInfer := time.Now()
-				compacts, err := sess.RunDetectorCompactBatchView(tileBufs, params.DetectCutOff)
-				inferPer := time.Since(tInfer).Nanoseconds() / int64(n)
-				if err != nil {
-					for b := range n {
-						e := err
-						ps := batch[b].page
-						ps.detErr.CompareAndSwap(nil, &e)
-						if ps.remTiles.Add(-1) == 0 {
-							postDetCh <- ps
-						}
-					}
-					continue
-				}
-				for b := range n {
-					j := batch[b]
-					ps := j.page
-					compact := compacts[b]
-					var maps []float32
-					var fullFeat []float32
-					if compact.TotalPeaks > uint32(len(compact.PeakIdx)) {
-						if tileF32 == nil {
-							tileF32 = make([]float32, bCap*3*plane)
-						}
-						for sb := range bCap {
-							tb := tileBufs[sb]
-							base := sb * 3 * plane
-							for pix := range plane {
-								si := pix * 3
-								tileF32[base+pix] = u8NormLUT[tb[si]]
-								tileF32[base+plane+pix] = u8NormLUT[tb[si+1]]
-								tileF32[base+2*plane+pix] = u8NormLUT[tb[si+2]]
-							}
-						}
-						outs, err := sess.RunView(map[string]any{"image": tileF32})
-						if err != nil {
-							e := err
-							ps.detErr.CompareAndSwap(nil, &e)
-							if ps.remTiles.Add(-1) == 0 {
-								postDetCh <- ps
-							}
-							continue
-						}
-						const hmElems = 10 * mapSize * mapSize
-						const featElems = 100 * mapSize * mapSize
-						maps = outs["heatmap"][b*hmElems : (b+1)*hmElems]
-						fullFeat = outs["feature"][b*featElems : (b+1)*featElems]
-					}
-					ps.detInferN.Add(inferPer)
-					ps.prof.Detector.Tiles++
-
-					tPeak := time.Now()
-					ps.mu.Lock()
-					ps.rawBoxes, err = extractTilePeaks(
-						maps, fullFeat, compact,
-						j.xi, j.yi, ps.width, ps.height, ps.imW,
-						edgeLow, edgeHigh,
-						params.DetectCutOff, cutLogit, useLogitFilter,
-						ps.lineLogit, ps.sepLogit, ps.rawBoxes,
-					)
-					ps.mu.Unlock()
-					ps.peakN.Add(time.Since(tPeak).Nanoseconds())
-					if err != nil {
-						e := err
-						ps.detErr.CompareAndSwap(nil, &e)
-					}
-					if ps.remTiles.Add(-1) == 0 {
-						ps.detEnd = time.Now()
-						postDetCh <- ps
-					}
-				}
-			}
-		}(detSessions[s])
+		go func(sess *engine.Session) { defer detWG.Done(); bp.runDetectorWorker(sess) }(detSessions[s])
 	}
-
-	// Stage 1: CPU Decode + Deskew pool feeding tileCh.
 	pageJobs := make(chan int, total)
 	for i := range total {
 		pageJobs <- i
 	}
 	close(pageJobs)
-
-	var decWG sync.WaitGroup
-	for range decWorkers {
+	for range min(cpuWorkers, 8, total) {
 		decWG.Add(1)
-		go func() {
-			defer decWG.Done()
-			for idx := range pageJobs {
-				pageSem <- struct{}{}
-				imgPath := imgPaths[idx]
-				ps := &pageState{
-					idx:     idx,
-					imgPath: imgPath,
-					tAll:    time.Now(),
-				}
-				tLoad := time.Now()
-				bgr, width, height, origW, origH, dr, err := imgutil.LoadBGRWithOptions(imgPath, resize, params.Deskew, imgutil.DeskewOptions{MaxAngle: params.DeskewMaxAngle})
-				ps.tm.Load = time.Since(tLoad)
-				ps.tm.DeskewAngle = dr.Angle
-				ps.tm.DeskewApplied = dr.Applied
-				ps.tm.DeskewConf = dr.Confidence
-				ps.prof.Detector.Pages = 1
-				ps.prof.Detector.ImageLoadMS = float64(ps.tm.Load.Nanoseconds()) / 1e6
-				if params.Deskew {
-					ps.prof.Detector.DeskewEstimateMS = dr.EstimateMS
-					ps.prof.Detector.DeskewRotateMS = dr.RotateMS
-					if dr.Applied {
-						ps.prof.Detector.DeskewAppliedPages = 1
-					}
-				}
-				if err != nil {
-					finishPage(ps, nil, err)
-					continue
-				}
-				ps.bgr = bgr
-				ps.width = width
-				ps.height = height
-				ps.origW = origW
-				ps.origH = origH
-				imW, imH := detectorGridSize(width, height)
-				ps.imW = imW
-				ps.imH = imH
-				ps.lineLogit = initLogitPlane(imW * imH)
-				ps.sepLogit = initLogitPlane(imW * imH)
-
-				xs := tileStarts(width)
-				ys := tileStarts(height)
-				numTiles := len(xs) * len(ys)
-				ps.tm.Tiles = numTiles
-				ps.remTiles.Store(int32(numTiles))
-				ps.detStart = time.Now()
-				for _, yi := range ys {
-					for _, xi := range xs {
-						tileCh <- tileJob{page: ps, xi: xi, yi: yi}
-					}
-				}
-			}
-		}()
+		go func() { defer decWG.Done(); bp.runDecodeWorker(pageJobs) }()
 	}
-
 	decWG.Wait()
-	close(tileCh)
+	close(bp.tileCh)
 	detWG.Wait()
-	close(postDetCh)
+	close(bp.postDetCh)
 	postWG.Wait()
-	close(trInCh)
+	close(bp.trInCh)
 	trWG.Wait()
 	reconWG.Wait()
-
-	return results, timings, errs
+	return bp.results, bp.timings, bp.errs
 }
