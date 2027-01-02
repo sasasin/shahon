@@ -12,17 +12,12 @@ import (
 	"github.com/sasasin/shahon/internal/config"
 	"github.com/sasasin/shahon/internal/folio"
 	"github.com/sasasin/shahon/internal/imgutil"
+	"github.com/sasasin/shahon/internal/modelpath"
 	"github.com/sasasin/shahon/internal/ocr"
 )
 
 // version is optionally set at link time via -ldflags "-X main.version=v0.1.0".
 var version = ""
-
-var requiredModels = []string{
-	"TextDetector.onnx",
-	"TransformerEncoder.onnx",
-	"TransformerDecoder.onnx",
-}
 
 type cliOpts struct {
 	modelDir          string
@@ -65,10 +60,7 @@ type cliOpts struct {
 	images            []string
 }
 
-func defaultModelDir() string {
-	if d := os.Getenv("SHAHON_MODEL_DIR"); d != "" {
-		return d
-	}
+func fallbackConfigDir() string {
 	exe, err := os.Executable()
 	if err != nil {
 		return "."
@@ -84,7 +76,7 @@ func printUsage() {
 
 オプション:
   --model-dir PATH         ONNX モデルのあるディレクトリ
-                           （既定: 環境変数 SHAHON_MODEL_DIR または実行ファイルと同ディレクトリ）
+                           （既定: 環境変数 SHAHON_MODEL_DIR、Hugging Face キャッシュ自動探索、または実行ファイルと同ディレクトリ）
   --engine-dir PATH        --model-dir の互換エイリアス
   --config-dir PATH        *.config ファイルのあるディレクトリ（既定: model-dir と同じ）
   --gpu SPEC               使用する Vulkan GPU（デバイス番号または名称の部分一致。既定: SHAHON_GPU または自動選択）
@@ -305,6 +297,7 @@ func parseArgs(args []string) (cliOpts, bool, error) {
 type runContext struct {
 	opts         cliOpts
 	modelDir     string
+	modelDirErr  error
 	configDir    string
 	gpuSpec      string
 	folioEnabled bool
@@ -319,13 +312,16 @@ type runContext struct {
 
 func buildRunContext(opts cliOpts) (runContext, int) {
 	rc := runContext{opts: opts}
-	rc.modelDir = opts.modelDir
-	if rc.modelDir == "" {
-		rc.modelDir = defaultModelDir()
-	}
+	rc.modelDir, rc.modelDirErr = modelpath.ResolveDir(modelpath.Options{ModelDir: opts.modelDir})
 	rc.configDir = opts.configDir
 	if rc.configDir == "" {
-		rc.configDir = rc.modelDir
+		if explicit := modelpath.ExplicitDir(opts.modelDir); explicit != "" {
+			rc.configDir = explicit
+		} else if rc.modelDir != "" {
+			rc.configDir = rc.modelDir
+		} else {
+			rc.configDir = fallbackConfigDir()
+		}
 	}
 	rc.gpuSpec = opts.gpu
 	if rc.gpuSpec == "" {
@@ -557,6 +553,13 @@ func (pr *pageRunner) addOK() {
 }
 
 func (rc runContext) runImageMode() int {
+	if rc.modelDirErr != nil {
+		fmt.Fprintf(os.Stderr, "ERROR: %v\n", rc.modelDirErr)
+		return 1
+	}
+	if rc.opts.verbose {
+		fmt.Fprintf(os.Stderr, "[engine] model-dir: %s\n", rc.modelDir)
+	}
 	fmt.Fprintln(os.Stderr, "OCR エンジンを初期化しています...")
 	tInit := time.Now()
 	pipe, err := ocr.NewPipelineWithGPU(rc.modelDir, rc.gpuSpec, false)
@@ -642,7 +645,7 @@ func run(args []string) int {
 	}
 	rc, exitCode := buildRunContext(opts)
 	if opts.doctor {
-		return runDoctor(rc.modelDir, rc.configDir, rc.gpuSpec)
+		return runDoctor(opts.modelDir, rc.configDir, rc.gpuSpec)
 	}
 	if exitCode >= 0 {
 		return exitCode

@@ -10,7 +10,7 @@
 - **外部 Go 依存ゼロ**: `go.mod` に外部モジュールを追加しない。
 - **ビルド時 SDK 不要**: Vulkan SDK ヘッダ・glslc・ROCm SDK・ONNX Runtime を使わず、動的ロード（`dlopen("libvulkan.so.1")`）と純 Go SPIR-V 1.6 直接生成を維持する。
 - **入力画像形式**: Go 標準ライブラリのみで読める `JPEG` / `PNG` / `GIF`（＋自前 EXIF Orientation 回転）を対象とし、`WebP` / `TIFF` は扱わない。
-- **CLI / 設定互換**: `param.config` / `ruby.config` / `path.config` の読み込み互換と主要 CLI フラグ上書きを提供。Windows 専用キー（`use_TensorRT` 等）は無視（`-v` 時のみ表示）。モデルディレクトリは `--model-dir`（環境変数 `SHAHON_MODEL_DIR`、既定は実行ファイルと同ディレクトリ）。
+- **CLI / 設定互換**: `param.config` / `ruby.config` / `path.config` の読み込み互換と主要 CLI フラグ上書きを提供。Windows 専用キー（`use_TensorRT` 等）は無視（`-v` 時のみ表示）。モデルディレクトリは `--model-dir` > `SHAHON_MODEL_DIR` > Hugging Face 既定キャッシュ（`$HF_HOME/hub` / `$XDG_CACHE_HOME/huggingface/hub` / `~/.cache/huggingface/hub`）自動探索 > 実行ファイルと同ディレクトリの順で解決する。
 
 ## 2. リポジトリ構成
 
@@ -21,6 +21,7 @@
 - `internal/onnx`: 純 Go Protobuf / ONNX パーサ・静的シェイプ推論・BN 折り込み・定数折り込み（28 オペレータ対応）
 - `internal/engine`: Vulkan 静的メモリアリーナ・重みパッキング・事前記録コマンドバッファによる ONNX グラフ実行器、精度モード解決 (`precision.go`)、10 ns `GPUProfiler` と RADV 静的統計 (`gpu_profiler.go`)
 - `internal/imgutil`: Go 標準ライブラリによる JPEG / PNG / GIF デコードと自前 EXIF Orientation 回転、リサイズ
+- `internal/modelpath`: ONNX モデルディレクトリ解決（`--model-dir` / `SHAHON_MODEL_DIR` / Hugging Face キャッシュ自動探索 / 実行ファイル親ディレクトリ）
 - `internal/config`: `param.config` / `ruby.config` / `path.config` 互換ローダ・ルビ整形・出力パス解決
 - `internal/ocr`: タイル分割検出・NMS・`textline` 連携・Transformer 反復デコード・JSON/TXT 出力、軽量ステージ別プロファイラ (`profile.go`)、ルーン単位 CER 計測 (`cer.go`)
 - `internal/folio`: 全ページ横断のノンブル・柱自動検出と除去、JSON/テキスト後処理
@@ -53,7 +54,7 @@ go run ./tools/verify report --diff verifylogs/<base> verifylogs/latest
 uv run tools/oracle/oracle.py --help
 ```
 
-モデルディレクトリは `SHAHON_MODEL_DIR`（既定 `./models`）で指定可能です。`tools/verify` は起動時にリポジトリ直下の `.env`（`.gitignore` 対象）が存在すれば自動読み込みするため、ローカルのモデル・データセットパス（`SHAHON_MODEL_DIR`, `SHAHON_TESTDATA_DIR`, `SHAHON_BENCH_DIR`, `SHAHON_REAL_PAGES_DIR`, `SHAHON_GOLDEN_DIR`）は `.env` に配置します。
+モデルディレクトリは未指定時に Hugging Face 既定キャッシュ（`$HF_HOME/hub` 等）を自動探索し、明示する場合は `SHAHON_MODEL_DIR`（または `--model-dir`）で指定可能です。`tools/verify` は起動時にリポジトリ直下の `.env`（`.gitignore` 対象）が存在すれば自動読み込みするため、ローカルのモデル・データセットパス（`SHAHON_MODEL_DIR`, `SHAHON_TESTDATA_DIR`, `SHAHON_BENCH_DIR`, `SHAHON_REAL_PAGES_DIR`, `SHAHON_GOLDEN_DIR`）は `.env` に配置します。
 
 検証モード・環境変数仕様・テスト契約分類表・検証境界・引き算手順の詳細は [docs/verification-guide.md](docs/verification-guide.md)、Go 静的品質・構造基準・分割指針は [docs/code-quality-guide.md](docs/code-quality-guide.md) を参照してください。
 

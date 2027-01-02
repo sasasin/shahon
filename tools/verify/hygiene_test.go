@@ -30,6 +30,7 @@ var allowedProdEnvVars = map[string]string{
 	"SHAHON_MODEL_DIR": "Default directory containing ONNX models",
 	"SHAHON_GPU":       "Vulkan GPU index or name substring override",
 	"SHAHON_PRECISION": "Compute precision mode selector (auto/fp32/fp16_coop/fp8_coop)",
+	"HF_HOME":          "Hugging Face cache base directory",
 
 	// Engine / batch tuning knobs (documented in docs/verification-guide.md)
 	"SHAHON_DET_QUEUES": "Detector concurrent Vulkan queue count override",

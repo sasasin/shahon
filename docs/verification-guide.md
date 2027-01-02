@@ -35,7 +35,8 @@
 
 | 環境変数 | 区分 | 説明 |
 | --- | --- | --- |
-| `SHAHON_MODEL_DIR` | 利用者向け（`README.md` 記載） | ONNX モデルのあるディレクトリ（`--model-dir` 未指定時） |
+| `SHAHON_MODEL_DIR` | 利用者向け（`README.md` 記載） | ONNX モデルのあるディレクトリ（`--model-dir` 未指定時に参照。未指定時は Hugging Face キャッシュを自動探索） |
+| `HF_HOME` | 標準互換（`README.md` 記載） | Hugging Face キャッシュ基点ディレクトリ（`$HF_HOME/hub` を自動探索） |
 | `SHAHON_GPU` | 利用者向け（`README.md` 記載） | 使用する Vulkan GPU 番号または名称の部分一致（`--gpu` 未指定時） |
 | `SHAHON_PRECISION` | 利用者向け（`README.md` 記載） | 計算精度モード（`auto`（既定） / `fp32` / `fp16_coop` / `fp8_coop`） |
 | `SHAHON_DET_QUEUES` | 調整ノブ | `TextDetector` 並列 Vulkan キュー数の上書き |
@@ -65,6 +66,7 @@
 | --- | --- | --- | --- |
 | `cmd/shahon` | `main_test.go` | `-short` 単体 | 引数パース・ワーカーモード・deskew/folio・JSON 直接モード E2E・`--version` |
 | `internal/config` | `config_test.go` | `-short` 単体 | `*.config` 読込・ルビ適用・出力パス衝突解決 |
+| `internal/modelpath` | `resolve_test.go` | `-short` 単体 | モデルディレクトリ解決優先順位・HF キャッシュ/シンボリックリンク・XDG/HOME/実行ファイル親フォールバック |
 | `internal/imgutil` | `image_test.go`, `deskew_test.go` | `-short` 単体 | BGR 読込・リサイズ・EXIF 回転・傾き検知/補正 |
 | `internal/folio` | `folio_test.go` | `-short` 単体 | マージン解析・縦組/横組/見開きノンブル・柱除去 |
 | `internal/folio` | `bench_e2e_test.go` | `bench`（`--strip-folio`） | 実書籍 E2E ノンブル・柱除去計測 |

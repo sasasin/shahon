@@ -28,6 +28,60 @@ import onnxruntime as ort
 from PIL import Image, ImageOps
 
 DEFAULT_MODEL_DIR = "./models"
+HF_REPO_DIR = "models--lithium0003--findtextCenterNet"
+REQUIRED_MODEL_FILES = ("TextDetector.onnx", "TransformerEncoder.onnx", "TransformerDecoder.onnx")
+
+
+def _hf_cache_hub_dirs() -> list[Path]:
+    dirs: list[Path] = []
+    for cand in (
+        Path(os.environ["HF_HOME"]) / "hub" if os.environ.get("HF_HOME", "").strip() else None,
+        Path(os.environ["XDG_CACHE_HOME"]) / "huggingface" / "hub" if os.environ.get("XDG_CACHE_HOME", "").strip() else None,
+        Path.home() / ".cache" / "huggingface" / "hub",
+    ):
+        if cand is not None and cand not in dirs:
+            dirs.append(cand)
+    return dirs
+
+
+def _has_all_models(directory: Path) -> bool:
+    return all((directory / name).is_file() for name in REQUIRED_MODEL_FILES)
+
+
+def _find_in_hf_cache() -> Path | None:
+    for hub in _hf_cache_hub_dirs():
+        base = hub / HF_REPO_DIR
+        ref_main = base / "refs" / "main"
+        if ref_main.is_file():
+            rev = ref_main.read_text(encoding="utf-8").strip()
+            if rev:
+                cand = base / "snapshots" / rev
+                if _has_all_models(cand):
+                    return cand
+        snaps = base / "snapshots"
+        if snaps.is_dir():
+            best_dir: Path | None = None
+            best_mtime = -1
+            for entry in snaps.iterdir():
+                if not entry.is_dir() or not _has_all_models(entry):
+                    continue
+                mt = max((entry / name).stat().st_mtime_ns for name in REQUIRED_MODEL_FILES)
+                if mt > best_mtime:
+                    best_mtime = mt
+                    best_dir = entry
+            if best_dir is not None:
+                return best_dir
+    return None
+
+
+def resolve_default_model_dir() -> str:
+    env_dir = os.environ.get("SHAHON_MODEL_DIR", "").strip()
+    if env_dir:
+        return env_dir
+    hf_dir = _find_in_hf_cache()
+    if hf_dir is not None:
+        return str(hf_dir)
+    return DEFAULT_MODEL_DIR
 MODULO_LIST = (1091, 1093, 1097)
 MOD_PROD = 1091 * 1093 * 1097
 MOD_INV_0_1 = pow(1091, -1, 1093)
@@ -427,7 +481,7 @@ def main() -> int:
     p_dump.add_argument("--seed", type=int, default=42, help="RNG seed")
 
     p_ocr = sub.add_parser("ocr", help="Run end-to-end OCR using CPU ORT + textline_detect binary")
-    p_ocr.add_argument("--model-dir", default=os.environ.get("SHAHON_MODEL_DIR", DEFAULT_MODEL_DIR))
+    p_ocr.add_argument("--model-dir", default=resolve_default_model_dir())
     p_ocr.add_argument("--textline-bin", required=True, help="Path to Linux textline_detect binary")
     p_ocr.add_argument("--compare-txt", action="store_true", help="Compare against <image>.txt if present")
     p_ocr.add_argument("images", nargs="+", help="Image paths")
