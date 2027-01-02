@@ -10,20 +10,22 @@ import (
 	"testing"
 
 	"github.com/sasasin/shahon/internal/config"
+	"github.com/sasasin/shahon/internal/modelpath"
 )
 
 func requireModelDir(t *testing.T) string {
 	t.Helper()
-	dir := os.Getenv("SHAHON_MODEL_DIR")
-	if dir == "" {
-		dir = filepath.Join("..", "..", "models")
+	if dir, err := modelpath.ResolveDir(modelpath.Options{}); err == nil {
+		return dir
 	}
-	for _, f := range []string{"TextDetector.onnx", "TransformerEncoder.onnx", "TransformerDecoder.onnx"} {
-		if _, err := os.Stat(filepath.Join(dir, f)); err != nil {
-			t.Skipf("real ONNX models not found (checked %s); set SHAHON_MODEL_DIR to run", dir)
+	if modelpath.ExplicitDir("") == "" {
+		fallback := filepath.Join("..", "..", "models")
+		if modelpath.HasAllModels(fallback) {
+			return fallback
 		}
 	}
-	return dir
+	t.Skipf("real ONNX models not found; download with: %s (or set SHAHON_MODEL_DIR)", modelpath.DownloadHint)
+	return ""
 }
 
 func requireTestdataDir(t *testing.T, modelDir string) string {

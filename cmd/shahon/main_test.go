@@ -11,6 +11,7 @@ import (
 	"unicode"
 
 	"github.com/sasasin/shahon/internal/folio"
+	"github.com/sasasin/shahon/internal/modelpath"
 	"github.com/sasasin/shahon/internal/ocr"
 )
 
@@ -344,5 +345,81 @@ func TestFormatVersion(t *testing.T) {
 				t.Fatalf("got %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func writeFakeModelsForCLI(t *testing.T, dir string, files ...string) {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range files {
+		if err := os.WriteFile(filepath.Join(dir, f), []byte(f), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestModelDirAutoDiscoveryAndDoctor(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("HOME", tmp)
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(tmp, "xdg"))
+	t.Setenv("HF_HOME", filepath.Join(tmp, "hf"))
+	t.Setenv("SHAHON_MODEL_DIR", "")
+
+	// No models anywhere: doctorCheckModels reports all 3 missing, JSON mode still succeeds.
+	if got := doctorCheckModels(""); got != len(modelpath.RequiredFiles) {
+		t.Fatalf("doctorCheckModels(empty) = %d, want %d", got, len(modelpath.RequiredFiles))
+	}
+	jsonDir := t.TempDir()
+	outDir := t.TempDir()
+	jsonPaths := writeSyntheticBookJSONs(t, jsonDir, 6)
+	args := append([]string{"--strip-folio", "--dry-run", "--output-dir", outDir}, jsonPaths...)
+	if code := run(args); code != 0 {
+		t.Fatalf("JSON direct mode without models failed: code=%d", code)
+	}
+
+	// Populate HF cache refs/main snapshot.
+	repoBase := filepath.Join(tmp, "hf", "hub", modelpath.HFRepoDir)
+	snapDir := filepath.Join(repoBase, "snapshots", "rev1")
+	writeFakeModelsForCLI(t, snapDir, modelpath.RequiredFiles...)
+	if err := os.MkdirAll(filepath.Join(repoBase, "refs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoBase, "refs", "main"), []byte("rev1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	opts, _, err := parseArgs([]string{"--doctor"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rc, _ := buildRunContext(opts)
+	if rc.modelDirErr != nil || rc.modelDir != snapDir || rc.configDir != snapDir {
+		t.Fatalf("buildRunContext(HF cache) = (modelDir=%q, configDir=%q, err=%v), want %q",
+			rc.modelDir, rc.configDir, rc.modelDirErr, snapDir)
+	}
+	if got := doctorCheckModels(""); got != 0 {
+		t.Fatalf("doctorCheckModels(HF cache) = %d, want 0", got)
+	}
+
+	// Explicit --model-dir takes precedence over HF cache.
+	cliDir := filepath.Join(tmp, "cli-models")
+	writeFakeModelsForCLI(t, cliDir, modelpath.RequiredFiles...)
+	opts, _, err = parseArgs([]string{"--doctor", "--model-dir", cliDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rc, _ = buildRunContext(opts)
+	if rc.modelDirErr != nil || rc.modelDir != cliDir || rc.configDir != cliDir {
+		t.Fatalf("buildRunContext(--model-dir) = (modelDir=%q, configDir=%q, err=%v), want %q",
+			rc.modelDir, rc.configDir, rc.modelDirErr, cliDir)
+	}
+
+	// Explicit directory with 1 missing file reports missing=1 without falling back.
+	partialDir := filepath.Join(tmp, "partial")
+	writeFakeModelsForCLI(t, partialDir, "TextDetector.onnx", "TransformerEncoder.onnx")
+	if got := doctorCheckModels(partialDir); got != 1 {
+		t.Fatalf("doctorCheckModels(partial) = %d, want 1", got)
 	}
 }

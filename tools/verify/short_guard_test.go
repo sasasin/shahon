@@ -31,6 +31,7 @@ var heavyQualifiedCalls = map[string]bool{
 	"engine.LoadSessionWithBatchOnQueue": true,
 	"ocr.NewPipeline":                    true,
 	"ocr.NewPipelineWithGPU":             true,
+	"modelpath.ResolveDir":               true,
 }
 
 var heavyPkgLocalCalls = map[string]map[string]bool{

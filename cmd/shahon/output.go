@@ -12,6 +12,7 @@ import (
 	"github.com/sasasin/shahon/internal/config"
 	"github.com/sasasin/shahon/internal/engine"
 	"github.com/sasasin/shahon/internal/folio"
+	"github.com/sasasin/shahon/internal/modelpath"
 	"github.com/sasasin/shahon/internal/ocr"
 	"github.com/sasasin/shahon/internal/vk"
 )
@@ -62,7 +63,47 @@ func versionString() string {
 	return formatVersion(version, bi, runtime.GOOS, runtime.GOARCH)
 }
 
-func runDoctor(modelDir, configDir, gpuSpec string) int {
+func doctorCheckModels(explicitOpt string) int {
+	explicit := modelpath.ExplicitDir(explicitOpt)
+	resolved, resolveErr := modelpath.ResolveDir(modelpath.Options{ModelDir: explicitOpt})
+	if resolveErr == nil {
+		fmt.Printf("\nmodel-dir: %s\n", resolved)
+		for _, f := range modelpath.RequiredFiles {
+			fmt.Printf("  [OK]      %s\n", f)
+		}
+		if _, err := os.Stat(filepath.Join(resolved, "CodeDecoder.onnx")); err == nil {
+			fmt.Println("  [--]      CodeDecoder.onnx  (未使用・省略可)")
+		}
+		return 0
+	}
+	if explicit == "" {
+		fmt.Println("\nmodel-dir: (not found)")
+		for _, f := range modelpath.RequiredFiles {
+			fmt.Printf("  [MISSING] %s\n", f)
+		}
+		fmt.Printf("  hint: %s\n", modelpath.DownloadHint)
+		return len(modelpath.RequiredFiles)
+	}
+	fmt.Printf("\nmodel-dir: %s\n", explicit)
+	missing := 0
+	for _, f := range modelpath.RequiredFiles {
+		if st, err := os.Stat(filepath.Join(explicit, f)); err == nil && !st.IsDir() {
+			fmt.Printf("  [OK]      %s\n", f)
+		} else {
+			fmt.Printf("  [MISSING] %s\n", f)
+			missing++
+		}
+	}
+	if _, err := os.Stat(filepath.Join(explicit, "CodeDecoder.onnx")); err == nil {
+		fmt.Println("  [--]      CodeDecoder.onnx  (未使用・省略可)")
+	}
+	if missing > 0 {
+		fmt.Printf("  hint: %s\n", modelpath.DownloadHint)
+	}
+	return missing
+}
+
+func runDoctor(explicitModelDir, configDir, gpuSpec string) int {
 	fmt.Println("[doctor] 環境チェック")
 	missing := 0
 
@@ -101,19 +142,7 @@ func runDoctor(modelDir, configDir, gpuSpec string) int {
 		ctx.Close()
 	}
 
-	fmt.Printf("\nmodel-dir: %s\n", modelDir)
-	for _, f := range requiredModels {
-		p := filepath.Join(modelDir, f)
-		if _, err := os.Stat(p); err == nil {
-			fmt.Printf("  [OK]      %s\n", f)
-		} else {
-			fmt.Printf("  [MISSING] %s\n", f)
-			missing++
-		}
-	}
-	if _, err := os.Stat(filepath.Join(modelDir, "CodeDecoder.onnx")); err == nil {
-		fmt.Println("  [--]      CodeDecoder.onnx  (未使用・省略可)")
-	}
+	missing += doctorCheckModels(explicitModelDir)
 
 	fmt.Printf("\nconfig-dir: %s\n", configDir)
 	for _, f := range []string{"param.config", "ruby.config", "path.config"} {

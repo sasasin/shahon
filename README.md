@@ -31,37 +31,39 @@ go install ./cmd/shahon
 
 ### 2. モデルのダウンロード
 
-必要なモデルファイル 3 つをローカルディレクトリ（ここでは `./models`）へ取得します。`CodeDecoder.onnx` は使用しないため不要です。
+必要なモデルファイル 3 つを `uvx hf download` で取得します。`CodeDecoder.onnx` は使用しないため不要です。
 
 ```bash
 uvx hf download lithium0003/findtextCenterNet \
   TextDetector.onnx \
   TransformerEncoder.onnx \
-  TransformerDecoder.onnx \
-  --local-dir ./models
+  TransformerDecoder.onnx
 ```
+
+`shahon` は Hugging Face の既定キャッシュ（`$HF_HOME/hub` または `~/.cache/huggingface/hub`）を自動探索します。任意のディレクトリに置く場合は `--local-dir ./models` 等で保存し、環境変数 `SHAHON_MODEL_DIR` または `--model-dir` で指定してください。
 
 ### 3. 環境確認
 
 Vulkan デバイスの初期化と必須モデルファイルの存在を確認します。
 
 ```bash
-shahon --doctor --model-dir ./models
+shahon --doctor
 ```
 
 ## 画像 OCR 手順例
 
 ### 基本実行
 
-単一画像または複数画像を引数に渡します。モデルは `--model-dir` で指定するほか、環境変数 `SHAHON_MODEL_DIR` でも指定できます（未指定時は実行ファイルと同じディレクトリを参照します）。
+単一画像または複数画像を引数に渡します。モデルは Hugging Face キャッシュから自動探索されます。任意のディレクトリを使う場合は `--model-dir` または環境変数 `SHAHON_MODEL_DIR` で指定してください。
+
+```bash
+shahon page001.png
+```
+
+任意のディレクトリに置いたモデルを使う場合や、複数画像をまとめて処理する場合は次のとおりです。
 
 ```bash
 shahon --model-dir ./models page001.png
-```
-
-環境変数を使う場合や、複数画像をまとめて処理する場合は次のとおりです。
-
-```bash
 export SHAHON_MODEL_DIR="$PWD/models"
 shahon page001.jpg page002.png page003.gif
 ```
@@ -98,9 +100,9 @@ shahon --strip-folio-mode folio --folio-json mark --folio-suffix .clean ./out/*.
 
 | オプション | 説明 |
 | --- | --- |
-| `--model-dir PATH` | ONNX モデルのあるディレクトリ（既定: `SHAHON_MODEL_DIR` または実行ファイルと同ディレクトリ） |
+| `--model-dir PATH` | ONNX モデルのあるディレクトリ（既定: `SHAHON_MODEL_DIR`、Hugging Face キャッシュ自動探索、または実行ファイルと同ディレクトリ） |
 | `--engine-dir PATH` | `--model-dir` のエイリアス |
-| `--config-dir PATH` | `*.config` のあるディレクトリ（既定: `--model-dir` と同じ） |
+| `--config-dir PATH` | `*.config` のあるディレクトリ（既定: 解決されたモデルディレクトリ、または実行ファイルと同ディレクトリ） |
 | `--gpu SPEC` | 使用する Vulkan GPU（デバイス番号または名称の部分一致。既定: `SHAHON_GPU` または自動選択） |
 | `--output-dir PATH` | 出力ディレクトリ（`path.config` より優先） |
 | `--override` | 既存の出力ファイルを上書き（`path.config` より優先） |
@@ -134,7 +136,8 @@ shahon --strip-folio-mode folio --folio-json mark --folio-suffix .clean ./out/*.
 
 | 環境変数 | 説明 |
 | --- | --- |
-| `SHAHON_MODEL_DIR` | ONNX モデルのあるディレクトリ（`--model-dir` 未指定時に参照） |
+| `SHAHON_MODEL_DIR` | ONNX モデルのあるディレクトリ（`--model-dir` 未指定時に参照。未指定時は Hugging Face キャッシュを自動探索） |
+| `HF_HOME` | Hugging Face キャッシュ基点ディレクトリ（`$HF_HOME/hub` を自動探索） |
 | `SHAHON_GPU` | 使用する Vulkan GPU の番号または名称の部分一致（`--gpu` 未指定時に参照） |
 | `SHAHON_PRECISION` | 計算精度モード（`auto`（既定） / `fp32` / `fp16_coop` / `fp8_coop`） |
 
